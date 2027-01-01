@@ -23,6 +23,7 @@ jobs:
         os:
           - ubuntu-22.04
           - macos-26
+          - windows-latest
 
     steps:
       - name: Checkout
@@ -41,14 +42,22 @@ jobs:
           npm ci
           npm run build
 
+      - name: Verify embedded UI bundle is up-to-date
+        run: git diff --exit-code ui/dist/index.html
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace
 
       - name: Build release binary
-        run: cargo build --release -p agy-memory-cli
+        run: cargo build --release -p agy-cortext-cli

