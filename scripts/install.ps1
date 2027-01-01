@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install or upgrade agy-cortext (and optionally engram) on Windows x86_64.
+  Install or upgrade agy-cortext (and optionally engram) on Windows (x86_64 and arm64).
 
 .DESCRIPTION
   Downloads the latest (or specified) GitHub Release archives from
@@ -205,9 +205,55 @@ function Expand-ZipSafe([string]$ZipPath, [string]$DestDir) {
     }
 }
 
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($arch -ne "AMD64" -and -not $FromSource) {
-    throw "Prebuilt Windows release targets x86_64 (AMD64); detected $arch. Re-run with -FromSource."
+function Resolve-WindowsTarget([string]$Arch = "") {
+    $raw = $Arch
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        try {
+            $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+            if (-not [string]::IsNullOrWhiteSpace($osArch)) {
+                $raw = $osArch
+            }
+        } catch {
+            # Fall back to environment variables on older .NET Framework runtimes.
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        $raw = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+            $env:PROCESSOR_ARCHITEW6432
+        } else {
+            $env:PROCESSOR_ARCHITECTURE
+        }
+    }
+    $norm = ([string]$raw).Trim().ToUpperInvariant()
+    switch ($norm) {
+        { $_ -in @("AMD64", "X64", "X86_64") } {
+            return [PSCustomObject]@{
+                Arch         = "x86_64"
+                AgyAsset     = "agy-cortext-windows-x86_64.zip"
+                EngramSuffix = "windows_amd64.zip"
+            }
+        }
+        { $_ -in @("ARM64", "AARCH64") } {
+            return [PSCustomObject]@{
+                Arch         = "arm64"
+                AgyAsset     = "agy-cortext-windows-arm64.zip"
+                EngramSuffix = "windows_arm64.zip"
+            }
+        }
+        default {
+            return $null
+        }
+    }
+}
+
+$winTarget = Resolve-WindowsTarget
+if ($null -eq $winTarget -and -not $FromSource) {
+    $detectedArch = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    throw "Prebuilt Windows release targets x86_64 (AMD64) and arm64 (ARM64); detected '$detectedArch'. Re-run with -FromSource."
 }
 
 Ensure-Directory $BinDir
@@ -217,9 +263,12 @@ Ensure-Directory $tmpDir
 try {
     # 1. Install engram unless -SkipEngram is set.
     if (-not $SkipEngram) {
-        Write-Info "Fetching latest Gentleman-Programming/engram release..."
+        if ($null -eq $winTarget) {
+            throw "No prebuilt engram archive mapping for architecture '$($env:PROCESSOR_ARCHITECTURE)'. Install engram separately and re-run with -SkipEngram."
+        }
+        Write-Info "Fetching latest Gentleman-Programming/engram release ($($winTarget.Arch))..."
         $engramRel = Get-ReleaseMetadata -RepoSlug "Gentleman-Programming/engram" -Tag "latest"
-        $engramAsset = Find-ReleaseAsset -Release $engramRel -SuffixOrName "windows_amd64.zip"
+        $engramAsset = Find-ReleaseAsset -Release $engramRel -SuffixOrName $winTarget.EngramSuffix
         $engramSums = Find-ReleaseAsset -Release $engramRel -SuffixOrName "checksums.txt"
 
         $engramZip = Join-Path $tmpDir $engramAsset.name
@@ -261,9 +310,9 @@ try {
         $pluginDir = $repoRoot
         Write-Info "Installed local agy-cortext.exe to $BinDir"
     } else {
-        Write-Info "Fetching $Repo release ($Version)..."
+        Write-Info "Fetching $Repo release ($Version, windows-$($winTarget.Arch))..."
         $agyRel = Get-ReleaseMetadata -RepoSlug $Repo -Tag $Version
-        $agyAsset = Find-ReleaseAsset -Release $agyRel -SuffixOrName "agy-cortext-windows-x86_64.zip"
+        $agyAsset = Find-ReleaseAsset -Release $agyRel -SuffixOrName $winTarget.AgyAsset
         $agySums = Find-ReleaseAsset -Release $agyRel -SuffixOrName "SHA256SUMS.txt"
 
         $agyZip = Join-Path $tmpDir $agyAsset.name

@@ -35,13 +35,13 @@ Please read https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/docs/AI_
 
 ## 3. Manual Quick Install (~1 Minute)
 
-### Windows (`x86_64`, PowerShell)
+### Windows (`x86_64` & `arm64`, PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-### Linux (`x86_64`) & macOS (`arm64`)
+### Linux (`x86_64` & `arm64`) & macOS (`arm64` & `x86_64`)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash

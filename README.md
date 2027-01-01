@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) | [User Guide (For Humans)](docs/USER_GUIDE.md) | [AI Direct-Use Guide](docs/AI_GUIDE.md)
 
-Security-hardened, cross-platform dual-layer persistent memory plugin for Antigravity (**Windows `x86_64`**, **macOS `arm64`**, **Linux `x86_64`**). Derived from [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory) (`v0.2.0`, Apache-2.0) and [`openai/codex`](https://github.com/openai/codex) (`codex-rs/memories/` + `codex-rs/ext/memories/`, Apache-2.0).
+Security-hardened, cross-platform dual-layer persistent memory plugin for Antigravity (**Windows `x86_64` / `arm64`**, **macOS `arm64` / `x86_64`**, **Linux `x86_64` / `arm64`**). Derived from [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory) (`v0.2.0`, Apache-2.0) and [`openai/codex`](https://github.com/openai/codex) (`codex-rs/memories/` + `codex-rs/ext/memories/`, Apache-2.0).
 
 It automatically remembers decisions, bugfixes, and preferences across sessions, distills them into strictly validated Codex V2 Markdown handbooks under `~/.agy-cortext/`, and embeds a native Antigravity sidebar dashboard (**Cortext 记忆**) with zero extra daemon.
 
@@ -17,13 +17,13 @@ It automatically remembers decisions, bugfixes, and preferences across sessions,
 
 ## Quick Install
 
-Prebuilt GitHub Releases support **Windows `x86_64`**, **Linux `x86_64`**, and **macOS `arm64`** with `SHA256SUMS.txt` verification.
+Prebuilt GitHub Releases support 6 platforms — **Windows (`x86_64`, `arm64`)**, **Linux (`x86_64`, `arm64`)**, and **macOS (`arm64`, `x86_64`)** — all with `SHA256SUMS.txt` verification.
 
-### Windows (`x86_64`, PowerShell)
+### Windows (`x86_64` & `arm64`, PowerShell)
 
 #### Option A: One-Line Installer (Recommended)
 
-Downloads the latest `agy-cortext-windows-x86_64.zip` and `engram` Windows releases, verifies SHA-256 checksums, installs into `%LOCALAPPDATA%\agy-cortext\bin`, registers User `PATH` idempotently, and runs `agy plugin validate --strict` + `agy plugin install`:
+Automatically detects `x86_64` (`AMD64`) or `arm64` (`ARM64`), downloads the matching `agy-cortext-windows-{x86_64,arm64}.zip` and `engram` Windows releases, verifies SHA-256 checksums, installs into `%LOCALAPPDATA%\agy-cortext\bin`, registers User `PATH` idempotently, and runs `agy plugin validate --strict` + `agy plugin install`:
 
 ```powershell
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
@@ -37,11 +37,11 @@ cd agy-cortext
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 ```
 
-### Linux (`x86_64`) & macOS (`arm64`)
+### Linux (`x86_64` & `arm64`) & macOS (`arm64` & `x86_64`)
 
 #### Option A: One-Line Installer (Recommended)
 
-Downloads the latest `agy-cortext` (`linux-x86_64` / `darwin-arm64`) and `engram` releases over TLS 1.2+, verifies SHA-256 checksums, safely extracts archives, installs atomically into `~/.local/bin`, and runs `agy plugin validate --strict` + `agy plugin install`:
+Downloads the latest `agy-cortext` (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, or `darwin-x86_64`) and `engram` releases over TLS 1.2+, verifies SHA-256 checksums, safely extracts archives, installs atomically into `~/.local/bin`, and runs `agy plugin validate --strict` + `agy plugin install`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash

@@ -57,6 +57,20 @@ jobs:
           fi
           bash scripts/install.sh --help | grep -q -- '--from-source'
           AGY_CORTEXT_INSTALL_SOURCE_ONLY=1 source scripts/install.sh
+          resolve_target Linux x86_64 0
+          test "$AGY_TARGET" = "linux-x86_64" && test "$ENGRAM_SUFFIX" = "linux_amd64.tar.gz"
+          resolve_target Linux aarch64 0
+          test "$AGY_TARGET" = "linux-arm64" && test "$ENGRAM_SUFFIX" = "linux_arm64.tar.gz"
+          resolve_target Linux arm64 0
+          test "$AGY_TARGET" = "linux-arm64" && test "$ENGRAM_SUFFIX" = "linux_arm64.tar.gz"
+          resolve_target Darwin arm64 0
+          test "$AGY_TARGET" = "darwin-arm64" && test "$ENGRAM_SUFFIX" = "darwin_arm64.tar.gz"
+          resolve_target Darwin x86_64 0
+          test "$AGY_TARGET" = "darwin-x86_64" && test "$ENGRAM_SUFFIX" = "darwin_amd64.tar.gz"
+          if (resolve_target FreeBSD x86_64 0) 2>/dev/null; then
+            echo "::error::resolve_target failed to reject unsupported OS/arch"
+            exit 1
+          fi
           TMP_TEST="$(mktemp -d "${TMPDIR:-/tmp}/agy-install-ci.XXXXXX")"
           trap 'rm -rf "$TMP_TEST"' EXIT
           mkdir -p "$TMP_TEST/src/bin" "$TMP_TEST/src/plugin/assets"
@@ -112,9 +126,17 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Ensure-Directory','Expand-ZipSafe') }, $true)
-          if ($funcs.Count -ne 2) { throw "Expected Ensure-Directory and Expand-ZipSafe, found $($funcs.Count)" }
+          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Ensure-Directory','Expand-ZipSafe','Resolve-WindowsTarget') }, $true)
+          if ($funcs.Count -ne 3) { throw "Expected Ensure-Directory, Expand-ZipSafe, and Resolve-WindowsTarget, found $($funcs.Count)" }
           foreach ($fn in $funcs) { Invoke-Expression $fn.Extent.Text }
+          $tX64 = Resolve-WindowsTarget -Arch 'AMD64'
+          if ($null -eq $tX64 -or $tX64.AgyAsset -ne 'agy-cortext-windows-x86_64.zip' -or $tX64.EngramSuffix -ne 'windows_amd64.zip') { throw "AMD64 target resolution failed" }
+          $tX64Alt = Resolve-WindowsTarget -Arch 'X64'
+          if ($null -eq $tX64Alt -or $tX64Alt.AgyAsset -ne 'agy-cortext-windows-x86_64.zip') { throw "X64 target resolution failed" }
+          $tArm = Resolve-WindowsTarget -Arch 'ARM64'
+          if ($null -eq $tArm -or $tArm.AgyAsset -ne 'agy-cortext-windows-arm64.zip' -or $tArm.EngramSuffix -ne 'windows_arm64.zip') { throw "ARM64 target resolution failed" }
+          $tBad = Resolve-WindowsTarget -Arch 'X86'
+          if ($null -ne $tBad) { throw "Expected unsupported arch X86 to return null" }
           Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
           $tmp = Join-Path ([IO.Path]::GetTempPath()) ("install-ps1-ci-" + [Guid]::NewGuid().ToString("N"))
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null

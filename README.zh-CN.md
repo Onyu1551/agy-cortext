@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文 | [人类使用指南](docs/USER_GUIDE.zh-CN.md) | [AI 直接执行手册](docs/AI_GUIDE.md)
 
-面向 Antigravity 的安全加固、全平台双层持久化记忆插件（原生支持 **Windows `x86_64`**、**macOS `arm64`**、**Linux `x86_64`**）。本项目衍生自 [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory)（`v0.2.0`，Apache-2.0）与 [`openai/codex`](https://github.com/openai/codex)（`codex-rs/memories/` 与 `codex-rs/ext/memories/`，Apache-2.0）。
+面向 Antigravity 的安全加固、全平台双层持久化记忆插件（原生支持 **Windows `x86_64` / `arm64`**、**macOS `arm64` / `x86_64`**、**Linux `x86_64` / `arm64`**）。本项目衍生自 [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory)（`v0.2.0`，Apache-2.0）与 [`openai/codex`](https://github.com/openai/codex)（`codex-rs/memories/` 与 `codex-rs/ext/memories/`，Apache-2.0）。
 
 它能在日常对话中自动沉淀架构决策、Bugfix 和个人偏好，定期提炼为严格校验的 Codex V2 双层 Markdown 手册（存储于 `~/.agy-cortext/`），并在 Antigravity 左侧边栏内嵌原生管理面板（**Cortext 记忆**），无需额外常驻服务。
 
@@ -17,13 +17,13 @@
 
 ## 快速安装
 
-预编译 GitHub Release 支持 **Windows `x86_64`**、**Linux `x86_64`** 与 **macOS `arm64`**，全部附带 `SHA256SUMS.txt` 校验。
+预编译 GitHub Release 支持全部 6 大平台——**Windows（`x86_64`、`arm64`）**、**Linux（`x86_64`、`arm64`）** 与 **macOS（`arm64`、`x86_64`）**，全部附带 `SHA256SUMS.txt` 校验。
 
-### Windows（`x86_64`，PowerShell）
+### Windows（`x86_64` / `arm64`，PowerShell）
 
 #### 方式一：一键安装脚本（推荐）
 
-自动从 GitHub Release 下载 `agy-cortext-windows-x86_64.zip` 与 `engram` Windows 版，校验 SHA-256，安装至 `%LOCALAPPDATA%\agy-cortext\bin`，幂等写入用户 `PATH`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
+自动识别 `x86_64`（`AMD64`）或 `arm64`（`ARM64`），从 GitHub Release 下载对应的 `agy-cortext-windows-{x86_64,arm64}.zip` 与 `engram` Windows 版，校验 SHA-256，安装至 `%LOCALAPPDATA%\agy-cortext\bin`，幂等写入用户 `PATH`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
 
 ```powershell
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
@@ -37,11 +37,11 @@ cd agy-cortext
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 ```
 
-### Linux（`x86_64`）与 macOS（`arm64`）
+### Linux（`x86_64` / `arm64`）与 macOS（`arm64` / `x86_64`）
 
 #### 方式一：一键安装脚本（推荐）
 
-通过 TLS 1.2+ 自动从 GitHub Release 下载 `agy-cortext`（`linux-x86_64` / `darwin-arm64`）与 `engram`，校验 SHA-256 并安全解包，原子安装至 `~/.local/bin`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
+通过 TLS 1.2+ 自动从 GitHub Release 下载对应架构的 `agy-cortext`（`linux-x86_64` / `linux-arm64` / `darwin-arm64` / `darwin-x86_64`）与 `engram`，校验 SHA-256 并安全解包，原子安装至 `~/.local/bin`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install or upgrade agy-cortext (and optionally engram) on Linux x86_64 and macOS arm64.
+# Install or upgrade agy-cortext (and optionally engram) on Linux (x86_64, arm64) and macOS (arm64, x86_64).
 # Supports prebuilt GitHub Releases (with SHA-256 verification and safe tar extraction)
 # as well as building from a local repository checkout via --from-source.
 
@@ -139,25 +139,21 @@ resolve_target() {
       AGY_TARGET="linux-x86_64"
       ENGRAM_SUFFIX="linux_amd64.tar.gz"
       ;;
+    Linux/aarch64|Linux/arm64)
+      AGY_TARGET="linux-arm64"
+      ENGRAM_SUFFIX="linux_arm64.tar.gz"
+      ;;
     Darwin/arm64)
       AGY_TARGET="darwin-arm64"
       ENGRAM_SUFFIX="darwin_arm64.tar.gz"
       ;;
-    Linux/aarch64|Linux/arm64)
-      ENGRAM_SUFFIX="linux_arm64.tar.gz"
-      if [[ "$from_source" -ne 1 ]]; then
-        die "Prebuilt release targets Linux/x86_64 and Darwin/arm64; detected ${os}/${arch}. Re-run with --from-source."
-      fi
-      ;;
     Darwin/x86_64)
+      AGY_TARGET="darwin-x86_64"
       ENGRAM_SUFFIX="darwin_amd64.tar.gz"
-      if [[ "$from_source" -ne 1 ]]; then
-        die "Prebuilt release targets Linux/x86_64 and Darwin/arm64; detected ${os}/${arch}. Re-run with --from-source."
-      fi
       ;;
     *)
       if [[ "$from_source" -ne 1 ]]; then
-        die "Prebuilt release targets Linux/x86_64 and Darwin/arm64; detected ${os}/${arch}. Re-run with --from-source."
+        die "Prebuilt release targets Linux (x86_64, arm64) and macOS (arm64, x86_64); detected ${os}/${arch}. Re-run with --from-source."
       fi
       ;;
   esac

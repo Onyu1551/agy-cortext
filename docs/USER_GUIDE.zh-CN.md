@@ -35,13 +35,13 @@
 
 ## 3. 手动快速安装（约 1 分钟）
 
-### Windows（`x86_64`，PowerShell）
+### Windows（`x86_64` / `arm64`，PowerShell）
 
 ```powershell
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-### Linux（`x86_64`）与 macOS（`arm64`）
+### Linux（`x86_64` / `arm64`）与 macOS（`arm64` / `x86_64`）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash

@@ -19,16 +19,40 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: linux-x86_64
+            rust_target: ''
             archive: tar.gz
             bin_ext: ''
+            run_tests: true
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            rust_target: ''
+            archive: tar.gz
+            bin_ext: ''
+            run_tests: true
           - os: macos-26
             target: darwin-arm64
+            rust_target: ''
             archive: tar.gz
             bin_ext: ''
+            run_tests: true
+          - os: macos-26
+            target: darwin-x86_64
+            rust_target: x86_64-apple-darwin
+            archive: tar.gz
+            bin_ext: ''
+            run_tests: false
           - os: windows-latest
             target: windows-x86_64
+            rust_target: ''
             archive: zip
             bin_ext: '.exe'
+            run_tests: true
+          - os: windows-11-arm
+            target: windows-arm64
+            rust_target: ''
+            archive: zip
+            bin_ext: '.exe'
+            run_tests: true
 
     steps:
       - name: Checkout
@@ -73,17 +97,34 @@ jobs:
         with:
           components: clippy
 
+      - name: Add cross-compilation Rust target
+        if: matrix.rust_target != ''
+        run: rustup target add ${{ matrix.rust_target }}
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Run Clippy
+        if: matrix.rust_target == ''
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy (cross target)
+        if: matrix.rust_target != ''
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.rust_target }} -- -D warnings
+
       - name: Run workspace tests
+        if: matrix.run_tests
         run: cargo test --workspace
 
       - name: Build release binary
+        if: matrix.rust_target == ''
         run: cargo build --release -p agy-cortext-cli
+
+      - name: Build release binary (cross target)
+        if: matrix.rust_target != ''
+        run: cargo build --release --target ${{ matrix.rust_target }} -p agy-cortext-cli
 
       - name: Assemble release archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -94,7 +135,15 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE/bin" "$STAGE/scripts" "$STAGE/plugin/assets" "$STAGE/plugin/rules" "$STAGE/plugin/skills/cortext-consolidate" "$STAGE/plugin/agents"
 
-          cp "target/release/agy-cortext${{ matrix.bin_ext }}" "$STAGE/bin/agy-cortext${{ matrix.bin_ext }}"
+          if [[ -n "${{ matrix.rust_target }}" ]]; then
+            BIN_PATH="target/${{ matrix.rust_target }}/release/agy-cortext${{ matrix.bin_ext }}"
+          else
+            BIN_PATH="target/release/agy-cortext${{ matrix.bin_ext }}"
+          fi
+          if [[ "${{ matrix.target }}" == "darwin-x86_64" ]]; then
+            file "$BIN_PATH" | grep -q 'x86_64'
+          fi
+          cp "$BIN_PATH" "$STAGE/bin/agy-cortext${{ matrix.bin_ext }}"
           chmod 0755 "$STAGE/bin/agy-cortext${{ matrix.bin_ext }}"
           cp scripts/install.sh "$STAGE/scripts/install.sh"
           chmod 0755 "$STAGE/scripts/install.sh"
@@ -122,7 +171,12 @@ jobs:
             "$stage/plugin/skills/cortext-consolidate", `
             "$stage/plugin/agents" | Out-Null
 
-          Copy-Item "target/release/agy-cortext${{ matrix.bin_ext }}" "$stage/bin/agy-cortext${{ matrix.bin_ext }}"
+          $binPath = if ("${{ matrix.rust_target }}" -ne "") {
+            "target/${{ matrix.rust_target }}/release/agy-cortext${{ matrix.bin_ext }}"
+          } else {
+            "target/release/agy-cortext${{ matrix.bin_ext }}"
+          }
+          Copy-Item $binPath "$stage/bin/agy-cortext${{ matrix.bin_ext }}"
           Copy-Item "scripts/install.ps1" "$stage/scripts/install.ps1"
 
           Copy-Item plugin.json, hooks.json, mcp_config.json, LICENSE, NOTICE, CHANGELOG.md, README.md "$stage/plugin/"

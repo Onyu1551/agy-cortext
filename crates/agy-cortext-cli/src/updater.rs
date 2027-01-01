@@ -216,28 +216,39 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-pub fn platform_asset_name() -> Result<&'static str> {
-    match (env::consts::OS, env::consts::ARCH) {
+pub fn platform_asset_name_for(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("agy-cortext-linux-x86_64.tar.gz"),
+        ("linux", "aarch64") => Ok("agy-cortext-linux-arm64.tar.gz"),
         ("macos", "aarch64") => Ok("agy-cortext-darwin-arm64.tar.gz"),
+        ("macos", "x86_64") => Ok("agy-cortext-darwin-x86_64.tar.gz"),
         ("windows", "x86_64") => Ok("agy-cortext-windows-x86_64.zip"),
+        ("windows", "aarch64") => Ok("agy-cortext-windows-arm64.zip"),
         (os, arch) => bail!("unsupported platform for prebuilt agy-cortext update: {os}/{arch}"),
     }
 }
 
-pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
-    let os = match env::consts::OS {
+pub fn platform_asset_name() -> Result<&'static str> {
+    platform_asset_name_for(env::consts::OS, env::consts::ARCH)
+}
+
+pub fn engram_asset_os_arch_for(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
+    let os = match os {
         "linux" => "linux",
         "macos" => "darwin",
         "windows" => "windows",
         other => bail!("unsupported OS for engram update: {other}"),
     };
-    let arch = match env::consts::ARCH {
+    let arch = match arch {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         other => bail!("unsupported arch for engram update: {other}"),
     };
     Ok((os, arch))
+}
+
+pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
+    engram_asset_os_arch_for(env::consts::OS, env::consts::ARCH)
 }
 
 fn set_executable_mode(path: &Path) -> std::io::Result<()> {
@@ -3656,5 +3667,45 @@ mod tests {
         assert!(!low.contains("<script"), "logo.svg must not contain <script");
         assert!(!low.contains("@import"), "logo.svg must not import external fonts/styles");
         assert!(!low.contains("foreignobject"), "logo.svg must stay pure vector SVG");
+    }
+
+    #[test]
+    fn platform_and_engram_asset_mapping_covers_all_six_architectures() {
+        let matrix = [
+            ("linux", "x86_64", "agy-cortext-linux-x86_64.tar.gz", ("linux", "amd64")),
+            ("linux", "aarch64", "agy-cortext-linux-arm64.tar.gz", ("linux", "arm64")),
+            ("macos", "aarch64", "agy-cortext-darwin-arm64.tar.gz", ("darwin", "arm64")),
+            ("macos", "x86_64", "agy-cortext-darwin-x86_64.tar.gz", ("darwin", "amd64")),
+            ("windows", "x86_64", "agy-cortext-windows-x86_64.zip", ("windows", "amd64")),
+            ("windows", "aarch64", "agy-cortext-windows-arm64.zip", ("windows", "arm64")),
+        ];
+        for (os, arch, expected_asset, expected_engram) in matrix {
+            assert_eq!(
+                platform_asset_name_for(os, arch).unwrap(),
+                expected_asset,
+                "platform_asset_name_for({os}, {arch})"
+            );
+            assert_eq!(
+                engram_asset_os_arch_for(os, arch).unwrap(),
+                expected_engram,
+                "engram_asset_os_arch_for({os}, {arch})"
+            );
+        }
+
+        for (bad_os, bad_arch) in [
+            ("freebsd", "x86_64"),
+            ("linux", "riscv64"),
+            ("windows", "x86"),
+            ("macos", "arm"),
+        ] {
+            assert!(
+                platform_asset_name_for(bad_os, bad_arch).is_err(),
+                "expected unsupported platform ({bad_os}, {bad_arch}) to fail"
+            );
+            assert!(
+                engram_asset_os_arch_for(bad_os, bad_arch).is_err(),
+                "expected unsupported engram target ({bad_os}, {bad_arch}) to fail"
+            );
+        }
     }
 }

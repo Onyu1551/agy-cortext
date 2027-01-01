@@ -59,9 +59,9 @@ command -v agy-cortext >/dev/null 2>&1 && agy-cortext status --cwd .
 ## Phase 1: Install (Skip If Already Installed & Current)
 
 ### Supported Prebuilt Targets
-- Windows `x86_64` (`AMD64`): `scripts/install.ps1`
-- Linux `x86_64` & macOS `arm64`: `scripts/install.sh`
-- Other architectures (`linux-arm64`, `darwin-x86_64`, `windows-arm64`): clone repo and pass `-FromSource` (Windows) or `--from-source` (Unix).
+- Windows `x86_64` (`AMD64`) & `arm64` (`ARM64`): `scripts/install.ps1`
+- Linux `x86_64` / `arm64` & macOS `arm64` / `x86_64`: `scripts/install.sh`
+- Other architectures: clone repo and pass `-FromSource` (Windows) or `--from-source` (Unix).
 
 ### Run Installer
 
