@@ -15,7 +15,9 @@ use crate::external_sessions::{
     quick_scan_external_file, resolve_external_repo, sanitize_git_remote_url, secs_f64_to_rfc3339,
 };
 use crate::repo_id::RepoInfo;
-use crate::state_db::{ExternalSessionCacheRow, SessionRow, StateDb, parse_utc_timestamp};
+use crate::state_db::{
+    EXTERNAL_CACHE_PARSER_VERSION, ExternalSessionCacheRow, SessionRow, StateDb, parse_utc_timestamp,
+};
 use crate::transcript::{
     ConversationIndex, EligibilityOpts, ParsedTranscript, RepoResolver, SessionFile,
     THREAD_SCAN_LIMIT, discover_sessions, infer_workspace_from_paths, is_eligible, parse_transcript,
@@ -296,6 +298,7 @@ fn meta_to_cache_row(
         title: meta.title.clone(),
         created_at: meta.created_at.clone(),
         skip_reason: meta.skip_reason.clone(),
+        parser_version: EXTERNAL_CACHE_PARSER_VERSION,
     }
 }
 

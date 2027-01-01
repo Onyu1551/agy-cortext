@@ -100,6 +100,9 @@ enum Command {
         /// Preserve `extensions/` (including `ad_hoc/notes/` and custom extensions) when resetting `all`.
         #[arg(long)]
         keep_extensions: bool,
+        /// Also purge `forgotten` session tombstones (preserved by default).
+        #[arg(long)]
+        purge_tombstones: bool,
     },
     /// Check for or apply updates for agy-cortext and optionally engram.
     Update {
@@ -415,11 +418,11 @@ fn main() -> ExitCode {
             };
             ("forget", res.and_then(|r| Ok(serde_json::to_value(r)?)))
         }
-        Command::Reset { scope, yes, keep_extensions } => {
+        Command::Reset { scope, yes, keep_extensions, purge_tombstones } => {
             let res = if !yes {
                 Err(anyhow::anyhow!("refusing to reset scope `{scope}` without --yes"))
             } else {
-                control::reset_scope_with_opts(&ctx, &scope, keep_extensions)
+                control::reset_scope_full(&ctx, &scope, keep_extensions, purge_tombstones)
             };
             ("reset", res)
         }

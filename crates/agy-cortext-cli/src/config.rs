@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,8 @@ pub const ENV_MEMORY_HOME: &str = "AGY_CORTEXT_HOME";
 pub const ENV_BRAIN_DIRS: &str = "AGY_CORTEXT_BRAIN_DIRS";
 /// Env var overriding the `engram` binary location.
 pub const ENV_ENGRAM_BIN: &str = "AGY_CORTEXT_ENGRAM_BIN";
+/// Standard Engram binary env var fallback (shared with standalone `engram` tooling).
+pub const ENV_ENGRAM_BIN_FALLBACK: &str = "ENGRAM_BIN";
 /// Engram's own data-dir override (shared with the `engram` binary).
 pub const ENV_ENGRAM_DATA_DIR: &str = "ENGRAM_DATA_DIR";
 /// Env var enabling/disabling Plan B automatic background consolidation (`0`/`false`/`off` disables).
@@ -243,6 +245,116 @@ pub fn normalize_phase1_protocol(raw: &str) -> Option<&'static str> {
         "openai_chat" | "chat_completions" | "openai_chat_completions" | "openai" => Some(PROTOCOL_OPENAI_CHAT),
         _ => None,
     }
+}
+
+/// Validate a GitHub repository slug (`owner/repo`) for `AGY_CORTEXT_UPDATE_REPO`.
+pub fn is_valid_update_repo_slug(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part != "."
+            && part != ".."
+            && !part.contains("..")
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    valid_part(owner) && valid_part(repo)
+}
+
+/// Validate a gateway base URL: `http://` or `https://`, no spaces/control chars,
+/// non-empty authority, and no embedded `user:pass@` userinfo.
+pub fn is_valid_gateway_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.contains('@')
+}
+
+/// Configure a child process not to flash a console window on Windows.
+pub(crate) fn apply_no_window_flag(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Configure a background/detached child process so it runs silently without a console window
+/// on Windows and in its own process group on Unix/Windows.
+#[allow(dead_code)]
+pub(crate) fn apply_detached_spawn_flags(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Resolve the user's home directory across POSIX and Windows (`HOME` -> `USERPROFILE` -> `HOMEDRIVE`+`HOMEPATH`).
+pub fn resolve_home_dir() -> PathBuf {
+    resolve_home_dir_with(|k| env::var_os(k))
+}
+
+fn resolve_home_dir_with(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(h) = get("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(h);
+    }
+    if let Some(p) = get("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let (Some(drive), Some(path)) = (
+        get("HOMEDRIVE").filter(|v| !v.is_empty()),
+        get("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        return PathBuf::from(combined);
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn parse_brain_dirs(raw: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
+    env::split_paths(raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| {
+            let s = p.to_string_lossy();
+            expand_tilde(s.trim(), home)
+        })
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
 }
 
 pub fn is_valid_env_var_name(raw: &str) -> bool {
@@ -656,7 +768,7 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
         data.phase1.native_model = p1_native;
     }
     let gw_url = data.phase1.gateway_url.trim().to_string();
-    if gw_url.is_empty() || gw_url.chars().any(char::is_control) {
+    if gw_url.is_empty() || !is_valid_gateway_url(&gw_url) {
         data.phase1.gateway_url = DEFAULT_PHASE1_GATEWAY_URL.to_string();
     } else {
         data.phase1.gateway_url = gw_url;
@@ -774,19 +886,11 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if gateway_model.len() > 200 || gateway_model.chars().any(char::is_control) {
         bail!("phase1.gateway_model must be a single-line string (<= 200 chars)");
     }
-    if !gateway_url.is_empty()
-        && ((!gateway_url.starts_with("http://") && !gateway_url.starts_with("https://"))
-            || gateway_url.chars().any(|c| c.is_whitespace() || c.is_control()))
-    {
-        bail!("phase1.gateway_url must be a valid http:// or https:// URL without spaces");
+    if !gateway_url.is_empty() && !is_valid_gateway_url(gateway_url) {
+        bail!("phase1.gateway_url must be a valid http:// or https:// URL without spaces or embedded credentials");
     }
-    if backend == BACKEND_GATEWAY {
-        if gateway_url.is_empty() {
-            bail!("phase1.gateway_url is required when phase1.backend is `gateway`");
-        }
-        if gateway_model.is_empty() {
-            bail!("phase1.gateway_model is required when phase1.backend is `gateway` (connect to gateway and select a model)");
-        }
+    if backend == BACKEND_GATEWAY && gateway_url.is_empty() {
+        bail!("phase1.gateway_url is required when phase1.backend is `gateway`");
     }
     let gateway_api_key_env = data.phase1.gateway_api_key_env.trim();
     if !gateway_api_key_env.is_empty() && !is_valid_env_var_name(gateway_api_key_env) {
@@ -1026,9 +1130,7 @@ where
     }
     if let Some(raw) = env_get(ENV_PHASE1_GATEWAY_URL) {
         let trimmed = raw.trim().to_string();
-        if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if is_valid_gateway_url(&trimmed) {
             effective.phase1.gateway_url = trimmed.clone();
             env_overrides.insert(
                 "phase1.gateway_url".to_string(),
@@ -1196,24 +1298,52 @@ pub fn ensure_config_gitignored(memory_root: &Path) -> Result<()> {
         .with_context(|| format!("update {}/.gitignore", memory_root.display()))
 }
 
-/// Validate and atomically write `<memory_root>/config.json` (`config.json.tmp` -> `rename`).
+/// Validate and atomically write `<memory_root>/config.json` via a unique temp file + `rename`.
 pub fn save_config_data(memory_root: &Path, data: &ConfigData) -> Result<ConfigData> {
     let validated = validate_config_data(data)?;
     fs::create_dir_all(memory_root).with_context(|| format!("create {}", memory_root.display()))?;
     ensure_config_gitignored(memory_root)?;
 
     let target = memory_root.join(CONFIG_FILENAME);
-    let tmp = memory_root.join(CONFIG_TMP_FILENAME);
+    let unique = format!(
+        "{CONFIG_TMP_FILENAME}.{}.{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    let tmp = memory_root.join(&unique);
     let persisted = PersistedConfigFile::from(&validated);
     let mut payload = serde_json::to_string_pretty(&persisted)?;
     payload.push('\n');
 
-    {
-        let mut file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("create {}", tmp.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
         file.write_all(payload.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
         file.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, &target).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
     Ok(validated)
 }
 
@@ -1258,10 +1388,7 @@ pub struct Ctx {
 impl Ctx {
     /// Build the context from the process environment and `~/.agy-cortext/config.json`.
     pub fn from_env() -> Ctx {
-        let home = env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/root"));
+        let home = resolve_home_dir();
         let mut ctx = Ctx::for_home(&home);
         // Enable live wall-clock progression in real CLI/server runtime (tests using `for_home` keep deterministic `now`).
         ctx.live_clock_started = Some(std::time::Instant::now());
@@ -1271,20 +1398,18 @@ impl Ctx {
         if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
             ctx.memory_root = expand_tilde(&root, &home);
         }
-        if let Some(dirs) = non_empty_env(ENV_BRAIN_DIRS) {
-            ctx.brain_dirs = dirs
-                .split(':')
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| expand_tilde(s.trim(), &home))
-                .collect();
+        if let Some(dirs) = env::var_os(ENV_BRAIN_DIRS).filter(|v| !v.is_empty()) {
+            ctx.brain_dirs = parse_brain_dirs(&dirs, &home);
         }
         if let Some(dir) = non_empty_env(ENV_ENGRAM_DATA_DIR) {
             ctx.engram_data_dir = expand_tilde(&dir, &home);
         }
-        if let Some(bin) = non_empty_env(ENV_ENGRAM_BIN) {
+        if let Some(bin) = non_empty_env(ENV_ENGRAM_BIN).or_else(|| non_empty_env(ENV_ENGRAM_BIN_FALLBACK)) {
             ctx.engram_bin_override = Some(expand_tilde(&bin, &home));
         }
-        if let Some(repo) = non_empty_env(ENV_UPDATE_REPO) {
+        if let Some(repo) = non_empty_env(ENV_UPDATE_REPO)
+            && is_valid_update_repo_slug(&repo)
+        {
             ctx.update_repo = repo.trim().to_string();
         }
         if let Some(raw) = non_empty_env(ENV_PHASE1_MAX_CHARS)
@@ -1460,28 +1585,83 @@ impl Ctx {
         self.memory_paths().project_dir(repo_id)
     }
 
-    /// Resolve the `engram` binary: explicit override, `/usr/local/bin/engram`,
-    /// `~/.local/bin/engram`, then `$PATH`.
+    /// Resolve the `engram` binary across platforms:
+    /// - Windows: `ENGRAM_BIN` override -> `PATH` -> `%LOCALAPPDATA%\agy-cortext\bin\engram.exe` -> `~/.local/bin/engram.exe`
+    /// - Unix: `ENGRAM_BIN` override -> default (`/usr/local/bin/engram`) -> `~/.local/bin/engram` -> `$PATH` -> `/opt/homebrew/bin/engram`
     pub fn engram_bin(&self) -> Option<PathBuf> {
-        self.engram_bin_with_default(Path::new(DEFAULT_ENGRAM_BIN))
+        self.engram_bin_with_env(
+            Path::new(DEFAULT_ENGRAM_BIN),
+            env::var_os("PATH").as_deref(),
+            env::var_os("LOCALAPPDATA").as_deref(),
+        )
     }
 
+    #[cfg(unix)]
+    #[allow(dead_code)]
     fn engram_bin_with_default(&self, default_bin: &Path) -> Option<PathBuf> {
+        self.engram_bin_with_env(default_bin, env::var_os("PATH").as_deref(), None)
+    }
+
+    fn engram_bin_with_env(
+        &self,
+        default_bin: &Path,
+        path_var: Option<&std::ffi::OsStr>,
+        local_app_data: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
         if let Some(bin) = &self.engram_bin_override {
             return is_executable(bin).then(|| bin.clone());
         }
-        if is_executable(default_bin) {
-            return Some(default_bin.to_path_buf());
+        #[cfg(windows)]
+        {
+            let _ = default_bin;
+            if let Some(path) = path_var {
+                for dir in env::split_paths(path) {
+                    for name in ["engram.exe", "engram"] {
+                        let candidate = dir.join(name);
+                        if is_executable(&candidate) {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            if let Some(lad) = local_app_data.filter(|v| !v.is_empty()) {
+                let candidate = PathBuf::from(lad)
+                    .join("agy-cortext")
+                    .join("bin")
+                    .join("engram.exe");
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            let user_local = self.home.join(".local").join("bin").join("engram.exe");
+            if is_executable(&user_local) {
+                return Some(user_local);
+            }
+            None
         }
-        let bin_name = if cfg!(windows) { "engram.exe" } else { "engram" };
-        let user_local = self.home.join(".local/bin").join(bin_name);
-        if is_executable(&user_local) {
-            return Some(user_local);
+        #[cfg(not(windows))]
+        {
+            let _ = local_app_data;
+            if is_executable(default_bin) {
+                return Some(default_bin.to_path_buf());
+            }
+            let user_local = self.home.join(".local/bin/engram");
+            if is_executable(&user_local) {
+                return Some(user_local);
+            }
+            if let Some(path) = path_var
+                && let Some(found) = env::split_paths(path)
+                    .map(|dir| dir.join("engram"))
+                    .find(|candidate| is_executable(candidate))
+            {
+                return Some(found);
+            }
+            let homebrew = Path::new("/opt/homebrew/bin/engram");
+            if is_executable(homebrew) {
+                return Some(homebrew.to_path_buf());
+            }
+            None
         }
-        let path = env::var_os("PATH")?;
-        env::split_paths(&path)
-            .map(|dir| dir.join(bin_name))
-            .find(|candidate| is_executable(candidate))
     }
 
     /// Expand `~` / `$HOME` prefixes against this context's home.
@@ -1499,7 +1679,7 @@ pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     if raw == "~" || raw == "$HOME" || raw == "${HOME}" {
         return home.to_path_buf();
     }
-    for prefix in ["~/", "$HOME/", "${HOME}/"] {
+    for prefix in ["~/", "~\\", "$HOME/", "$HOME\\", "${HOME}/", "${HOME}\\"] {
         if let Some(rest) = raw.strip_prefix(prefix) {
             return home.join(rest);
         }
@@ -1667,10 +1847,11 @@ mod tests {
         bad_model.manual_consolidate.model = "   ".into();
         assert!(save_config_data(&mem_root, &bad_model).is_err());
 
-        // Phase 1 gateway mode requires an exact gateway_model and rejects raw secrets in api_key_env.
-        let mut bad_gw_empty = custom.clone();
-        bad_gw_empty.phase1.gateway_model = " ".into();
-        assert!(save_config_data(&mem_root, &bad_gw_empty).is_err());
+        // Phase 1 gateway mode allows saving empty gateway_model (model required on consolidation),
+        // while still rejecting raw secrets in api_key_env.
+        let mut gw_empty_ok = custom.clone();
+        gw_empty_ok.phase1.gateway_model = " ".into();
+        assert!(save_config_data(&mem_root, &gw_empty_ok).is_ok());
 
         let mut bad_gw_key = custom.clone();
         bad_gw_key.phase1.gateway_api_key_env = "sk-proj-secret123".into();
@@ -2031,5 +2212,93 @@ mod tests {
         fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(ctx.engram_bin_with_default(&missing_default), Some(user_bin));
+    }
+
+    #[test]
+    fn resolves_windows_userprofile_and_split_paths_and_tilde_backslash() {
+        let home = Path::new(if cfg!(windows) { r"C:\Users\测试" } else { "/tmp/u" });
+        assert_eq!(expand_tilde(r"~\docs\notes", home), home.join(r"docs\notes"));
+        assert_eq!(expand_tilde(r"$HOME\docs", home), home.join("docs"));
+        assert_eq!(expand_tilde(r"${HOME}\docs", home), home.join("docs"));
+
+        // HOME -> USERPROFILE -> HOMEDRIVE+HOMEPATH resolution order (no /root fallback).
+        let h1 = resolve_home_dir_with(|k| match k {
+            "USERPROFILE" => Some(std::ffi::OsString::from(r"C:\Users\测试")),
+            _ => None,
+        });
+        assert_eq!(h1, PathBuf::from(r"C:\Users\测试"));
+
+        let h2 = resolve_home_dir_with(|k| match k {
+            "HOMEDRIVE" => Some(std::ffi::OsString::from("D:")),
+            "HOMEPATH" => Some(std::ffi::OsString::from(r"\Users\dev")),
+            _ => None,
+        });
+        assert_eq!(h2, PathBuf::from(r"D:\Users\dev"));
+
+        let joined = env::join_paths([home.join("brain1"), PathBuf::from("~/brain2")]).unwrap();
+        let parsed = parse_brain_dirs(&joined, home);
+        assert_eq!(parsed, vec![home.join("brain1"), home.join("brain2")]);
+
+        #[cfg(windows)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let ctx = Ctx::for_home(tmp.path());
+            let lad = tmp.path().join("LocalAppData");
+            let lad_bin = lad.join("agy-cortext").join("bin").join("engram.exe");
+            fs::create_dir_all(lad_bin.parent().unwrap()).unwrap();
+            fs::write(&lad_bin, b"stub").unwrap();
+            let found = ctx.engram_bin_with_env(
+                Path::new(DEFAULT_ENGRAM_BIN),
+                Some(std::ffi::OsStr::new("")),
+                Some(lad.as_os_str()),
+            );
+            assert_eq!(found, Some(lad_bin));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_update_repo_env() {
+        assert!(is_valid_update_repo_slug("Onyu1551/agy-cortext"));
+        assert!(is_valid_update_repo_slug("org_1/repo.name-2"));
+        for bad in [
+            "",
+            "just-owner",
+            "a/b/c",
+            "../evil",
+            "owner/..",
+            "owner/repo..x",
+            "https://github.com/Onyu1551/agy-cortext",
+            "owner/repo name",
+            "owner/repo?foo=1",
+        ] {
+            assert!(!is_valid_update_repo_slug(bad), "expected reject for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn allows_saving_gateway_url_without_model_and_rejects_url_userinfo() {
+        let mut cfg = ConfigData::default();
+        cfg.phase1.backend = BACKEND_GATEWAY.into();
+        cfg.phase1.gateway_url = "https://gateway.example.com".into();
+        cfg.phase1.gateway_api_key_env = "MY_GATEWAY_KEY".into();
+        cfg.phase1.gateway_model = String::new();
+        assert!(
+            validate_config_data(&cfg).is_ok(),
+            "gateway_model may be empty on save so user can save URL + key env before fetching models"
+        );
+
+        let mut with_userinfo = cfg.clone();
+        with_userinfo.phase1.gateway_url = "https://user:secret@gateway.example.com".into();
+        assert!(
+            validate_config_data(&with_userinfo).is_err(),
+            "embedded userinfo in gateway_url must be rejected"
+        );
+
+        let mut with_token_only = cfg;
+        with_token_only.phase1.gateway_url = "http://token@127.0.0.1:8241".into();
+        assert!(
+            validate_config_data(&with_token_only).is_err(),
+            "embedded user@ in gateway_url must be rejected"
+        );
     }
 }

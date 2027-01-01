@@ -79,11 +79,24 @@ pub fn resolve_repo(cwd: &Path) -> RepoInfo {
         }
     let base = git_root.clone().unwrap_or_else(|| abs.clone());
     let path_str = base.to_string_lossy().to_string();
+    let hash_input = path_hash_key(&base);
     let name = base
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "root".to_string());
-    build(&path_str, &name, RepoIdSource::Path(path_str.clone()), git_root)
+    build(&hash_input, &name, RepoIdSource::Path(path_str), git_root)
+}
+
+fn path_hash_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
 }
 
 fn build(hash_input: &str, name: &str, source: RepoIdSource, git_root: Option<PathBuf>) -> RepoInfo {
@@ -195,11 +208,69 @@ pub fn is_valid_repo_id(s: &str) -> bool {
     }
 }
 
+/// Detect a Windows drive-letter local path (`C:\...`, `C:/...`) or UNC path (`\\server\share`).
+fn is_windows_local_remote(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    s.starts_with(r"\\")
+}
+
+/// Normalize a Windows local path (or `file:///C:/...` path) into lowercase forward-slash form.
+fn normalize_windows_local_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/');
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let tail = &s[2..];
+        let segments: Vec<&str> = tail
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        let mut path = segments.join("/");
+        while let Some(stripped) = path.strip_suffix(".git") {
+            path = stripped.trim_end_matches('/').to_string();
+        }
+        if path.is_empty() {
+            return Some(format!("{drive}:"));
+        }
+        return Some(format!("{drive}:/{path}"));
+    }
+    let segments: Vec<&str> = s
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let mut path = segments.join("/");
+    while let Some(stripped) = path.strip_suffix(".git") {
+        path = stripped.trim_end_matches('/').to_string();
+    }
+    (!path.is_empty()).then_some(path)
+}
+
 /// Normalize a git remote URL to `host/owner/repo` (or a cleaned local path).
 pub fn normalize_remote_url(url: &str) -> Option<String> {
-    let lower = url.trim().to_lowercase();
-    if lower.is_empty() {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("file://") {
+        let local = rest.strip_prefix("localhost").unwrap_or(rest);
+        if is_windows_local_remote(local.trim_start_matches('/')) {
+            return normalize_windows_local_path(local);
+        }
+    }
+    if is_windows_local_remote(&lower) {
+        return normalize_windows_local_path(&lower);
     }
     let (host, path) = if let Some(idx) = lower.find("://") {
         let rest = &lower[idx + 3..];
@@ -207,25 +278,16 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
         (strip_user_and_port(hostpart), path.to_string())
     } else if let Some(colon) = lower.find(':') {
         let (before, after) = (&lower[..colon], &lower[colon + 1..]);
-        if before.contains('/') || before.is_empty() {
-            (String::new(), lower.clone())
+        if before.contains('/') || before.contains('\\') || before.is_empty() {
+            (String::new(), lower.replace('\\', "/"))
         } else {
-            // scp-like syntax: [user@]host[:port]/path or [user@]host:path
+            // Standard git SCP-like syntax: `[user@]host:path` (never strip numeric orgs as ports;
+            // explicit ports in git require `ssh://host:port/path`).
             let host = before.rsplit('@').next().unwrap_or(before).to_string();
-            let path = match after.split_once('/') {
-                Some((maybe_port, rest))
-                    if !maybe_port.is_empty()
-                        && maybe_port.bytes().all(|b| b.is_ascii_digit())
-                        && maybe_port.parse::<u16>().is_ok_and(|p| p > 0) =>
-                {
-                    rest.to_string()
-                }
-                _ => after.to_string(),
-            };
-            (host, path)
+            (host, after.to_string())
         }
     } else {
-        (String::new(), lower.clone())
+        (String::new(), lower.replace('\\', "/"))
     };
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     let mut path = segments.join("/");
@@ -325,6 +387,32 @@ pub fn read_remote_url(root: &Path) -> Option<String> {
     parse_remote_url(&content)
 }
 
+fn parse_git_config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && matches!(ch, '#' | ';') {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 pub fn parse_remote_url(config: &str) -> Option<String> {
     let mut current_remote: Option<String> = None;
     let mut first: Option<String> = None;
@@ -334,10 +422,20 @@ pub fn parse_remote_url(config: &str) -> Option<String> {
             continue;
         }
         if line.starts_with('[') {
-            current_remote = line
-                .strip_prefix("[remote")
-                .and_then(|rest| rest.trim().strip_suffix(']'))
-                .map(|name| name.trim().trim_matches('"').to_string());
+            // Strip any trailing inline comment after `]` and match `[remote ...]` ASCII-case-insensitively.
+            let header = line.split(']').next().unwrap_or("");
+            let inner = header.strip_prefix('[').unwrap_or("").trim();
+            current_remote = if inner.len() >= 6 && inner[..6].eq_ignore_ascii_case("remote") {
+                let rest = &inner[6..];
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('"') {
+                    let name = rest.trim().trim_matches('"').to_string();
+                    (!name.is_empty()).then_some(name)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             continue;
         }
         let Some(remote) = &current_remote else { continue };
@@ -345,7 +443,7 @@ pub fn parse_remote_url(config: &str) -> Option<String> {
         if !key.trim().eq_ignore_ascii_case("url") {
             continue;
         }
-        let value = value.trim().trim_matches('"').to_string();
+        let value = parse_git_config_value(value);
         if value.is_empty() {
             continue;
         }
@@ -359,11 +457,38 @@ pub fn parse_remote_url(config: &str) -> Option<String> {
     first
 }
 
+/// Strip Windows verbatim `\\?\` / `\\?\UNC\` prefixes and normalize drive letter casing.
+fn normalize_platform_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw.into_owned()
+        };
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let mut normalized = String::with_capacity(stripped.len());
+            normalized.push((bytes[0] as char).to_ascii_uppercase());
+            normalized.push_str(&stripped[1..]);
+            return PathBuf::from(normalized);
+        }
+        PathBuf::from(stripped)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 /// `fs::canonicalize`, or a purely lexical absolute normalization when the
 /// path does not exist.
 pub fn canonical_or_lexical(path: &Path) -> PathBuf {
     if let Ok(p) = fs::canonicalize(path) {
-        return p;
+        return normalize_platform_path(p);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -380,7 +505,8 @@ pub fn canonical_or_lexical(path: &Path) -> PathBuf {
             other => out.push(other.as_os_str()),
         }
     }
-    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+    let out = if out.as_os_str().is_empty() { PathBuf::from("/") } else { out };
+    normalize_platform_path(out)
 }
 
 #[cfg(test)]
@@ -419,19 +545,17 @@ pub(crate) mod tests {
         assert_eq!(normalize_remote_url(""), None);
         assert_eq!(normalize_remote_url("/srv/git/Repo.git"), Some("srv/git/repo".into()));
         assert_eq!(normalize_remote_url("file:///srv/git/repo.git"), Some("srv/git/repo".into()));
-        assert_eq!(normalize_remote_url("git.example.com:8235/org/demo-repo"), Some("git.example.com/org/demo-repo".into()));
-        assert_eq!(normalize_remote_url("git@git.example.com:8235/org/demo-repo.git"), Some("git.example.com/org/demo-repo".into()));
         assert_eq!(normalize_remote_url("ssh://git@git.example.com:8235/org/demo-repo.git"), Some("git.example.com/org/demo-repo".into()));
         assert_eq!(normalize_remote_url("git@git.example.com:123456/org/demo-repo"), Some("git.example.com/123456/org/demo-repo".into()));
         assert_eq!(normalize_remote_url("git@git.example.com:0/org/demo-repo"), Some("git.example.com/0/org/demo-repo".into()));
     }
 
     #[test]
-    fn scp_port_and_ssh_port_yield_identical_repo_id() {
+    fn ssh_port_and_https_yield_identical_repo_id() {
         let tmp = TempDir::new().unwrap();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
-        fake_git(&a, Some("[remote \"origin\"]\n\turl = git.example.com:8235/org/demo-repo.git\n"));
+        fake_git(&a, Some("[remote \"origin\"]\n\turl = https://git.example.com/org/demo-repo.git\n"));
         fake_git(&b, Some("[remote \"origin\"]\n\turl = ssh://git@git.example.com:8235/org/demo-repo\n"));
         let ra = resolve_repo(&a);
         let rb = resolve_repo(&b);
@@ -486,6 +610,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn normalizes_windows_local_remote_and_strips_verbatim_prefix() {
+        assert_eq!(
+            normalize_remote_url(r"C:\Work\MyRepo.git"),
+            Some("c:/work/myrepo".into())
+        );
+        assert_eq!(
+            normalize_remote_url("D:/Repos/App.git"),
+            Some("d:/repos/app".into())
+        );
+        assert_eq!(
+            normalize_remote_url("file:///C:/Work/MyRepo.git"),
+            Some("c:/work/myrepo".into())
+        );
+        if cfg!(windows) {
+            let tmp = TempDir::new().unwrap();
+            let got = canonical_or_lexical(tmp.path());
+            let s = got.to_string_lossy();
+            assert!(!s.starts_with(r"\\?\"), "must strip verbatim prefix: {s}");
+            let r_upper = resolve_repo(Path::new(r"C:\Work\CaseTest\MyRepo"));
+            let r_lower = resolve_repo(Path::new(r"c:\work\casetest\myrepo"));
+            assert_eq!(r_upper.repo_id, r_lower.repo_id, "Windows path repo_id must be case-insensitive");
+        }
+    }
+
+    #[test]
+    fn preserves_numeric_github_org_in_scp_remote() {
+        assert_eq!(
+            normalize_remote_url("git@github.com:1234/repo.git"),
+            Some("github.com/1234/repo".into())
+        );
+        assert_eq!(
+            normalize_remote_url("git@git.example.com:8235/org/demo-repo.git"),
+            Some("git.example.com/8235/org/demo-repo".into())
+        );
+        assert_eq!(
+            normalize_remote_url("ssh://git@git.example.com:8235/org/demo-repo.git"),
+            Some("git.example.com/org/demo-repo".into())
+        );
+    }
+
+    #[test]
+    fn parses_case_insensitive_remote_and_strips_inline_comment() {
+        let cfg = "[REMOTE \"origin\"]\n\tURL = https://github.com/Org/Repo.git # main remote\n";
+        assert_eq!(
+            parse_remote_url(cfg),
+            Some("https://github.com/Org/Repo.git".into())
+        );
+        let cfg_semi = "[Remote \"upstream\"]\n\turl = git@github.com:Org/Up.git ; semicolon comment\n";
+        assert_eq!(
+            parse_remote_url(cfg_semi),
+            Some("git@github.com:Org/Up.git".into())
+        );
+        let cfg_quoted = "[remote \"origin\"]\n\turl = \"https://github.com/Org/Hash#Repo.git\" # comment\n";
+        assert_eq!(
+            parse_remote_url(cfg_quoted),
+            Some("https://github.com/Org/Hash#Repo.git".into())
+        );
+    }
+
+    #[test]
     fn remote_based_id_is_stable_across_subdirs_and_url_forms() {
         let tmp = TempDir::new().unwrap();
         let a = tmp.path().join("a");
@@ -527,17 +711,17 @@ pub(crate) mod tests {
         let dir = tmp.path().join("Plain Dir");
         fs::create_dir_all(dir.join("sub")).unwrap();
         let info = resolve_repo(&dir.join("sub"));
-        let canon = fs::canonicalize(dir.join("sub")).unwrap();
+        let canon = canonical_or_lexical(&dir.join("sub"));
         assert_eq!(info.git_root, None);
-        assert_eq!(info.hash8, hash8(&canon.to_string_lossy()));
+        assert_eq!(info.hash8, hash8(&path_hash_key(&canon)));
         assert_eq!(info.slug, "sub");
         assert_eq!(info.engram_project, "sub");
 
         // Inside a git repo without remotes: hash the repo root.
         fake_git(&dir, None);
         let info = resolve_repo(&dir.join("sub"));
-        let root = fs::canonicalize(&dir).unwrap();
-        assert_eq!(info.hash8, hash8(&root.to_string_lossy()));
+        let root = canonical_or_lexical(&dir);
+        assert_eq!(info.hash8, hash8(&path_hash_key(&root)));
         assert_eq!(info.slug, "plain-dir");
         assert_eq!(info.engram_project, "plain dir");
         assert!(matches!(info.source, RepoIdSource::Path(_)));
@@ -557,7 +741,7 @@ pub(crate) mod tests {
         let info = resolve_repo(Path::new("/definitely/not/here/../there"));
         assert_eq!(info.slug, "there");
         let expected = canonical_or_lexical(Path::new("/definitely/not/there"));
-        assert_eq!(info.hash8, hash8(&expected.to_string_lossy()));
+        assert_eq!(info.hash8, hash8(&path_hash_key(&expected)));
     }
 
     #[test]

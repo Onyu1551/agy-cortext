@@ -15,10 +15,12 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use codex_memory_core::phase1_output::Stage1Record;
 use codex_memory_core::storage::rollout_summary_file_stem;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
+/// Parser schema version stamped into `external_session_cache.parser_version`.
+pub const EXTERNAL_CACHE_PARSER_VERSION: i64 = 1;
 
 /// Session status values.
 pub mod status {
@@ -107,6 +109,7 @@ const TABLES: &[(&str, &str)] = &[
             title TEXT,
             created_at TEXT,
             skip_reason TEXT,
+            parser_version INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT
         )",
     ),
@@ -157,6 +160,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("stage1_outputs", "source_updated_at", "TEXT"),
     ("stage1_outputs", "generated_at", "TEXT"),
     ("stage1_outputs", "run_id", "TEXT"),
+    ("external_session_cache", "parser_version", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -212,6 +216,7 @@ pub struct ExternalSessionCacheRow {
     pub title: Option<String>,
     pub created_at: Option<String>,
     pub skip_reason: Option<String>,
+    pub parser_version: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -336,9 +341,11 @@ impl StateDb {
             Ok(db) => Ok(db),
             Err(err) if is_corruption(&err) && path.exists() => {
                 let backup = path.with_file_name(format!(
-                    "{}.corrupt-{}",
+                    "{}.corrupt-{}-{}-{}",
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("state.db"),
-                    Utc::now().format("%Y%m%dT%H%M%S")
+                    Utc::now().format("%Y%m%dT%H%M%S"),
+                    std::process::id(),
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default()
                 ));
                 fs::rename(path, &backup)
                     .with_context(|| format!("move corrupt state db to {}", backup.display()))?;
@@ -362,14 +369,30 @@ impl StateDb {
     }
 
     fn migrate(&self) -> Result<()> {
+        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
         for (_, ddl) in TABLES {
             self.conn.execute_batch(ddl).context("create table")?;
         }
-        for (table, column, decl) in COLUMNS {
-            if !self.has_column(table, column)? {
+        let mut table_col_cache: HashMap<&str, HashSet<String>> = HashMap::new();
+        for &(table, column, decl) in COLUMNS {
+            let cols = match table_col_cache.get(table) {
+                Some(existing) => existing,
+                None => {
+                    let loaded = self.table_columns(table)?;
+                    table_col_cache.insert(table, loaded);
+                    table_col_cache.get(table).expect("inserted")
+                }
+            };
+            if !cols.contains(&column.to_ascii_lowercase()) {
                 self.conn
                     .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
                     .with_context(|| format!("add column {table}.{column}"))?;
+                if let Some(cached) = table_col_cache.get_mut(table) {
+                    cached.insert(column.to_ascii_lowercase());
+                }
             }
         }
         self.conn.execute_batch(
@@ -379,10 +402,7 @@ impl StateDb {
              CREATE INDEX IF NOT EXISTS idx_runs_repo_started ON consolidation_runs(repo_id, started_at);
              CREATE INDEX IF NOT EXISTS idx_external_cache_kind ON external_session_cache(source_kind);",
         )?;
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < SCHEMA_VERSION {
-            self.conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
-        }
+        self.conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(())
     }
 
@@ -394,10 +414,6 @@ impl StateDb {
             cols.insert(name?.to_ascii_lowercase());
         }
         Ok(cols)
-    }
-
-    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
-        Ok(self.table_columns(table)?.contains(&column.to_ascii_lowercase()))
     }
 
     // ---------------------------------------------------------------- sessions
@@ -485,7 +501,8 @@ impl StateDb {
                 fail_count = excluded.fail_count,
                 retry_after = excluded.retry_after,
                 last_error = excluded.last_error,
-                source_kind = excluded.source_kind",
+                source_kind = excluded.source_kind
+             WHERE COALESCE(sessions.status, '') != 'forgotten'",
             params![
                 row.conversation_id,
                 row.source_path,
@@ -542,7 +559,8 @@ impl StateDb {
                 fail_count = COALESCE(sessions.fail_count, 0) + 1,
                 retry_after = excluded.retry_after,
                 last_error = excluded.last_error,
-                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)",
+                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)
+             WHERE COALESCE(sessions.status, '') != 'forgotten'",
             params![
                 conversation_id,
                 source_path,
@@ -583,7 +601,8 @@ impl StateDb {
     /// - brand-new never-consolidated rows are deleted so they re-enter cleanly
     pub fn revert_pending_sessions_for_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<usize> {
         let ts = now_rfc3339(now);
-        let restored_consolidated = self.conn.execute(
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let restored_consolidated = tx.execute(
             "UPDATE sessions
              SET status = ?2, updated_at = ?3
              WHERE run_id = ?1
@@ -592,7 +611,7 @@ impl StateDb {
                AND trim(consolidated_at) != ''",
             params![run_id, status::CONSOLIDATED, ts, status::PENDING],
         )?;
-        let restored_failed = self.conn.execute(
+        let restored_failed = tx.execute(
             "UPDATE sessions
              SET status = ?2, updated_at = ?3
              WHERE run_id = ?1
@@ -601,7 +620,7 @@ impl StateDb {
                AND COALESCE(fail_count, 0) > 0",
             params![run_id, status::FAILED, ts, status::PENDING],
         )?;
-        let removed_fresh = self.conn.execute(
+        let removed_fresh = tx.execute(
             "DELETE FROM sessions
              WHERE run_id = ?1
                AND status = ?2
@@ -609,11 +628,12 @@ impl StateDb {
                AND COALESCE(fail_count, 0) = 0",
             params![run_id, status::PENDING],
         )?;
+        tx.commit()?;
         Ok(restored_consolidated + restored_failed + removed_fresh)
     }
 
     /// Set only the status/run of a session, creating a pending row if needed
-    /// without touching an existing watermark.
+    /// without touching an existing watermark or overwriting a `forgotten` tombstone.
     pub fn set_session_status(
         &self,
         conversation_id: &str,
@@ -633,7 +653,8 @@ impl StateDb {
                 status = excluded.status,
                 run_id = excluded.run_id,
                 updated_at = excluded.updated_at,
-                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)",
+                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)
+             WHERE COALESCE(sessions.status, '') != 'forgotten'",
             params![conversation_id, source_path, repo_id, status, run_id, now_rfc3339(now), source_kind],
         )?;
         Ok(())
@@ -648,11 +669,17 @@ impl StateDb {
         if cols.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut stmt = self.conn.prepare(
+        let parser_ver_col = if cols.contains("parser_version") {
+            "COALESCE(parser_version, 0)"
+        } else {
+            "0"
+        };
+        let sql = format!(
             "SELECT source_path, source_kind, mtime, size, source_id, conversation_id,
-                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason
-             FROM external_session_cache",
-        )?;
+                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason, {parser_ver_col}
+             FROM external_session_cache"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             Ok(ExternalSessionCacheRow {
                 source_path: r.get(0)?,
@@ -668,6 +695,7 @@ impl StateDb {
                 title: r.get(10)?,
                 created_at: r.get(11)?,
                 skip_reason: r.get(12)?,
+                parser_version: r.get(13)?,
             })
         })?;
         let mut out = HashMap::new();
@@ -678,7 +706,7 @@ impl StateDb {
         Ok(out)
     }
 
-    /// Upsert a batch of fast-scan metadata entries in one transaction.
+    /// Upsert a batch of fast-scan metadata entries in one IMMEDIATE transaction.
     pub fn upsert_external_cache_batch(
         &self,
         rows: &[ExternalSessionCacheRow],
@@ -688,13 +716,13 @@ impl StateDb {
             return Ok(());
         }
         let ts = now_rfc3339(now);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO external_session_cache (
                     source_path, source_kind, mtime, size, source_id, conversation_id,
-                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason, parser_version, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(source_path) DO UPDATE SET
                     source_kind = excluded.source_kind,
                     mtime = excluded.mtime,
@@ -708,6 +736,7 @@ impl StateDb {
                     title = excluded.title,
                     created_at = excluded.created_at,
                     skip_reason = excluded.skip_reason,
+                    parser_version = excluded.parser_version,
                     updated_at = excluded.updated_at",
             )?;
             for row in rows {
@@ -725,6 +754,7 @@ impl StateDb {
                     row.title,
                     row.created_at,
                     row.skip_reason,
+                    row.parser_version,
                     ts
                 ])?;
             }
@@ -1015,7 +1045,8 @@ impl StateDb {
         self.conn.execute(
             "UPDATE consolidation_runs
              SET status = 'failed', finished_at = ?2, error_message = ?3, duration_ms = ?4, lease_expires_at = NULL
-             WHERE run_id = ?1",
+             WHERE run_id = ?1
+               AND COALESCE(status, '') != 'finished'",
             params![run_id, now_rfc3339(now), error_message, duration_ms],
         )?;
         Ok(())
@@ -1125,15 +1156,55 @@ impl StateDb {
         Ok(self.conn.execute("DELETE FROM sessions WHERE conversation_id = ?1", [conv_id])?)
     }
 
-    /// Delete `sessions` rows for `scope` (`"all"`, `"global"`, or a Repo ID).
+    /// Delete `sessions` rows for `scope` (`"all"`, `"global"`, or a Repo ID),
+    /// preserving `status = 'forgotten'` tombstones by default.
     pub fn reset_sessions_for_scope(&self, scope: &str) -> Result<usize> {
+        self.reset_sessions_for_scope_with_opts(scope, false)
+    }
+
+    /// Delete `sessions` rows for `scope` (`"all"`, `"global"`, or a Repo ID).
+    /// Unless `purge_tombstones` is `true`, `status = 'forgotten'` rows are preserved so
+    /// previously forgotten sessions are never silently resurrected by a scope reset.
+    pub fn reset_sessions_for_scope_with_opts(
+        &self,
+        scope: &str,
+        purge_tombstones: bool,
+    ) -> Result<usize> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let deleted = if scope == "all" {
-            self.conn.execute("DELETE FROM sessions", [])?
+            if purge_tombstones {
+                tx.execute("DELETE FROM sessions", [])?
+            } else {
+                tx.execute(
+                    "DELETE FROM sessions WHERE COALESCE(status, '') != 'forgotten'",
+                    [],
+                )?
+            }
         } else if scope == "global" {
-            self.conn.execute("DELETE FROM sessions WHERE repo_id IS NULL OR repo_id = 'global'", [])?
+            if purge_tombstones {
+                tx.execute(
+                    "DELETE FROM sessions WHERE repo_id IS NULL OR repo_id = 'global'",
+                    [],
+                )?
+            } else {
+                tx.execute(
+                    "DELETE FROM sessions
+                     WHERE (repo_id IS NULL OR repo_id = 'global')
+                       AND COALESCE(status, '') != 'forgotten'",
+                    [],
+                )?
+            }
+        } else if purge_tombstones {
+            tx.execute("DELETE FROM sessions WHERE repo_id = ?1", [scope])?
         } else {
-            self.conn.execute("DELETE FROM sessions WHERE repo_id = ?1", [scope])?
+            tx.execute(
+                "DELETE FROM sessions
+                 WHERE repo_id = ?1
+                   AND COALESCE(status, '') != 'forgotten'",
+                [scope],
+            )?
         };
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -2119,6 +2190,153 @@ mod tests {
         assert_eq!(db.list_failed_sessions(10).unwrap().len(), 1);
         assert_eq!(db.reset_session_for_conversation("sf2").unwrap(), 1);
         assert!(db.list_failed_sessions(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_skips_migrations_when_user_version_current() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("preversioned.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE marker_only (id INTEGER PRIMARY KEY); PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        let has_sessions: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_sessions, 0,
+            "StateDb::open must short-circuit migrate() when user_version >= SCHEMA_VERSION"
+        );
+    }
+
+    #[test]
+    fn reset_sessions_for_scope_preserves_forgotten_tombstones_by_default() {
+        let (_tmp, db) = db();
+        let now = Utc::now();
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "s-live".into(),
+                source_path: Some("/a.jsonl".into()),
+                repo_id: Some("repo-a".into()),
+                last_mtime: Some(1.0),
+                last_line_count: Some(1),
+                consolidated_at: Some(now_rfc3339(now)),
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: Some("r1".into()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            now,
+        )
+        .unwrap();
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "s-forgotten-repo".into(),
+                source_path: Some("/b.jsonl".into()),
+                repo_id: Some("repo-a".into()),
+                last_mtime: Some(1.0),
+                last_line_count: Some(1),
+                consolidated_at: None,
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: None,
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            now,
+        )
+        .unwrap();
+        db.mark_session_forgotten("s-forgotten-repo", now).unwrap();
+        db.mark_session_forgotten("s-forgotten-global", now).unwrap();
+
+        assert_eq!(db.reset_sessions_for_scope("repo-a").unwrap(), 1);
+        assert!(db.get_session("s-live").unwrap().is_none());
+        assert_eq!(
+            db.get_session("s-forgotten-repo").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+
+        assert_eq!(db.reset_sessions_for_scope("global").unwrap(), 0);
+        assert_eq!(
+            db.get_session("s-forgotten-global").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+
+        assert_eq!(db.reset_sessions_for_scope("all").unwrap(), 0);
+        assert_eq!(
+            db.get_session("s-forgotten-repo").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+
+        // Explicit purge_tombstones = true removes forgotten rows too.
+        assert_eq!(db.reset_sessions_for_scope_with_opts("all", true).unwrap(), 2);
+        assert!(db.get_session("s-forgotten-repo").unwrap().is_none());
+        assert!(db.get_session("s-forgotten-global").unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_session_never_overwrites_forgotten() {
+        let (_tmp, db) = db();
+        let now = Utc::now();
+        db.mark_session_forgotten("s-tomb", now).unwrap();
+
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "s-tomb".into(),
+                source_path: Some("/x.jsonl".into()),
+                repo_id: Some("repo-a".into()),
+                last_mtime: Some(99.0),
+                last_line_count: Some(10),
+                consolidated_at: Some(now_rfc3339(now)),
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: Some("r2".into()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_session("s-tomb").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+
+        db.set_session_status("s-tomb", "/x.jsonl", Some("repo-a"), status::PENDING, "r3", now)
+            .unwrap();
+        assert_eq!(
+            db.get_session("s-tomb").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+
+        db.mark_session_failed("s-tomb", "/x.jsonl", Some("repo-a"), "r4", "err", 60, Some(100.0), now)
+            .unwrap();
+        assert_eq!(
+            db.get_session("s-tomb").unwrap().and_then(|s| s.status),
+            Some(status::FORGOTTEN.into())
+        );
+    }
+
+    #[test]
+    fn fail_run_does_not_overwrite_finished_run() {
+        let (_tmp, db) = db();
+        let now = Utc::now();
+        db.finish_run("run-done", "repo-a", 2, 1, Some("abc1234"), None, None, now)
+            .unwrap();
+        db.fail_run("run-done", "late timeout", Some(500), now).unwrap();
+        let row = db.get_run("run-done").unwrap().unwrap();
+        assert_eq!(row.status.as_deref(), Some("finished"));
+        assert!(row.error_message.is_none());
     }
 
     #[test]

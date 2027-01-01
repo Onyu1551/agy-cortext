@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -423,6 +424,40 @@ fn scrub_summary_for_forget(
     Some(out)
 }
 
+fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory_summary.md");
+    let tmp = parent.join(format!(
+        "{fname}.tmp.{}.{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("write {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 fn execute_forget(
     ctx: &Ctx,
     mode: &str,
@@ -448,6 +483,30 @@ fn execute_forget(
 
     ensure_no_active_lease(ctx)?;
     let now = ctx.current_time();
+
+    // Delete Engram observations FIRST. If any Engram hard-delete fails, abort before removing
+    // local stage1/rollout/session metadata so a retry can still locate the orphan Engram IDs.
+    if !engram_ids.is_empty() {
+        match ctx.engram_bin() {
+            Some(bin) => {
+                for id in &engram_ids {
+                    match engram_delete(&bin, &ctx.engram_data_dir, *id, true) {
+                        Ok(()) => report.deleted_engram_ids.push(*id),
+                        Err(err) => report.engram_errors.push(format!("engram #{id}: {err:#}")),
+                    }
+                }
+            }
+            None => report
+                .engram_errors
+                .push("engram binary not found; skipped Engram hard deletion".to_string()),
+        }
+        if !report.engram_errors.is_empty() {
+            bail!(
+                "forget aborted because engram deletion failed ({}); local metadata preserved for retry",
+                report.engram_errors.join("; ")
+            );
+        }
+    }
 
     let mut topic_keys_for_usage = Vec::new();
     let mut affected_scopes = BTreeSet::new();
@@ -520,7 +579,8 @@ fn execute_forget(
             && let Some(cleaned) =
                 scrub_summary_for_forget(&content, &rollout_filenames, &tombstone_sessions, query_lower.as_deref())
         {
-            fs::write(&sum_path, cleaned).with_context(|| format!("write {}", sum_path.display()))?;
+            write_file_atomic(&sum_path, &cleaned)
+                .with_context(|| format!("write {}", sum_path.display()))?;
             report.cleaned_summaries.push(rel_path);
         }
     }
@@ -532,22 +592,6 @@ fn execute_forget(
             &ctx.memory_root,
             &format!("memory: forget {mode}"),
         )?;
-    }
-
-    if !engram_ids.is_empty() {
-        match ctx.engram_bin() {
-            Some(bin) => {
-                for id in &engram_ids {
-                    match engram_delete(&bin, &ctx.engram_data_dir, *id, true) {
-                        Ok(()) => report.deleted_engram_ids.push(*id),
-                        Err(err) => report.engram_errors.push(format!("engram #{id}: {err:#}")),
-                    }
-                }
-            }
-            None => report
-                .engram_errors
-                .push("engram binary not found; skipped Engram hard deletion".to_string()),
-        }
     }
 
     Ok(report)
@@ -857,8 +901,18 @@ pub fn reset_scope(ctx: &Ctx, raw_scope: &str) -> Result<Value> {
 
 /// Reset a memory scope (`"global"`, `<repo_id>`, or `"all"`) with explicit control over
 /// whether `extensions/` (including `ad_hoc/notes/` and custom extensions) are preserved
-/// when `scope == "all"`.
+/// when `scope == "all"`. Preserves `forgotten` session tombstones by default.
 pub fn reset_scope_with_opts(ctx: &Ctx, raw_scope: &str, keep_extensions: bool) -> Result<Value> {
+    reset_scope_full(ctx, raw_scope, keep_extensions, false)
+}
+
+/// Reset a memory scope with explicit control over both `keep_extensions` and `purge_tombstones`.
+pub fn reset_scope_full(
+    ctx: &Ctx,
+    raw_scope: &str,
+    keep_extensions: bool,
+    purge_tombstones: bool,
+) -> Result<Value> {
     let scope = validate_scope(raw_scope)?;
     let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
         .context("acquire memory workspace lock")?;
@@ -902,7 +956,7 @@ pub fn reset_scope_with_opts(ctx: &Ctx, raw_scope: &str, keep_extensions: bool) 
     } else {
         db.delete_stage1_for_scope(&scope)?
     };
-    let reset_sessions = db.reset_sessions_for_scope(&scope)?;
+    let reset_sessions = db.reset_sessions_for_scope_with_opts(&scope, purge_tombstones)?;
     let reextract_project_sessions = if scope == GLOBAL_SCOPE {
         db.mark_project_sessions_for_global_reextract()?
     } else {
@@ -1144,6 +1198,93 @@ mod tests {
         assert!(cleaned.contains("item 10; thread_id=s10"), "{cleaned}");
         assert!(cleaned.contains("item extra; thread_id=s1-extra"), "{cleaned}");
         assert!(cleaned.contains("item under; thread_id=s1_alt"), "{cleaned}");
+    }
+
+    #[test]
+    fn forget_reports_error_and_preserves_metadata_when_engram_delete_fails() {
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = Ctx::for_home(tmp.path());
+        // Point engram_bin_override to a nonexistent binary so engram_bin() returns None -> engram delete fails.
+        ctx.engram_bin_override = Some(tmp.path().join("nonexistent-engram-bin"));
+
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+        ensure_git_repo(paths.root()).unwrap();
+
+        let repo_id = "demo__12345678";
+        let proj_dir = paths.project_dir(repo_id);
+        fs::create_dir_all(proj_dir.join("rollout_summaries")).unwrap();
+        let ts = now_rfc3339(ctx.now);
+        let row = Stage1Row {
+            conversation_id: "conv-engram-fail".into(),
+            scope: repo_id.into(),
+            raw_memory: "raw secret".into(),
+            rollout_summary: "summary secret".into(),
+            rollout_slug: Some("fail-topic".into()),
+            rollout_path: None,
+            cwd: None,
+            git_branch: None,
+            first_seen_at: Some(ts.clone()),
+            source_updated_at: Some(ts.clone()),
+            generated_at: Some(ts.clone()),
+            run_id: Some("r1".into()),
+        };
+        let stem = stage1_stem(&row, ctx.now);
+        let rollout_path = proj_dir.join("rollout_summaries").join(format!("{stem}.md"));
+        fs::write(&rollout_path, format!("thread_id: conv-engram-fail\nupdated_at: {ts}\n\nSecret\n")).unwrap();
+        reset_git_repository(paths.root(), "seed").unwrap();
+
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        db.upsert_stage1(&row).unwrap();
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "conv-engram-fail".into(),
+                source_path: Some("/t.jsonl".into()),
+                repo_id: Some(repo_id.into()),
+                last_mtime: Some(100.0),
+                last_line_count: Some(5),
+                consolidated_at: Some(ts),
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: Some("r1".into()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            ctx.now,
+        )
+        .unwrap();
+        drop(db);
+
+        // Seed engram.db with matching consolidated topic key.
+        fs::create_dir_all(&ctx.engram_data_dir).unwrap();
+        let econn = rusqlite::Connection::open(ctx.engram_db_path()).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, deleted_at TEXT);",
+            )
+            .unwrap();
+        let tk = topic_key(repo_id, &stem);
+        econn
+            .execute(
+                "INSERT INTO observations (type, title, content, project, scope, topic_key) VALUES ('summary', 'S', 'body', 'demo', 'project', ?1)",
+                rusqlite::params![tk],
+            )
+            .unwrap();
+        drop(econn);
+
+        let err = forget_by_session(&ctx, "conv-engram-fail", false)
+            .expect_err("forget must return error when Engram deletion fails");
+        assert!(err.to_string().contains("engram"), "{err:#}");
+        // Local metadata & rollout MUST be preserved so retry can still find the orphan Engram record!
+        assert!(rollout_path.is_file(), "rollout file must be preserved on Engram failure");
+        let db = StateDb::open_readonly(&ctx.state_db_path()).unwrap().unwrap();
+        assert_eq!(db.all_stage1().unwrap().len(), 1, "stage1 must be preserved on Engram failure");
+        assert_eq!(
+            db.get_session("conv-engram-fail").unwrap().and_then(|s| s.status),
+            Some(status::CONSOLIDATED.into()),
+            "session status must be preserved on Engram failure"
+        );
     }
 
     #[cfg(unix)]

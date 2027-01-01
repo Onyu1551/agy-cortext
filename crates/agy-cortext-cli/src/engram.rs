@@ -22,9 +22,13 @@ use serde::{Deserialize, Serialize};
 /// Prefix of topic keys written by `consolidate finalize`; such observations
 /// are excluded when reading so consolidation never feeds on its own output.
 pub const CONSOLIDATED_TOPIC_PREFIX: &str = "consolidated/";
-/// Linux `MAX_ARG_STRLEN` is 128 KiB; stay well below it.
+/// Windows `CreateProcessW` caps the full command line at 32,767 UTF-16 code units;
+/// keep content safely below 24 KiB on Windows and 100 KiB on POSIX (`MAX_ARG_STRLEN` = 128 KiB).
+#[cfg(windows)]
+const MAX_CONTENT_BYTES: usize = 24 * 1024;
+#[cfg(not(windows))]
 const MAX_CONTENT_BYTES: usize = 100 * 1024;
-/// Default timeout for mutating `engram` CLI invocations (`engram delete`).
+/// Default timeout for mutating `engram` CLI invocations (`engram save` / `engram delete`).
 const ENGRAM_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUERY_IDS: usize = 1_000;
 
@@ -181,7 +185,10 @@ impl EngramReader {
             filters.push("(superseded_by_sync_id IS NULL OR superseded_by_sync_id = '')".to_string());
         }
         if self.cols.contains("expires_at") {
-            filters.push("(expires_at IS NULL OR expires_at = '' OR expires_at > datetime('now'))".to_string());
+            filters.push(
+                "(expires_at IS NULL OR TRIM(expires_at) = '' OR replace(substr(TRIM(expires_at), 1, 19), 'T', ' ') > datetime('now'))"
+                    .to_string(),
+            );
         }
         filters
     }
@@ -834,9 +841,10 @@ impl EngramReader {
             if include_personal && self.cols.contains("scope") {
                 scope_ors.push("LOWER(scope) = 'personal'".to_string());
             }
-            if !scope_ors.is_empty() {
-                filters.push(format!("({})", scope_ors.join(" OR ")));
+            if scope_ors.is_empty() {
+                return Ok(Vec::new());
             }
+            filters.push(format!("({})", scope_ors.join(" OR ")));
         }
         let sql = format!(
             "SELECT id FROM observations WHERE {} ORDER BY id ASC",
@@ -1150,73 +1158,24 @@ pub fn topic_key(scope_id: &str, slug: &str) -> String {
     .to_ascii_lowercase()
 }
 
-/// Upsert one observation through the `engram` CLI. `data_dir` is passed as
-/// `ENGRAM_DATA_DIR` so the CLI writes to the same DB the reader sees.
-pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()> {
-    let mut content = up.content.clone();
-    if content.len() > MAX_CONTENT_BYTES {
-        let mut cut = MAX_CONTENT_BYTES;
-        while !content.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        content.truncate(cut);
-        content.push_str("\n…[truncated]");
-    }
-    let mut cmd = Command::new(bin);
-    cmd.arg("save")
-        .arg("--type")
-        .arg(&up.obs_type)
-        .arg("--project")
-        .arg(&up.project)
-        .arg("--topic")
-        .arg(&up.topic_key);
-    if let Some(scope) = &up.scope {
-        cmd.arg("--scope").arg(scope);
-    }
-    // End-of-flags `--` ensures titles or Markdown bullet content starting with `-`
-    // are never misparsed as CLI flags by `engram save`.
-    cmd.arg("--").arg(&up.title).arg(&content);
-    let output = cmd
-        .env("ENGRAM_DATA_DIR", data_dir)
-        .env("ENGRAM_NO_UPDATE_CHECK", "1")
-        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(Path::new("/")))
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("spawn {}", bin.display()))?;
-    if !output.status.success() {
-        bail!(
-            "engram save failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-/// Delete one observation through the `engram` CLI (`engram delete <obs_id> [--hard]`).
-pub fn engram_delete(bin: &Path, data_dir: &Path, obs_id: i64, hard: bool) -> Result<()> {
-    engram_delete_with_timeout(bin, data_dir, obs_id, hard, ENGRAM_CMD_TIMEOUT)
-}
-
-fn engram_delete_with_timeout(
+/// Run a mutating `engram` CLI subprocess with a wall-clock timeout and `CREATE_NO_WINDOW`.
+fn run_engram_command(
     bin: &Path,
     data_dir: &Path,
-    obs_id: i64,
-    hard: bool,
+    cmd: &mut Command,
+    label: &str,
     timeout: Duration,
 ) -> Result<()> {
-    if obs_id <= 0 {
-        bail!("invalid observation id: {obs_id}");
-    }
-    let mut cmd = Command::new(bin);
-    cmd.arg("delete").arg(obs_id.to_string());
-    if hard {
-        cmd.arg("--hard");
-    }
+    crate::config::apply_no_window_flag(cmd);
+    let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let work_dir = data_dir
+        .parent()
+        .filter(|p| p.is_dir())
+        .unwrap_or(fallback_cwd.as_path());
     let mut child = cmd
         .env("ENGRAM_DATA_DIR", data_dir)
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
-        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(Path::new("/")))
+        .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1252,10 +1211,7 @@ fn engram_delete_with_timeout(
             if let Some(h) = stderr_handle {
                 let _ = h.join();
             }
-            bail!(
-                "engram delete {obs_id} timed out after {:.1}s",
-                timeout.as_secs_f64()
-            );
+            bail!("{label} timed out after {:.1}s", timeout.as_secs_f64());
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -1268,11 +1224,63 @@ fn engram_delete_with_timeout(
         .unwrap_or_default();
     if !status.success() {
         bail!(
-            "engram delete {obs_id} failed ({status}): {}",
+            "{label} failed ({status}): {}",
             String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(())
+}
+
+/// Upsert one observation through the `engram` CLI. `data_dir` is passed as
+/// `ENGRAM_DATA_DIR` so the CLI writes to the same DB the reader sees.
+pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()> {
+    let mut content = up.content.clone();
+    if content.len() > MAX_CONTENT_BYTES {
+        let mut cut = MAX_CONTENT_BYTES;
+        while !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        content.truncate(cut);
+        content.push_str("\n…[truncated]");
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("save")
+        .arg("--type")
+        .arg(&up.obs_type)
+        .arg("--project")
+        .arg(&up.project)
+        .arg("--topic")
+        .arg(&up.topic_key);
+    if let Some(scope) = &up.scope {
+        cmd.arg("--scope").arg(scope);
+    }
+    // End-of-flags `--` ensures titles or Markdown bullet content starting with `-`
+    // are never misparsed as CLI flags by `engram save`.
+    cmd.arg("--").arg(&up.title).arg(&content);
+    run_engram_command(bin, data_dir, &mut cmd, "engram save", ENGRAM_CMD_TIMEOUT)
+}
+
+/// Delete one observation through the `engram` CLI (`engram delete <obs_id> [--hard]`).
+pub fn engram_delete(bin: &Path, data_dir: &Path, obs_id: i64, hard: bool) -> Result<()> {
+    engram_delete_with_timeout(bin, data_dir, obs_id, hard, ENGRAM_CMD_TIMEOUT)
+}
+
+fn engram_delete_with_timeout(
+    bin: &Path,
+    data_dir: &Path,
+    obs_id: i64,
+    hard: bool,
+    timeout: Duration,
+) -> Result<()> {
+    if obs_id <= 0 {
+        bail!("invalid observation id: {obs_id}");
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("delete").arg(obs_id.to_string());
+    if hard {
+        cmd.arg("--hard");
+    }
+    run_engram_command(bin, data_dir, &mut cmd, &format!("engram delete {obs_id}"), timeout)
 }
 
 #[cfg(test)]
@@ -1868,5 +1876,71 @@ mod tests {
             .find_live_ids_by_topic_key("consolidated/proj__1234abcd/2026-12-25_foo-wmdC")
             .unwrap();
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn expires_at_rfc3339_same_day_expired_is_filtered() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("engram.db");
+        let conn = Connection::open(&path).unwrap();
+        let now = chrono::Utc::now();
+        let expired_ts = (now - chrono::Duration::seconds(120))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_ts = (now + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                project TEXT, scope TEXT, topic_key TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, expires_at TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observations (type,title,content,project,scope,created_at,updated_at,expires_at)
+             VALUES ('note','Expired','old','demo','project','2026-01-01 00:00:00','2026-01-01 00:00:00',?1)",
+            [&expired_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observations (type,title,content,project,scope,created_at,updated_at,expires_at)
+             VALUES ('note','Live','new','demo','project','2026-01-01 00:00:00','2026-01-01 00:00:01',?1)",
+            [&future_ts],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let batch = reader
+            .fetch_since_batch(&EngramWatermark::default(), &["demo".to_string()], false, 20)
+            .unwrap();
+        let titles: Vec<&str> = batch
+            .observations
+            .iter()
+            .filter_map(|o| o.title.as_deref())
+            .collect();
+        assert_eq!(titles, vec!["Live"]);
+    }
+
+    #[test]
+    fn find_ids_by_exact_topic_returns_empty_on_blank_non_global_projects() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("engram.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                project TEXT, scope TEXT, topic_key TEXT, deleted_at TEXT, pinned INTEGER DEFAULT 0);
+             INSERT INTO observations (type,title,content,project,scope,topic_key) VALUES
+                ('note','A','body','proj-a','project','arch/db'),
+                ('note','B','body','proj-b','project','arch/db');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let ids = reader
+            .find_ids_by_exact_topic("arch/db", &["".to_string(), "   ".to_string()])
+            .unwrap();
+        assert!(
+            ids.is_empty(),
+            "blank project entries must fail closed instead of dropping project filter: {ids:?}"
+        );
     }
 }
