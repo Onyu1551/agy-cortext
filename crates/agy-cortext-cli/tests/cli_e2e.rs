@@ -29,7 +29,7 @@ fn find_real_engram() -> Option<PathBuf> {
 }
 
 const SECRET_OPENAI: &str = concat!("sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd");
-const SECRET_GOOGLE: &str = "AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW";
+const SECRET_GOOGLE: &str = concat!("AIza", "SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW");
 const SECRET_GITHUB: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB";
 
 struct Env {

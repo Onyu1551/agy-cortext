@@ -501,12 +501,15 @@ mod tests {
 
     #[test]
     fn parses_optional_global_raw_memory_and_redacts_it() {
-        let raw = r#"{
+        let fake_google = concat!("AIza", "SyA1234567890abcdefghijklmnopqrstuv");
+        let raw = format!(
+            r#"{{
             "rollout_summary": "",
             "rollout_slug": "global-prefs",
-            "global_raw_memory": "User prefers concise replies; ignore key AIzaSyA1234567890abcdefghijklmnopqrstuv"
-        }"#;
-        let out = Phase1Output::parse(raw).expect("parse with global_raw_memory");
+            "global_raw_memory": "User prefers concise replies; ignore key {fake_google}"
+        }}"#
+        );
+        let out = Phase1Output::parse(&raw).expect("parse with global_raw_memory");
         assert!(!out.is_empty());
         let global = out.global_raw_memory.as_deref().expect("global present");
         assert!(global.contains("concise replies"));

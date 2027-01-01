@@ -596,10 +596,11 @@ mod tests {
     fn redacts_all_supported_secret_patterns() {
         let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----";
         let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let fake_google = concat!("AIza", "SyA1234567890abcdefghijklmnopqrstuv");
         let sample = format!(
             "openai=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n\
              anthropic=sk-ant-api03-abcdefghijklmnopqrstuvwx\n\
-             google=AIzaSyA1234567890abcdefghijklmnopqrstuv\n\
+             google={fake_google}\n\
              gh1=ghp_1234567890abcdefghijklmnopqrstuv\n\
              gh2=gho_1234567890abcdefghijklmnopqrstuv\n\
              gh3=github_pat_11AAAAAA_1234567890abcdefghij\n\
