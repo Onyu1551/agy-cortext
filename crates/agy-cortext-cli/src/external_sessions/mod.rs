@@ -564,6 +564,17 @@ pub fn secs_f64_to_rfc3339(secs: f64) -> Option<String> {
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
+fn is_abs_path_hint(s: &str) -> bool {
+    if s.starts_with('/') && s.len() > 1 {
+        return true;
+    }
+    if s.starts_with(r"\\") && s.len() > 3 {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
 /// Extract absolute path hints from a JSON tool arguments object.
 pub fn collect_path_hints_from_value(val: &Value, hints: &mut Vec<PathBuf>) {
     if hints.len() >= 2000 {
@@ -582,7 +593,7 @@ pub fn collect_path_hints_from_value(val: &Value, hints: &mut Vec<PathBuf>) {
                 match v {
                     Value::String(s) => {
                         let first = s.split_whitespace().next().unwrap_or("");
-                        if first.starts_with('/') && first.len() > 1 && hints.len() < 2000 {
+                        if is_abs_path_hint(first) && hints.len() < 2000 {
                             hints.push(PathBuf::from(first.trim_end_matches(['"', '\'', ',', ';'])));
                         }
                     }
@@ -605,7 +616,7 @@ pub fn collect_path_hints_from_value(val: &Value, hints: &mut Vec<PathBuf>) {
 
 /// Extract path hints from a raw JSON arguments string (used by Codex & DSH tool calls).
 pub fn collect_path_hints_from_json_str(raw: &str, hints: &mut Vec<PathBuf>) {
-    if hints.len() >= 2000 || !raw.contains('/') {
+    if hints.len() >= 2000 || !(raw.contains('/') || raw.contains('\\')) {
         return;
     }
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
@@ -633,12 +644,12 @@ pub fn format_tool_call_summary(name: &str, args_val: Option<&Value>, args_str: 
 }
 
 fn is_non_project_dir(path: &Path, home: &Path, ignore: &[PathBuf]) -> bool {
-    if path.as_os_str().is_empty() || path == Path::new("/") {
+    if path.as_os_str().is_empty() || path.parent().is_none() {
         return true;
     }
     let canon = canonical_or_lexical(path);
     let canon_home = canonical_or_lexical(home);
-    if canon == Path::new("/") || canon == canon_home {
+    if canon.parent().is_none() || canon == canon_home {
         return true;
     }
     let tmp_dirs = [
@@ -651,11 +662,22 @@ fn is_non_project_dir(path: &Path, home: &Path, ignore: &[PathBuf]) -> bool {
         if canon == root {
             return true;
         }
-        // When tests place `home` inside `/tmp/.tmp...`, do not treat `/tmp` as ignoring
-        // subdirectories beneath `home` itself (e.g. `<tmp>/home/my-repo`), while still
-        // rejecting `/tmp` directly and any `/tmp/...` sibling outside `home`.
-        if canon_home.starts_with(root) && canon.starts_with(&canon_home) {
-            return false;
+        // When tests place `home` inside a temp sandbox (e.g. `<temp>/.tmpXYZ/home`),
+        // do not treat `<temp>` as ignoring subdirectories beneath `home` or sibling
+        // work directories inside that same `<temp>/.tmpXYZ` sandbox, while still
+        // rejecting `<temp>` itself, any unrelated `<temp>/...` dir, and any explicit
+        // ignored root inside `home` (such as `~/.gemini` or `~/.agy-cortext`).
+        if canon_home.starts_with(root) && canon_home != root {
+            if canon.starts_with(&canon_home) {
+                return false;
+            }
+            if let Some(sandbox) = canon_home.parent()
+                && sandbox.starts_with(root)
+                && sandbox != root
+                && canon.starts_with(sandbox)
+            {
+                return false;
+            }
         }
         canon.starts_with(root)
     };
@@ -700,23 +722,13 @@ pub fn resolve_external_repo(
         && ws.is_dir()
     {
         let canon_ws = canonical_or_lexical(ws);
-        let canon_home = canonical_or_lexical(home);
-        if canon_ws != Path::new("/") && canon_ws != canon_home {
-            if let Some(git_root) = find_git_root(&canon_ws)
-                && git_root != Path::new("/")
-                && git_root != canon_home
-            {
-                let info = resolve_repo(&git_root);
-                if matches!(info.source, crate::repo_id::RepoIdSource::Remote(_)) {
-                    return (Some(git_root), Some(info));
-                }
-            }
-            if !is_non_project_dir(&canon_ws, home, ignore) {
-                let resolved_ws = find_git_root(&canon_ws).unwrap_or(canon_ws);
-                if !is_non_project_dir(&resolved_ws, home, ignore) {
-                    let info = resolve_repo(&resolved_ws);
-                    return (Some(resolved_ws), Some(info));
-                }
+        // Check ignored/non-project directories BEFORE calling `find_git_root` so a git repo
+        // living inside `~/.gemini/`, `/tmp/`, or another ignored root never bypasses ignore rules.
+        if !is_non_project_dir(&canon_ws, home, ignore) {
+            let resolved_ws = find_git_root(&canon_ws).unwrap_or(canon_ws);
+            if !is_non_project_dir(&resolved_ws, home, ignore) {
+                let info = resolve_repo(&resolved_ws);
+                return (Some(resolved_ws), Some(info));
             }
         }
     }
@@ -993,5 +1005,25 @@ mod tests {
         let from_clean = crate::repo_id::resolve_repo_from_remote_url(&clean).unwrap();
         assert_eq!(from_raw.repo_id, from_clean.repo_id);
         assert_eq!(from_raw.engram_project, from_clean.engram_project);
+    }
+
+    #[test]
+    fn resolve_external_repo_checks_ignored_dir_before_git_root() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ignored_repo = home.join(".gemini/antigravity/scratch-git");
+        std::fs::create_dir_all(ignored_repo.join(".git")).unwrap();
+        std::fs::write(ignored_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            ignored_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/org/ignored-repo.git\n",
+        )
+        .unwrap();
+        let ignore = default_ignore_paths(&home, &home.join(".agy-cortext"));
+        let (ws, repo) = resolve_external_repo(Some(&ignored_repo), None, &[], &home, &ignore);
+        assert!(
+            ws.is_none() && repo.is_none(),
+            "ignored dir containing a git repo must not bypass ignore rules: ws={ws:?} repo={repo:?}"
+        );
     }
 }

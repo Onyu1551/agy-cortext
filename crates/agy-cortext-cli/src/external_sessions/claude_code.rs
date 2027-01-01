@@ -85,22 +85,48 @@ fn file_stem_of(path: &Path) -> String {
         .to_string()
 }
 
-/// Only accept an unmunged parent directory name if that exact path exists on disk.
-/// (Claude Code replaces `/` with `-`, which is lossy for hyphenated directories like `feed-model`;
-/// real `record.cwd` inside the JSONL is always authoritative.)
-fn existing_unmunged_parent_cwd(path: &Path) -> Option<PathBuf> {
-    let dir_name = path.parent()?.file_name()?.to_str()?;
+/// Decode a Claude Code munged project directory name into a candidate path.
+/// Handles both POSIX (`-Users-alice-proj` -> `/Users/alice/proj`) and
+/// Windows (`C--Users-Alice-proj` -> `C:\Users\Alice\proj` or `C:/Users/Alice/proj`).
+fn unmunge_parent_dir_name(dir_name: &str) -> Option<PathBuf> {
+    let bytes = dir_name.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b'-'
+        && bytes[2] == b'-'
+    {
+        let drive = bytes[0] as char;
+        let sep = if cfg!(windows) { "\\" } else { "/" };
+        let joined = dir_name[3..]
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(sep);
+        return Some(if joined.is_empty() {
+            PathBuf::from(format!("{drive}:{sep}"))
+        } else {
+            PathBuf::from(format!("{drive}:{sep}{joined}"))
+        });
+    }
     if !dir_name.starts_with('-') {
         return None;
     }
-    let candidate = PathBuf::from(format!(
+    Some(PathBuf::from(format!(
         "/{}",
         dir_name
             .split('-')
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("/")
-    ));
+    )))
+}
+
+/// Only accept an unmunged parent directory name if that exact path exists on disk.
+/// (Claude Code replaces `/` and `\` with `-`, which is lossy for hyphenated directories like `feed-model`;
+/// real `record.cwd` inside the JSONL is always authoritative.)
+fn existing_unmunged_parent_cwd(path: &Path) -> Option<PathBuf> {
+    let dir_name = path.parent()?.file_name()?.to_str()?;
+    let candidate = unmunge_parent_dir_name(dir_name)?;
     candidate.is_dir().then_some(candidate)
 }
 
@@ -847,5 +873,21 @@ mod tests {
         assert!(!rendered.contains("sidechain noise"));
         assert!(!rendered.contains("sk-proj-"));
         assert!(rendered.contains("Fixed Cargo.toml successfully."));
+    }
+
+    #[test]
+    fn claude_unmunges_windows_drive_project_dir() {
+        let win = unmunge_parent_dir_name("C--Users-Alice-work").unwrap();
+        let expected = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\Alice\work")
+        } else {
+            PathBuf::from("C:/Users/Alice/work")
+        };
+        assert_eq!(win, expected);
+        assert_eq!(
+            unmunge_parent_dir_name("-Users-alice-work"),
+            Some(PathBuf::from("/Users/alice/work"))
+        );
+        assert_eq!(unmunge_parent_dir_name("plain-dir"), None);
     }
 }

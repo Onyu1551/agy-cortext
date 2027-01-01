@@ -260,6 +260,7 @@ fn cache_matches(entry: &ExternalSessionCacheRow, file: &DiscoveredExternalFile)
     entry.size == file.size
         && (entry.mtime - file.mtime).abs() < 0.001
         && entry.source_kind == file.source_kind.as_str()
+        && entry.parser_version == EXTERNAL_CACHE_PARSER_VERSION
 }
 
 fn cache_row_to_meta(entry: &ExternalSessionCacheRow, kind: ExternalSourceKind) -> QuickScanMeta {

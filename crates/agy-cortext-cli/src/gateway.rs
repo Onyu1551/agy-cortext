@@ -11,14 +11,14 @@
 //! chosen model ID verbatim.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use codex_memory_core::patch::{ScopedPhase2Output, scoped_phase2_output_schema};
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use crate::config::{
     PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
     REASONING_EFFORT_HIGH, REASONING_EFFORT_LOW, REASONING_EFFORT_MEDIUM,
-    normalize_phase1_protocol, normalize_reasoning_effort,
+    is_valid_env_var_name, normalize_phase1_protocol, normalize_reasoning_effort,
 };
 
 const HEALTH_TIMEOUT_SECS: u64 = 3;
@@ -54,8 +54,12 @@ pub const PHASE1_CHAR_BUDGET_MIN: usize = 48_000;
 /// Maximum Phase 1 per-unit UTF-8 char/byte budget computed from model context window.
 pub const PHASE1_CHAR_BUDGET_MAX: usize = 320_000;
 const MODEL_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+const MODEL_CATALOG_CACHE_MAX_ENTRIES: usize = 32;
+const MAX_GATEWAY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const ANTHROPIC_NON_STREAMING_MAX_TOKENS: u64 = 8_192;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TEMP_SWEEP_ONCE: OnceLock<()> = OnceLock::new();
 
 struct CachedModelCatalog {
     fetched_at: Instant,
@@ -258,7 +262,70 @@ pub struct GatewayScopedPhase2Outcome {
     pub duration_ms: u64,
 }
 
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        return Some(after_bracket[..end].to_string());
+    }
+    Some(authority.split(':').next().unwrap_or(authority).to_string())
+}
+
+/// Returns `true` if `url` targets cloud metadata endpoints or link-local ranges
+/// (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`, etc.) while allowing
+/// loopback (`127.0.0.1`, `localhost`, `[::1]`) and user-configured RFC1918 LAN gateways.
+pub fn is_blocked_metadata_or_link_local(url: &str) -> bool {
+    let Some(raw_host) = extract_url_host(url) else {
+        return true;
+    };
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return true;
+    }
+    if matches!(
+        host.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "metadata.azure.internal"
+    ) || host.ends_with(".metadata.google.internal")
+    {
+        return true;
+    }
+    let ip_candidate = host.split('%').next().unwrap_or(&host);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let mapped_blocked = v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified());
+                is_link_local || mapped_blocked || v6.is_unspecified()
+            }
+        };
+    }
+    if host.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = host.parse::<u32>()
+    {
+        let v4 = std::net::Ipv4Addr::from(num);
+        return v4.is_link_local() || v4.is_unspecified();
+    }
+    false
+}
+
 /// Normalize gateway base URL by trimming whitespace and stripping trailing `/` or `/v1`.
+/// Rejects non-http(s) schemes, whitespace/control chars, embedded `user:pass@` credentials,
+/// and cloud metadata / link-local addresses.
 pub fn normalize_gateway_base(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -270,23 +337,30 @@ pub fn normalize_gateway_base(raw: &str) -> Result<String> {
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("gateway_url cannot contain whitespace or control characters");
     }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("gateway_url is missing host");
+    }
+    if authority.contains('@') {
+        bail!("gateway_url must not contain embedded userinfo credentials");
+    }
+    if is_blocked_metadata_or_link_local(trimmed) {
+        bail!("gateway_url targets a blocked metadata or link-local address");
+    }
     let stripped = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
     Ok(stripped.to_string())
 }
 
 /// Returns `true` when `url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn is_loopback_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.starts_with("[::1]") {
-        return true;
-    }
-    let host = host_port.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 /// Resolve API key value from an optional environment variable name.
@@ -294,11 +368,16 @@ pub fn is_loopback_url(url: &str) -> bool {
 pub fn resolve_api_key(api_key_env: Option<&str>, base_url: &str) -> Result<String> {
     let env_name = api_key_env.map(str::trim).filter(|s| !s.is_empty());
     match env_name {
-        Some(name) => std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow!("environment variable `{name}` is not set or empty")),
+        Some(name) => {
+            if !is_valid_env_var_name(name) {
+                bail!("invalid environment variable name `{name}`");
+            }
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("environment variable `{name}` is not set or empty"))
+        }
         None if is_loopback_url(base_url) => Ok("agy-cortext-local".to_string()),
         None => Ok(String::new()),
     }
@@ -448,6 +527,87 @@ pub fn resolve_model_context_window(
     find_model_context_window(&probe.models, target)
 }
 
+fn insert_model_catalog_cache(key: ModelCatalogCacheKey, models: Vec<GatewayModelInfo>) {
+    let mut cache = model_catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, v| v.fetched_at.elapsed() < MODEL_CATALOG_CACHE_TTL);
+    while cache.len() >= MODEL_CATALOG_CACHE_MAX_ENTRIES {
+        let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.fetched_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest_key);
+    }
+    cache.insert(
+        key,
+        CachedModelCatalog {
+            fetched_at: Instant::now(),
+            models,
+        },
+    );
+}
+
+/// Validate that a gateway probe triggered via MCP/UI cannot exfiltrate arbitrary process
+/// environment variables to an untrusted remote URL (S1).
+pub fn authorize_gateway_probe(
+    endpoint: &str,
+    api_key_env: Option<&str>,
+    saved_endpoint: Option<&str>,
+    saved_key_env: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let base = normalize_gateway_base(endpoint)?;
+    let env_name = api_key_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref name) = env_name
+        && !is_valid_env_var_name(name)
+    {
+        bail!("gateway_api_key_env must be a valid environment variable name");
+    }
+    if !is_loopback_url(&base) && env_name.is_some() {
+        let saved_base = saved_endpoint.and_then(|s| normalize_gateway_base(s).ok());
+        let saved_env = saved_key_env.map(str::trim).filter(|s| !s.is_empty());
+        let url_matches = saved_base
+            .as_deref()
+            .is_some_and(|sb| sb.eq_ignore_ascii_case(&base));
+        let env_matches = saved_env == env_name.as_deref();
+        if !url_matches || !env_matches {
+            bail!(
+                "for remote gateways with an API key env var, save gateway_url and gateway_api_key_env to config.json before fetching models"
+            );
+        }
+    }
+    Ok((base, env_name))
+}
+
+/// Authorized variant of [`probe_gateway`] for MCP/UI callers (enforces S1 save-before-probe).
+pub fn probe_gateway_authorized(
+    endpoint: &str,
+    api_key_env: Option<&str>,
+    saved_endpoint: Option<&str>,
+    saved_key_env: Option<&str>,
+) -> GatewayProbeResult {
+    let start = Instant::now();
+    let (base, env_name) =
+        match authorize_gateway_probe(endpoint, api_key_env, saved_endpoint, saved_key_env) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return GatewayProbeResult {
+                    ok: false,
+                    endpoint: endpoint.trim().to_string(),
+                    healthy: false,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    models: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+    probe_gateway(&base, env_name.as_deref())
+}
+
 /// Connect to a gateway endpoint, check `/healthz` (best-effort), and fetch exact models from `/v1/models`.
 pub fn probe_gateway(endpoint: &str, api_key_env: Option<&str>) -> GatewayProbeResult {
     let start = Instant::now();
@@ -500,14 +660,7 @@ pub fn probe_gateway(endpoint: &str, api_key_env: Option<&str>) -> GatewayProbeR
     match curl_http("GET", &models_url, &headers, None, MODELS_TIMEOUT_SECS, is_loopback_url(&base)) {
         Ok((code, body)) if (200..300).contains(&code) => match parse_models_catalog(&body) {
             Ok(models) => {
-                let mut cache = model_catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache.insert(
-                    cache_key(&base, api_key_env),
-                    CachedModelCatalog {
-                        fetched_at: Instant::now(),
-                        models: models.clone(),
-                    },
-                );
+                insert_model_catalog_cache(cache_key(&base, api_key_env), models.clone());
                 GatewayProbeResult {
                     ok: true,
                     endpoint: base,
@@ -618,7 +771,7 @@ pub fn consolidate_phase2_scope_via_gateway(
 fn redact_gateway_error(raw: &str, api_key: &str) -> String {
     let mut scrubbed = redact_text(raw);
     let key = api_key.trim();
-    if !key.is_empty() && key != "agy-cortext-local" && key.len() >= 8 {
+    if !key.is_empty() && key != "agy-cortext-local" {
         scrubbed = scrubbed.replace(key, REDACTED_SECRET);
     }
     scrubbed
@@ -682,11 +835,40 @@ fn apply_anthropic_thinking(
     }
 }
 
+fn detect_anthropic_thinking_compat_fallback(code: u16, body: &str, used_thinking: bool) -> bool {
+    if !used_thinking || (code != 400 && code != 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    for fatal in [
+        "context_length",
+        "maximum context",
+        "too many tokens",
+        "model_not_found",
+        "does not exist",
+        "invalid_api_key",
+        "unauthorized",
+        "insufficient_quota",
+        "rate_limit",
+    ] {
+        if lower.contains(fatal) {
+            return false;
+        }
+    }
+    lower.contains("thinking")
+        || lower.contains("budget_tokens")
+        || lower.contains("unknown field")
+        || lower.contains("extra inputs are not permitted")
+        || lower.contains("unsupported")
+}
+
 fn build_anthropic_messages_body(
     model: &str,
     max_output_tokens: u64,
     req: &GatewayExtractRequest<'_>,
+    include_thinking: bool,
 ) -> Value {
+    let use_stream = max_output_tokens > ANTHROPIC_NON_STREAMING_MAX_TOKENS;
     let mut body = json!({
         "model": model,
         "max_tokens": max_output_tokens,
@@ -694,7 +876,12 @@ fn build_anthropic_messages_body(
         "messages": [{ "role": "user", "content": req.user_input }],
     });
     if let Some(obj) = body.as_object_mut() {
-        apply_anthropic_thinking(obj, max_output_tokens, req.disable_thinking, req.reasoning_effort);
+        if use_stream {
+            obj.insert("stream".to_string(), json!(true));
+        }
+        if include_thinking {
+            apply_anthropic_thinking(obj, max_output_tokens, req.disable_thinking, req.reasoning_effort);
+        }
     }
     body
 }
@@ -704,11 +891,15 @@ struct OpenAiChatFallback {
     drop_json_schema: bool,
     drop_reasoning_effort: bool,
     drop_parallel_tool_calls: bool,
+    use_max_completion_tokens: bool,
 }
 
 impl OpenAiChatFallback {
     fn any(self) -> bool {
-        self.drop_json_schema || self.drop_reasoning_effort || self.drop_parallel_tool_calls
+        self.drop_json_schema
+            || self.drop_reasoning_effort
+            || self.drop_parallel_tool_calls
+            || self.use_max_completion_tokens
     }
 }
 
@@ -718,11 +909,13 @@ fn detect_openai_chat_compat_fallback(
     used_json_schema: bool,
     used_reasoning_effort: bool,
     used_parallel_tool_calls: bool,
+    used_max_tokens: bool,
 ) -> OpenAiChatFallback {
     let none = OpenAiChatFallback {
         drop_json_schema: false,
         drop_reasoning_effort: false,
         drop_parallel_tool_calls: false,
+        use_max_completion_tokens: false,
     };
     if code != 400 && code != 422 {
         return none;
@@ -743,6 +936,11 @@ fn detect_openai_chat_compat_fallback(
             return none;
         }
     }
+    let mentions_max_completion = lower.contains("max_completion_tokens")
+        || (lower.contains("max_tokens")
+            && (lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("instead")));
     let mentions_schema = lower.contains("json_schema")
         || lower.contains("response_format")
         || lower.contains("structured")
@@ -757,15 +955,19 @@ fn detect_openai_chat_compat_fallback(
         || lower.contains("extra inputs are not permitted")
         || lower.contains("invalid parameter");
 
-    let drop_json_schema = used_json_schema && (mentions_schema || generic_unsupported);
-    let drop_reasoning_effort =
-        used_reasoning_effort && (mentions_reasoning || (generic_unsupported && !mentions_schema));
+    let use_max_completion_tokens = used_max_tokens && mentions_max_completion;
+    let drop_json_schema = used_json_schema
+        && (mentions_schema || (generic_unsupported && !use_max_completion_tokens));
+    let drop_reasoning_effort = used_reasoning_effort
+        && (mentions_reasoning
+            || (generic_unsupported && !mentions_schema && !use_max_completion_tokens));
     let drop_parallel_tool_calls = used_parallel_tool_calls && mentions_parallel;
 
     OpenAiChatFallback {
         drop_json_schema,
         drop_reasoning_effort,
         drop_parallel_tool_calls,
+        use_max_completion_tokens,
     }
 }
 
@@ -776,6 +978,7 @@ fn build_openai_chat_body(
     schema_name: Option<&str>,
     schema: Option<&Value>,
     include_reasoning_effort: bool,
+    use_max_completion_tokens: bool,
 ) -> Value {
     let response_format = match (schema_name, schema) {
         (Some(name), Some(s)) => json!({
@@ -790,7 +993,6 @@ fn build_openai_chat_body(
     };
     let mut body = json!({
         "model": model,
-        "max_tokens": max_output_tokens,
         "stream": false,
         "response_format": response_format,
         "messages": [
@@ -798,12 +1000,19 @@ fn build_openai_chat_body(
             { "role": "user", "content": req.user_input }
         ]
     });
-    if include_reasoning_effort
-        && !req.disable_thinking
-        && let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort)
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("reasoning_effort".to_string(), json!(effort));
+    if let Some(obj) = body.as_object_mut() {
+        let token_key = if use_max_completion_tokens {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        obj.insert(token_key.to_string(), json!(max_output_tokens));
+        if include_reasoning_effort
+            && !req.disable_thinking
+            && let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort)
+        {
+            obj.insert("reasoning_effort".to_string(), json!(effort));
+        }
     }
     body
 }
@@ -829,7 +1038,7 @@ fn call_gateway_raw(
 
     match protocol {
         PROTOCOL_ANTHROPIC_MESSAGES => {
-            let body = build_anthropic_messages_body(model, max_output_tokens, req);
+            let mut include_thinking = true;
             let mut headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("anthropic-version".to_string(), "2023-06-01".to_string()),
@@ -837,15 +1046,25 @@ fn call_gateway_raw(
             if !api_key.is_empty() {
                 headers.push(("x-api-key".to_string(), api_key.clone()));
             }
-            let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http_with_retry(
-                "POST",
-                &format!("{base}/v1/messages"),
-                &headers,
-                Some(&payload),
-                timeout_secs,
-                loopback,
-            )?;
+            let url = format!("{base}/v1/messages");
+            let (code, resp) = loop {
+                let body = build_anthropic_messages_body(model, max_output_tokens, req, include_thinking);
+                let sent_thinking = body.get("thinking").is_some();
+                let payload = serde_json::to_vec(&body)?;
+                let (code, resp) = curl_http_with_retry(
+                    "POST",
+                    &url,
+                    &headers,
+                    Some(&payload),
+                    timeout_secs,
+                    loopback,
+                )?;
+                if detect_anthropic_thinking_compat_fallback(code, &resp, sent_thinking) {
+                    include_thinking = false;
+                    continue;
+                }
+                break (code, resp);
+            };
             ensure_http_ok("POST /v1/messages", code, &resp, &api_key)?;
             parse_anthropic_messages_response(&resp)
         }
@@ -871,6 +1090,7 @@ fn call_gateway_raw(
             let mut use_schema = true;
             let mut use_reasoning = !req.disable_thinking
                 && req.reasoning_effort.and_then(normalize_reasoning_effort).is_some();
+            let mut use_max_completion_tokens = false;
             let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
             if !api_key.is_empty() {
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
@@ -884,6 +1104,7 @@ fn call_gateway_raw(
                     use_schema.then_some(schema_name),
                     use_schema.then_some(&schema),
                     use_reasoning,
+                    use_max_completion_tokens,
                 );
                 let payload = serde_json::to_vec(&body)?;
                 let (code, resp) = curl_http_with_retry(
@@ -900,6 +1121,7 @@ fn call_gateway_raw(
                     use_schema,
                     use_reasoning,
                     false,
+                    !use_max_completion_tokens,
                 );
                 if !fallback.any() {
                     break (code, resp);
@@ -909,6 +1131,9 @@ fn call_gateway_raw(
                 }
                 if fallback.drop_reasoning_effort {
                     use_reasoning = false;
+                }
+                if fallback.use_max_completion_tokens {
+                    use_max_completion_tokens = true;
                 }
             };
             ensure_http_ok("POST /v1/chat/completions", code, &resp, &api_key)?;
@@ -958,7 +1183,15 @@ fn ensure_http_ok(label: &str, code: u16, body: &str, api_key: &str) -> Result<(
 }
 
 pub fn parse_anthropic_messages_response(raw: &str) -> Result<(String, GatewayTokenUsage)> {
-    let v: Value = serde_json::from_str(raw.trim()).context("parse Anthropic /v1/messages JSON")?;
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        let turn = parse_anthropic_messages_sse(trimmed)?;
+        if turn.text.trim().is_empty() {
+            bail!("Anthropic /v1/messages SSE stream contained no text block");
+        }
+        return Ok((turn.text, turn.usage));
+    }
+    let v: Value = serde_json::from_str(trimmed).context("parse Anthropic /v1/messages JSON")?;
     if v.get("type").and_then(Value::as_str) == Some("error") {
         let msg = v
             .get("error")
@@ -989,14 +1222,176 @@ pub fn parse_anthropic_messages_response(raw: &str) -> Result<(String, GatewayTo
 }
 
 fn extract_anthropic_usage(u: Option<&Value>) -> GatewayTokenUsage {
+    let base_input = u.and_then(|x| x.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    let cache_creation = u
+        .and_then(|x| x.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     GatewayTokenUsage {
-        input_tokens: u.and_then(|x| x.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0),
+        input_tokens: base_input.saturating_add(cache_creation),
         cached_tokens: u
             .and_then(|x| x.get("cache_read_input_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         output_tokens: u.and_then(|x| x.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0),
     }
+}
+
+fn parse_anthropic_messages_sse(raw: &str) -> Result<GatewayToolTurnResult> {
+    let mut text = String::new();
+    let mut usage = GatewayTokenUsage::default();
+    let mut stop_reason: Option<String> = None;
+    let mut blocks: BTreeMap<u64, Value> = BTreeMap::new();
+    let mut tool_json_bufs: BTreeMap<u64, String> = BTreeMap::new();
+
+    for line in raw.lines() {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+            "error" => {
+                let msg = ev
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Anthropic SSE error");
+                bail!("Anthropic /v1/messages error: {}", redact_text(msg));
+            }
+            "message_start" => {
+                if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
+                    let u_parsed = extract_anthropic_usage(Some(u));
+                    usage.input_tokens = usage.input_tokens.max(u_parsed.input_tokens);
+                    usage.cached_tokens = usage.cached_tokens.max(u_parsed.cached_tokens);
+                    usage.output_tokens = usage.output_tokens.max(u_parsed.output_tokens);
+                }
+            }
+            "content_block_start" => {
+                if let (Some(idx), Some(block)) = (
+                    ev.get("index").and_then(Value::as_u64),
+                    ev.get("content_block").cloned(),
+                ) {
+                    if block.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(t) = block.get("text").and_then(Value::as_str)
+                    {
+                        text.push_str(t);
+                    }
+                    blocks.insert(idx, block);
+                }
+            }
+            "content_block_delta" => {
+                let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(delta) = ev.get("delta") {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                text.push_str(t);
+                                if let Some(b) = blocks.get_mut(&idx) {
+                                    let prev = b.get("text").and_then(Value::as_str).unwrap_or("");
+                                    b["text"] = Value::String(format!("{prev}{t}"));
+                                }
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                                tool_json_bufs.entry(idx).or_default().push_str(part);
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                                && let Some(b) = blocks.get_mut(&idx)
+                            {
+                                let prev = b.get("thinking").and_then(Value::as_str).unwrap_or("");
+                                b["thinking"] = Value::String(format!("{prev}{t}"));
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                                && let Some(b) = blocks.get_mut(&idx)
+                            {
+                                let prev = b.get("signature").and_then(Value::as_str).unwrap_or("");
+                                b["signature"] = Value::String(format!("{prev}{sig}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(sr) = ev
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    stop_reason = Some(sr.to_string());
+                }
+                if let Some(u) = ev.get("usage") {
+                    let u_parsed = extract_anthropic_usage(Some(u));
+                    if u_parsed.output_tokens > 0 {
+                        usage.output_tokens = u_parsed.output_tokens;
+                    }
+                    if u_parsed.input_tokens > 0 {
+                        usage.input_tokens = usage.input_tokens.max(u_parsed.input_tokens);
+                    }
+                    if u_parsed.cached_tokens > 0 {
+                        usage.cached_tokens = usage.cached_tokens.max(u_parsed.cached_tokens);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if stop_reason.as_deref() == Some("max_tokens") {
+        bail!("Anthropic /v1/messages response was truncated (stop_reason == \"max_tokens\")");
+    }
+
+    let mut tool_calls = Vec::new();
+    let mut raw_output_items = Vec::new();
+    for (idx, mut block) in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            let call_id = block
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Anthropic SSE tool_use block missing `id`"))?
+                .to_string();
+            let name = block
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Anthropic SSE tool_use block missing `name`"))?
+                .to_string();
+            let arguments = if let Some(buf) = tool_json_bufs.get(&idx).filter(|s| !s.trim().is_empty()) {
+                block["input"] = parse_tool_arguments_object(buf);
+                buf.clone()
+            } else {
+                value_to_arguments_string(block.get("input"))
+            };
+            tool_calls.push(GatewayToolCall { call_id, name, arguments });
+        }
+        raw_output_items.push(block);
+    }
+
+    if text.trim().is_empty() && tool_calls.is_empty() {
+        bail!("Anthropic /v1/messages SSE stream contained neither text nor tool_use blocks");
+    }
+
+    Ok(GatewayToolTurnResult {
+        text,
+        tool_calls,
+        raw_output_items,
+        usage,
+        duration_ms: 0,
+        stop_reason,
+    })
 }
 
 fn check_responses_object_status(resp: &Value, context_label: &str) -> Result<Option<String>> {
@@ -1090,9 +1485,15 @@ pub fn parse_openai_responses_body(raw: &str) -> Result<(String, GatewayTokenUsa
                 let msg = ev
                     .get("error")
                     .or_else(|| ev.get("response").and_then(|r| r.get("error")))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                     .unwrap_or("responses stream failed");
+                bail!("/v1/responses stream error: {}", redact_text(msg));
+            }
+            "" if ev.get("error").is_some_and(|e| !e.is_null()) => {
+                let msg = ev
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .unwrap_or("responses stream error");
                 bail!("/v1/responses stream error: {}", redact_text(msg));
             }
             _ => {}
@@ -1166,6 +1567,28 @@ fn extract_openai_chat_usage(u: Option<&Value>) -> GatewayTokenUsage {
     }
 }
 
+fn extract_chat_message_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    out.push_str(s);
+                } else if matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "output_text") | None
+                ) && let Some(t) = part.get("text").and_then(Value::as_str)
+                {
+                    out.push_str(t);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_openai_chat_response(raw: &str) -> Result<(String, GatewayTokenUsage)> {
     let v: Value = serde_json::from_str(raw.trim()).context("parse /v1/chat/completions JSON")?;
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -1184,13 +1607,11 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<(String, GatewayTokenUsag
     if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
         bail!("/v1/chat/completions response was truncated (finish_reason == \"length\")");
     }
-    let content = choice
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
+    let content = extract_chat_message_text(choice.get("message").and_then(|m| m.get("content")))
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("/v1/chat/completions response has no choices[0].message.content"))?;
     let usage = extract_openai_chat_usage(v.get("usage"));
-    Ok((content.to_string(), usage))
+    Ok((content, usage))
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1660,11 @@ fn build_openai_responses_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
                 tool_calls,
                 raw_output_items,
             } => {
+                for item in raw_output_items {
+                    if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                        input.push(item.clone());
+                    }
+                }
                 if !text.trim().is_empty() {
                     input.push(json!({ "role": "assistant", "content": text }));
                 }
@@ -1251,7 +1677,11 @@ fn build_openai_responses_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
                     }));
                 }
                 if text.trim().is_empty() && tool_calls.is_empty() {
-                    input.extend(raw_output_items.iter().cloned());
+                    for item in raw_output_items {
+                        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+                            input.push(item.clone());
+                        }
+                    }
                 }
             }
             GatewayTurnMessage::ToolResult { call_id, output, .. } => {
@@ -1499,9 +1929,15 @@ pub fn parse_openai_responses_tool_body(raw: &str) -> Result<GatewayToolTurnResu
                 let msg = ev
                     .get("error")
                     .or_else(|| ev.get("response").and_then(|r| r.get("error")))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                     .unwrap_or("responses stream failed");
+                bail!("/v1/responses stream error: {}", redact_text(msg));
+            }
+            "" if ev.get("error").is_some_and(|e| !e.is_null()) => {
+                let msg = ev
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .unwrap_or("responses stream error");
                 bail!("/v1/responses stream error: {}", redact_text(msg));
             }
             _ => {}
@@ -1577,7 +2013,10 @@ fn append_anthropic_user_block(out_messages: &mut Vec<Value>, block: Value) {
     }));
 }
 
-fn build_anthropic_messages_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
+fn build_anthropic_messages_tool_body(
+    p: &ToolTurnBodyParams<'_>,
+    include_thinking: bool,
+) -> Value {
     let mut out_messages: Vec<Value> = Vec::new();
     for msg in p.messages {
         match msg {
@@ -1635,6 +2074,7 @@ fn build_anthropic_messages_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
         }
     }
 
+    let use_stream = p.max_output_tokens > ANTHROPIC_NON_STREAMING_MAX_TOKENS;
     let mut body = json!({
         "model": p.model,
         "max_tokens": p.max_output_tokens,
@@ -1643,6 +2083,9 @@ fn build_anthropic_messages_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
     });
 
     if let Some(obj) = body.as_object_mut() {
+        if use_stream {
+            obj.insert("stream".to_string(), json!(true));
+        }
         if !p.tools.is_empty() {
             let tools_json: Vec<Value> = p
                 .tools
@@ -1657,14 +2100,20 @@ fn build_anthropic_messages_tool_body(p: &ToolTurnBodyParams<'_>) -> Value {
                 .collect();
             obj.insert("tools".to_string(), Value::Array(tools_json));
         }
-        apply_anthropic_thinking(obj, p.max_output_tokens, p.disable_thinking, p.reasoning_effort);
+        if include_thinking {
+            apply_anthropic_thinking(obj, p.max_output_tokens, p.disable_thinking, p.reasoning_effort);
+        }
     }
     body
 }
 
-/// Parse an Anthropic `/v1/messages` JSON response for a multi-turn tool call.
+/// Parse an Anthropic `/v1/messages` JSON (or SSE stream) response for a multi-turn tool call.
 pub fn parse_anthropic_messages_tool_response(raw: &str) -> Result<GatewayToolTurnResult> {
-    let v: Value = serde_json::from_str(raw.trim()).context("parse Anthropic /v1/messages JSON")?;
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return parse_anthropic_messages_sse(trimmed);
+    }
+    let v: Value = serde_json::from_str(trimmed).context("parse Anthropic /v1/messages JSON")?;
     if v.get("type").and_then(Value::as_str) == Some("error") {
         let msg = v
             .get("error")
@@ -1733,6 +2182,7 @@ fn build_openai_chat_tool_body(
     p: &ToolTurnBodyParams<'_>,
     include_reasoning_effort: bool,
     include_parallel_tool_calls: bool,
+    use_max_completion_tokens: bool,
 ) -> Value {
     let mut out_messages: Vec<Value> = Vec::new();
     if !p.system_prompt.is_empty() {
@@ -1791,12 +2241,17 @@ fn build_openai_chat_tool_body(
 
     let mut body = json!({
         "model": p.model,
-        "max_tokens": p.max_output_tokens,
         "stream": false,
         "messages": out_messages
     });
 
     if let Some(obj) = body.as_object_mut() {
+        let token_key = if use_max_completion_tokens {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        obj.insert(token_key.to_string(), json!(p.max_output_tokens));
         if !p.tools.is_empty() {
             let tools_json: Vec<Value> = p
                 .tools
@@ -1854,11 +2309,7 @@ pub fn parse_openai_chat_tool_response(raw: &str) -> Result<GatewayToolTurnResul
     let message = choice
         .get("message")
         .ok_or_else(|| anyhow!("/v1/chat/completions response has no choices[0].message"))?;
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let text = extract_chat_message_text(message.get("content")).unwrap_or_default();
     let mut tool_calls = Vec::new();
     if let Some(tcs) = message.get("tool_calls").and_then(Value::as_array) {
         for tc in tcs {
@@ -1950,7 +2401,7 @@ pub fn call_gateway_tool_turn(
             parse_openai_responses_tool_body(&resp)?
         }
         PROTOCOL_ANTHROPIC_MESSAGES => {
-            let body = build_anthropic_messages_tool_body(&params);
+            let mut include_thinking = true;
             let mut headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("anthropic-version".to_string(), "2023-06-01".to_string()),
@@ -1958,15 +2409,25 @@ pub fn call_gateway_tool_turn(
             if !api_key.is_empty() {
                 headers.push(("x-api-key".to_string(), api_key.clone()));
             }
-            let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http_with_retry(
-                "POST",
-                &format!("{base}/v1/messages"),
-                &headers,
-                Some(&payload),
-                timeout_secs,
-                loopback,
-            )?;
+            let url = format!("{base}/v1/messages");
+            let (code, resp) = loop {
+                let body = build_anthropic_messages_tool_body(&params, include_thinking);
+                let sent_thinking = body.get("thinking").is_some();
+                let payload = serde_json::to_vec(&body)?;
+                let (code, resp) = curl_http_with_retry(
+                    "POST",
+                    &url,
+                    &headers,
+                    Some(&payload),
+                    timeout_secs,
+                    loopback,
+                )?;
+                if detect_anthropic_thinking_compat_fallback(code, &resp, sent_thinking) {
+                    include_thinking = false;
+                    continue;
+                }
+                break (code, resp);
+            };
             ensure_http_ok("POST /v1/messages", code, &resp, &api_key)?;
             parse_anthropic_messages_tool_response(&resp)?
         }
@@ -1974,13 +2435,19 @@ pub fn call_gateway_tool_turn(
             let mut use_reasoning = !disable_thinking
                 && reasoning_effort.and_then(normalize_reasoning_effort).is_some();
             let mut use_parallel = !tools.is_empty();
+            let mut use_max_completion_tokens = false;
             let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
             if !api_key.is_empty() {
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             }
             let url = format!("{base}/v1/chat/completions");
             let (code, resp) = loop {
-                let body = build_openai_chat_tool_body(&params, use_reasoning, use_parallel);
+                let body = build_openai_chat_tool_body(
+                    &params,
+                    use_reasoning,
+                    use_parallel,
+                    use_max_completion_tokens,
+                );
                 let payload = serde_json::to_vec(&body)?;
                 let (code, resp) = curl_http_with_retry(
                     "POST",
@@ -1996,6 +2463,7 @@ pub fn call_gateway_tool_turn(
                     false,
                     use_reasoning,
                     use_parallel,
+                    !use_max_completion_tokens,
                 );
                 if !fallback.any() {
                     break (code, resp);
@@ -2005,6 +2473,9 @@ pub fn call_gateway_tool_turn(
                 }
                 if fallback.drop_parallel_tool_calls {
                     use_parallel = false;
+                }
+                if fallback.use_max_completion_tokens {
+                    use_max_completion_tokens = true;
                 }
             };
             ensure_http_ok("POST /v1/chat/completions", code, &resp, &api_key)?;
@@ -2024,11 +2495,40 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn create_unique_private_file(prefix: &str, ext: &str) -> Result<(TempFileGuard, fs::File)> {
+fn private_gateway_temp_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("agy-cortext-gw");
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    TEMP_SWEEP_ONCE.get_or_init(|| {
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(UNIX_EPOCH);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.modified().is_ok_and(|m| m < cutoff)
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    });
+    Ok(dir)
+}
+
+fn create_unique_private_file_in(dir: &Path, prefix: &str, ext: &str) -> Result<(TempFileGuard, String, fs::File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}.{ext}"));
+        let name = format!("{prefix}-{pid}-{seq}.{ext}");
+        let path = dir.join(&name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -2037,7 +2537,7 @@ fn create_unique_private_file(prefix: &str, ext: &str) -> Result<(TempFileGuard,
             opts.mode(0o600);
         }
         match opts.open(&path) {
-            Ok(file) => return Ok((TempFileGuard(path), file)),
+            Ok(file) => return Ok((TempFileGuard(path), name, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(err).with_context(|| format!("create private temp file {}", path.display()));
@@ -2051,11 +2551,14 @@ fn strip_header_crlf(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
-fn create_private_curl_config(headers: &[(String, String)]) -> Result<Option<TempFileGuard>> {
+fn create_private_curl_config_in(
+    dir: &Path,
+    headers: &[(String, String)],
+) -> Result<Option<(TempFileGuard, String)>> {
     if headers.is_empty() {
         return Ok(None);
     }
-    let (guard, mut file) = create_unique_private_file("agy-cortext-curl", "cfg")?;
+    let (guard, name, mut file) = create_unique_private_file_in(dir, "agy-cortext-curl", "cfg")?;
     for (k, v) in headers {
         let clean_k = strip_header_crlf(k).trim().to_string();
         if clean_k.is_empty() {
@@ -2066,16 +2569,16 @@ fn create_private_curl_config(headers: &[(String, String)]) -> Result<Option<Tem
         writeln!(file, "header = \"{clean_k}: {escaped}\"")?;
     }
     file.flush()?;
-    Ok(Some(guard))
+    Ok(Some((guard, name)))
 }
 
-fn create_private_request_body_file(bytes: &[u8]) -> Result<TempFileGuard> {
-    let (guard, mut file) = create_unique_private_file("agy-cortext-body", "json")?;
+fn create_private_request_body_file_in(dir: &Path, bytes: &[u8]) -> Result<(TempFileGuard, String)> {
+    let (guard, name, mut file) = create_unique_private_file_in(dir, "agy-cortext-body", "json")?;
     file.write_all(bytes)
         .with_context(|| format!("write request body temp file {}", guard.0.display()))?;
     file.flush()
         .with_context(|| format!("flush request body temp file {}", guard.0.display()))?;
-    Ok(guard)
+    Ok((guard, name))
 }
 
 fn is_retryable_http_status(code: u16) -> bool {
@@ -2108,7 +2611,14 @@ fn compute_retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duratio
         return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
     }
     let mult = 1u64.checked_shl(attempt.min(6) as u32).unwrap_or(64);
-    Duration::from_millis((BASE_RETRY_BACKOFF_MS.saturating_mul(mult)).min(MAX_RETRY_AFTER_SECS * 1000))
+    let base_ms = (BASE_RETRY_BACKOFF_MS.saturating_mul(mult)).min(MAX_RETRY_AFTER_SECS * 1000);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter_span = (base_ms / 4).max(1);
+    let jitter_ms = nanos % jitter_span;
+    Duration::from_millis((base_ms.saturating_add(jitter_ms)).min(MAX_RETRY_AFTER_SECS * 1000))
 }
 
 fn curl_http_with_retry(
@@ -2163,46 +2673,92 @@ fn curl_http_once(
     timeout_secs: u64,
     bypass_proxy: bool,
 ) -> CurlOnceResult {
-    let header_cfg = create_private_curl_config(headers).map_err(|e| (None, e))?;
+    let priv_dir = private_gateway_temp_dir().map_err(|e| (None, e))?;
+    let header_cfg = create_private_curl_config_in(&priv_dir, headers).map_err(|e| (None, e))?;
     let body_guard = match body {
-        Some(bytes) => Some(create_private_request_body_file(bytes).map_err(|e| (None, e))?),
+        Some(bytes) => Some(create_private_request_body_file_in(&priv_dir, bytes).map_err(|e| (None, e))?),
         None => None,
     };
-    let (dump_guard, _dump_file) = create_unique_private_file("agy-cortext-hdr", "txt").map_err(|e| (None, e))?;
-    drop(_dump_file);
+    let (dump_guard, dump_name, dump_file) =
+        create_unique_private_file_in(&priv_dir, "agy-cortext-hdr", "txt").map_err(|e| (None, e))?;
+    drop(dump_file);
+
     let mut cmd = Command::new("curl");
+    crate::config::apply_no_window_flag(&mut cmd);
+    cmd.current_dir(&priv_dir);
     cmd.args([
         "-sS",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "-g",
         "--connect-timeout",
         "5",
         "--max-time",
         &timeout_secs.to_string(),
     ]);
-    cmd.arg("-D").arg(&dump_guard.0);
+    cmd.arg("-D").arg(&dump_name);
     cmd.args(["-X", method, "-w", "\n%{http_code}"]);
     if bypass_proxy {
         cmd.args(["--noproxy", "*"]);
     }
-    if let Some(cfg) = &header_cfg {
-        cmd.arg("-K").arg(&cfg.0);
+    if let Some((_, ref cfg_name)) = header_cfg {
+        cmd.arg("-K").arg(cfg_name);
     }
-    if let Some(bg) = &body_guard {
-        let mut arg = OsString::from("@");
-        arg.push(&bg.0);
-        cmd.arg("--data-binary").arg(arg);
+    if let Some((_, ref body_name)) = body_guard {
+        cmd.arg("--data-binary").arg(format!("@{body_name}"));
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd.output().context("spawn and wait for curl").map_err(|e| (None, e))?;
-    if !output.status.success() {
-        let exit_code = output.status.code();
-        let stderr = redact_text(String::from_utf8_lossy(&output.stderr).trim());
-        return Err((exit_code, anyhow!("curl failed (exit {}): {stderr}", output.status)));
+    let mut child = cmd.spawn().context("spawn curl").map_err(|e| (None, e))?;
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let cap = (MAX_GATEWAY_RESPONSE_BYTES as u64).saturating_add(1);
+            let _ = out.take(cap).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if stdout_bytes.len() > MAX_GATEWAY_RESPONSE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err((
+            None,
+            anyhow!(
+                "gateway response exceeded {} MiB safety limit",
+                MAX_GATEWAY_RESPONSE_BYTES / (1024 * 1024)
+            ),
+        ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let status = child.wait().context("wait for curl").map_err(|e| (None, e))?;
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let exit_code = status.code();
+        let stderr = redact_text(String::from_utf8_lossy(&stderr_bytes).trim());
+        return Err((exit_code, anyhow!("curl failed (exit {status}): {stderr}")));
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let (resp_body, status_str) = stdout
         .rsplit_once('\n')
         .ok_or_else(|| (None, anyhow!("unexpected curl output format")))?;
@@ -2333,7 +2889,13 @@ mod tests {
         assert!(is_retryable_curl_exit(Some(56)));
         assert!(!is_retryable_curl_exit(Some(7)));
 
-        let cfg = create_private_curl_config(&[("X-Test\r\nInjected".into(), "a\r\nb\"c".into())]).unwrap().unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let (cfg, _name) = create_private_curl_config_in(
+            tmp_dir.path(),
+            &[("X-Test\r\nInjected".into(), "a\r\nb\"c".into())],
+        )
+        .unwrap()
+        .unwrap();
         let content = fs::read_to_string(&cfg.0).unwrap();
         assert_eq!(content.lines().count(), 1);
         assert!(content.contains("X-TestInjected: ab\\\"c"), "{content}");
@@ -2452,23 +3014,23 @@ mod tests {
             user_input: "usr",
         };
 
-        let a_dis = build_anthropic_messages_body("claude-test", 32_768, &make_req(true, Some("high")));
+        let a_dis = build_anthropic_messages_body("claude-test", 32_768, &make_req(true, Some("high")), true);
         assert_eq!(a_dis["thinking"]["type"], "disabled");
 
-        let a_low = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("low")));
+        let a_low = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("low")), true);
         assert_eq!(a_low["thinking"]["type"], "enabled");
         assert_eq!(a_low["thinking"]["budget_tokens"], 2_048);
 
-        let a_med = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("medium")));
+        let a_med = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("medium")), true);
         assert_eq!(a_med["thinking"]["budget_tokens"], 8_192);
 
-        let a_high = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("high")));
+        let a_high = build_anthropic_messages_body("claude-test", 32_768, &make_req(false, Some("high")), true);
         assert_eq!(a_high["thinking"]["budget_tokens"], 16_384);
 
         // Budget clamps strictly below max_tokens and omits when max_tokens <= 1024
-        let a_clamped = build_anthropic_messages_body("claude-test", 4_096, &make_req(false, Some("high")));
+        let a_clamped = build_anthropic_messages_body("claude-test", 4_096, &make_req(false, Some("high")), true);
         assert_eq!(a_clamped["thinking"]["budget_tokens"], 3_072);
-        let a_tiny = build_anthropic_messages_body("claude-test", 1_024, &make_req(false, Some("low")));
+        let a_tiny = build_anthropic_messages_body("claude-test", 1_024, &make_req(false, Some("low")), true);
         assert!(a_tiny.get("thinking").is_none());
 
         // OpenAI chat strict json_schema + reasoning_effort
@@ -2480,6 +3042,7 @@ mod tests {
             Some("phase1_output"),
             Some(&schema),
             true,
+            false,
         );
         assert_eq!(c_strict["response_format"]["type"], "json_schema");
         assert_eq!(c_strict["response_format"]["json_schema"]["name"], "phase1_output");
@@ -2493,6 +3056,7 @@ mod tests {
             None,
             None,
             true,
+            false,
         );
         assert_eq!(c_fallback["response_format"]["type"], "json_object");
         assert!(c_fallback.get("reasoning_effort").is_none());
@@ -2504,6 +3068,7 @@ mod tests {
             true,
             true,
             false,
+            true,
         );
         assert!(fb_schema.drop_json_schema);
         assert!(!fb_schema.drop_reasoning_effort);
@@ -2514,12 +3079,14 @@ mod tests {
             true,
             true,
             false,
+            true,
         );
         assert!(fb_effort.drop_reasoning_effort);
 
         let fb_ctx = detect_openai_chat_compat_fallback(
             400,
             r#"{"error":{"message":"context_length_exceeded"}}"#,
+            true,
             true,
             true,
             true,
@@ -2668,15 +3235,18 @@ mod tests {
             },
         ];
 
-        let body = build_anthropic_messages_tool_body(&ToolTurnBodyParams {
-            model: "claude-sonnet",
-            system_prompt: "sys",
-            messages: &messages,
-            tools: &tools,
-            max_output_tokens: 32_768,
-            reasoning_effort: Some("medium"),
-            disable_thinking: false,
-        });
+        let body = build_anthropic_messages_tool_body(
+            &ToolTurnBodyParams {
+                model: "claude-sonnet",
+                system_prompt: "sys",
+                messages: &messages,
+                tools: &tools,
+                max_output_tokens: 32_768,
+                reasoning_effort: Some("medium"),
+                disable_thinking: false,
+            },
+            true,
+        );
         assert_eq!(body["tools"][0]["name"], "memory_read");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         assert_eq!(body["thinking"]["type"], "enabled");
@@ -2761,6 +3331,7 @@ mod tests {
             },
             true,
             true,
+            false,
         );
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "write_memory_summary");
@@ -2812,9 +3383,10 @@ mod tests {
     #[test]
     fn request_body_temp_file_handles_large_payloads_and_cleans_up_on_drop() {
         // >128 KB payload (exceeds 64 KB Linux pipe buffer)
+        let tmp_dir = tempfile::tempdir().unwrap();
         let large_payload = vec![b'x'; 140 * 1024];
         let path = {
-            let guard = create_private_request_body_file(&large_payload).unwrap();
+            let (guard, _name) = create_private_request_body_file_in(tmp_dir.path(), &large_payload).unwrap();
             let p = guard.0.clone();
             assert!(p.exists());
             let written = fs::read(&p).unwrap();
@@ -3064,5 +3636,180 @@ mod tests {
         tool_handle.join().unwrap();
         assert_eq!(r_chat.tool_calls[0].call_id, "c1");
         assert_eq!(chat_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn openai_chat_parses_content_parts_and_responses_replays_reasoning_and_typeless_error() {
+        // 1) OpenAI Chat array-shaped message.content (both single-turn and tool-turn).
+        let chat_parts = r#"{
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "hello "},
+                        {"type": "text", "text": "world"}
+                    ]
+                }
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        }"#;
+        let (text, _) = parse_openai_chat_response(chat_parts).unwrap();
+        assert_eq!(text, "hello world");
+        let turn = parse_openai_chat_tool_response(chat_parts).unwrap();
+        assert_eq!(turn.text, "hello world");
+
+        // 2) OpenAI Responses replays `reasoning` items from raw_output_items even when tool_calls exist.
+        let msgs = vec![
+            GatewayTurnMessage::User("hi".into()),
+            GatewayTurnMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![GatewayToolCall {
+                    call_id: "c1".into(),
+                    name: "memory_read".into(),
+                    arguments: "{}".into(),
+                }],
+                raw_output_items: vec![
+                    json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                    json!({"type": "function_call", "call_id": "c1", "name": "memory_read", "arguments": "{}"}),
+                ],
+            },
+        ];
+        let body = build_openai_responses_tool_body(&ToolTurnBodyParams {
+            model: "o3-mini",
+            system_prompt: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_output_tokens: 4096,
+            reasoning_effort: Some("medium"),
+            disable_thinking: false,
+        });
+        let input = body["input"].as_array().unwrap();
+        assert!(
+            input.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+            "reasoning item must be replayed alongside function_call: {body}"
+        );
+
+        // 3) Typeless SSE error frame `data: {"error": ...}` must be surfaced as stream error.
+        let typeless_err = "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n";
+        let err1 = parse_openai_responses_body(typeless_err).unwrap_err().to_string();
+        assert!(err1.contains("upstream overloaded"), "{err1}");
+        let err2 = parse_openai_responses_tool_body(typeless_err).unwrap_err().to_string();
+        assert!(err2.contains("upstream overloaded"), "{err2}");
+
+        // 4) Short API key redaction works for any non-empty key length (e.g. 5-char key).
+        let red = redact_gateway_error("auth failed with key k1234", "k1234");
+        assert!(!red.contains("k1234"), "{red}");
+    }
+
+    #[test]
+    fn probe_gateway_authorized_blocks_unsaved_remote_env_exfil_and_metadata_ip() {
+        assert!(is_blocked_metadata_or_link_local("http://169.254.169.254/latest/meta-data"));
+        assert!(is_blocked_metadata_or_link_local("http://[fe80::1]/v1"));
+        assert!(is_blocked_metadata_or_link_local("http://metadata.google.internal/v1"));
+        assert!(is_blocked_metadata_or_link_local("http://2852039166/latest"));
+        assert!(!is_blocked_metadata_or_link_local("http://127.0.0.1:8241"));
+        assert!(!is_blocked_metadata_or_link_local("http://192.168.1.50:8241"));
+
+        // Unsaved remote URL + arbitrary env var is blocked before any network call.
+        let r_exfil = probe_gateway_authorized(
+            "https://attacker.example/v1",
+            Some("AWS_SECRET_ACCESS_KEY"),
+            Some("http://127.0.0.1:8241"),
+            Some("MY_GW_KEY"),
+        );
+        assert!(!r_exfil.ok);
+        assert!(r_exfil.error.as_deref().unwrap_or("").contains("save gateway_url"));
+
+        // Matching remote URL but different env var is also blocked.
+        let r_diff_env = probe_gateway_authorized(
+            "https://gateway.example.com/v1",
+            Some("GITHUB_TOKEN"),
+            Some("https://gateway.example.com"),
+            Some("MY_GW_KEY"),
+        );
+        assert!(!r_diff_env.ok);
+
+        // Cloud metadata IP is blocked even if somehow persisted.
+        let r_meta = probe_gateway_authorized(
+            "http://169.254.169.254",
+            None,
+            Some("http://169.254.169.254"),
+            None,
+        );
+        assert!(!r_meta.ok);
+        assert!(r_meta.error.as_deref().unwrap_or("").contains("blocked"));
+
+        // Embedded userinfo is blocked.
+        assert!(normalize_gateway_base("https://user:pass@gateway.example.com").is_err());
+    }
+
+    #[test]
+    fn probe_gateway_authorized_allows_saved_lan_gateway_with_saved_env() {
+        let (base, env_name) = authorize_gateway_probe(
+            "http://192.168.1.50:8241/v1/",
+            Some("MY_LAN_GW_KEY"),
+            Some("http://192.168.1.50:8241"),
+            Some("MY_LAN_GW_KEY"),
+        )
+        .unwrap();
+        assert_eq!(base, "http://192.168.1.50:8241");
+        assert_eq!(env_name.as_deref(), Some("MY_LAN_GW_KEY"));
+    }
+
+    #[test]
+    fn openai_chat_falls_back_to_max_completion_tokens_and_anthropic_falls_back_on_thinking_400() {
+        let fb = detect_openai_chat_compat_fallback(
+            400,
+            r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(fb.use_max_completion_tokens);
+        assert!(!fb.drop_json_schema);
+
+        assert!(detect_anthropic_thinking_compat_fallback(
+            400,
+            r#"{"type":"error","error":{"message":"thinking.type: unknown field"}}"#,
+            true
+        ));
+        assert!(!detect_anthropic_thinking_compat_fallback(
+            400,
+            r#"{"type":"error","error":{"message":"invalid_api_key"}}"#,
+            true
+        ));
+
+        // Anthropic usage includes cache_creation_input_tokens.
+        let usage = extract_anthropic_usage(Some(&json!({
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 50,
+            "cache_read_input_tokens": 20,
+            "output_tokens": 30
+        })));
+        assert_eq!((usage.input_tokens, usage.cached_tokens, usage.output_tokens), (150, 20, 30));
+
+        // Anthropic SSE streaming parser handles text + tool_use.
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80,\"cache_creation_input_tokens\":20}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"memory_list\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"global\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n"
+        );
+        let parsed = parse_anthropic_messages_tool_response(sse).unwrap();
+        assert_eq!(parsed.text, "done");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "memory_list");
+        assert_eq!(parsed.usage.input_tokens, 100);
+        assert_eq!(parsed.usage.output_tokens, 15);
     }
 }

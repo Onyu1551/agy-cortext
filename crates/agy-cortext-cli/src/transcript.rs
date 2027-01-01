@@ -169,6 +169,8 @@ pub struct ConversationIndex {
     by_dir: HashMap<PathBuf, HashMap<String, ConversationMeta>>,
     /// `<appDataDir>` paths whose existing `conversation_summaries.db` failed to load.
     failed_dirs: HashSet<PathBuf>,
+    /// True if an unscoped global load failure was explicitly recorded.
+    global_load_failed: bool,
     /// True if any existing `conversation_summaries.db` could not be opened or read.
     load_failed: bool,
 }
@@ -363,9 +365,10 @@ impl ConversationIndex {
         self.load_failed
     }
 
-    /// True when `app_data_dir`'s existing `conversation_summaries.db` failed to load.
+    /// True when `app_data_dir`'s existing `conversation_summaries.db` failed to load
+    /// (or an unscoped global failure was marked).
     pub fn is_dir_failed(&self, app_data_dir: &Path) -> bool {
-        self.failed_dirs.contains(app_data_dir)
+        self.global_load_failed || self.failed_dirs.contains(app_data_dir)
     }
 
     /// Mark the index as failed-to-load (for tests or degraded callers).
@@ -373,6 +376,8 @@ impl ConversationIndex {
         self.load_failed = true;
         if let Some(dir) = app_data_dir {
             self.failed_dirs.insert(dir.to_path_buf());
+        } else {
+            self.global_load_failed = true;
         }
     }
 
@@ -447,7 +452,7 @@ pub fn parse_workspace_uris(raw: &str) -> Vec<PathBuf> {
     items.iter().filter_map(|s| uri_to_path(s)).collect()
 }
 
-/// `file:///a%20b` -> `/a b`; plain absolute paths pass through.
+/// `file:///a%20b` -> `/a b`; `file:///C:/` -> `C:/`; `file://server/share/repo` -> `//server/share/repo`; plain absolute paths pass through.
 pub fn uri_to_path(s: &str) -> Option<PathBuf> {
     let s = s.trim();
     let is_win_drive = |r: &str| {
@@ -458,15 +463,8 @@ pub fn uri_to_path(s: &str) -> Option<PathBuf> {
         let rest_norm = rest.replace('\\', "/");
         if is_win_drive(&rest_norm) {
             percent_decode(&rest_norm)
-        } else {
-            // Drop an optional authority (`file://localhost/abs`).
-            let rest_path = if rest_norm.starts_with('/') {
-                rest_norm.as_str()
-            } else {
-                let idx = rest_norm.find('/')?;
-                &rest_norm[idx..]
-            };
-            let decoded = percent_decode(rest_path);
+        } else if rest_norm.starts_with('/') {
+            let decoded = percent_decode(&rest_norm);
             if let Some(after_slash) = decoded.strip_prefix('/')
                 && is_win_drive(after_slash)
             {
@@ -474,18 +472,43 @@ pub fn uri_to_path(s: &str) -> Option<PathBuf> {
             } else {
                 decoded
             }
+        } else {
+            // `file://<authority>/<path>`: strip `localhost`, preserve non-localhost as UNC `//host/share/...`.
+            let idx = rest_norm.find('/')?;
+            let authority = &rest_norm[..idx];
+            let tail = &rest_norm[idx..];
+            if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+                let decoded = percent_decode(tail);
+                if let Some(after_slash) = decoded.strip_prefix('/')
+                    && is_win_drive(after_slash)
+                {
+                    after_slash.to_string()
+                } else {
+                    decoded
+                }
+            } else {
+                format!("//{}{}", authority, percent_decode(tail))
+            }
         }
-    } else if s.starts_with('/') {
-        s.to_string()
-    } else if is_win_drive(s)
-        && s.as_bytes().get(2).is_some_and(|c| matches!(*c, b'/' | b'\\'))
+    } else if s.starts_with('/')
+        || s.starts_with(r"\\")
+        || (is_win_drive(s)
+            && s.as_bytes()
+                .get(2)
+                .is_some_and(|c| matches!(*c, b'/' | b'\\')))
     {
         s.to_string()
     } else {
         return None;
     };
     let trimmed = path.trim_end_matches(['/', '\\']);
-    Some(PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed }))
+    if trimmed.is_empty() {
+        return Some(PathBuf::from("/"));
+    }
+    if trimmed.len() == 2 && is_win_drive(trimmed) {
+        return Some(PathBuf::from(format!("{trimmed}/")));
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -631,9 +654,9 @@ pub fn is_eligible(
     if file.size == 0 {
         return false;
     }
-    // Fail closed whenever an existing conversation_summaries.db could not be read,
-    // preventing active/excluded/subagent sessions from slipping through.
-    if index.load_failed() || index.is_dir_failed(&file.app_data_dir) {
+    // Fail closed only for the affected `app_data_dir` (or globally if unscoped failure was recorded),
+    // preventing active/excluded/subagent sessions from slipping through without blocking healthy dirs.
+    if index.is_dir_failed(&file.app_data_dir) {
         return false;
     }
     if opts.current_conversation.as_deref() == Some(file.conversation_id.as_str()) {
@@ -734,12 +757,12 @@ pub fn infer_workspace_from_paths(paths: &[PathBuf], ignore: &[PathBuf], home: &
                 break;
             }
         }
-        if dir.as_os_str().is_empty() || dir == Path::new("/") || dir == home {
+        if dir.as_os_str().is_empty() || dir.parent().is_none() || dir == home {
             continue;
         }
         let root = dir_cache.entry(dir.clone()).or_insert_with(|| find_git_root(&dir)).clone();
         if let Some(root) = root
-            && root != home && root != Path::new("/") {
+            && root != home && root.parent().is_some() {
                 *counts.entry(root).or_default() += 1;
             }
     }
@@ -1870,6 +1893,17 @@ fn summarize_tool_calls(calls: &[Value]) -> String {
     parts.join("; ")
 }
 
+fn is_abs_path_hint(s: &str) -> bool {
+    if s.starts_with('/') && s.len() > 1 {
+        return true;
+    }
+    if s.starts_with(r"\\") && s.len() > 3 {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
 fn collect_path_hints(calls: &[Value], hints: &mut Vec<PathBuf>) {
     for call in calls {
         let Some(args) = call.get("args").and_then(Value::as_object) else { continue };
@@ -1880,7 +1914,7 @@ fn collect_path_hints(calls: &[Value], hints: &mut Vec<PathBuf>) {
                 continue;
             }
             let first = value.split_whitespace().next().unwrap_or("");
-            if first.starts_with('/') && first.len() > 1 && hints.len() < 2000 {
+            if is_abs_path_hint(first) && hints.len() < 2000 {
                 hints.push(PathBuf::from(first.trim_end_matches(['"', '\'', ',', ';'])));
             }
         }
@@ -2894,6 +2928,16 @@ mod tests {
         );
         assert!(!is_eligible(&mk_file("by-prompt", cmd_path), None, &healthy, &opts));
 
+        // Legacy /consolidate-memory sessions are also excluded by title and first prompt.
+        healthy.insert("legacy-title", ConversationMeta { title: Some("/consolidate-memory --days 7".into()), ..Default::default() });
+        assert!(!is_eligible(&mk_file("legacy-title", tmp.path().join("missing-legacy.jsonl")), None, &healthy, &opts));
+        let legacy_cmd_path = write_transcript(
+            &app.join("brain"),
+            "legacy-prompt",
+            &[serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\n/consolidate-memory\n</USER_REQUEST>"})],
+        );
+        assert!(!is_eligible(&mk_file("legacy-prompt", legacy_cmd_path), None, &healthy, &opts));
+
         // Brief exclusive SQLite write lock (< 2000ms busy_timeout) recovers cleanly without failing closed.
         let lock_app = tmp.path().join("lock_app");
         fs::create_dir_all(&lock_app).unwrap();
@@ -3012,5 +3056,73 @@ mod tests {
         assert_eq!(top2.len(), 2);
         assert_eq!(top2[0].conversation_id, "s4");
         assert_eq!(top2[1].conversation_id, "s3");
+    }
+
+    #[test]
+    fn transcript_uri_to_path_preserves_windows_drive_root_and_unc() {
+        assert_eq!(uri_to_path("file:///C:/"), Some(PathBuf::from("C:/")));
+        assert_eq!(
+            uri_to_path("file://fileserver/share/repo"),
+            Some(PathBuf::from("//fileserver/share/repo"))
+        );
+        let mut hints = Vec::new();
+        collect_path_hints(
+            &[serde_json::json!({"args": {"Path": r"C:\Work\MyRepo\src\main.rs"}})],
+            &mut hints,
+        );
+        assert_eq!(hints, vec![PathBuf::from(r"C:\Work\MyRepo\src\main.rs")]);
+    }
+
+    #[test]
+    fn transcript_fail_closed_is_scoped_per_app_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let app_bad = tmp.path().join("app_bad");
+        let app_good = tmp.path().join("app_good");
+        let brain_bad = app_bad.join("brain");
+        let brain_good = app_good.join("brain");
+        std::fs::create_dir_all(&brain_bad).unwrap();
+        std::fs::create_dir_all(&brain_good).unwrap();
+        // Corrupt DB in app_bad
+        std::fs::write(app_bad.join("conversation_summaries.db"), b"not sqlite").unwrap();
+        // Healthy DB in app_good
+        let conn = rusqlite::Connection::open(app_good.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+                workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);
+             INSERT INTO conversation_summaries VALUES ('s-good', 'Good', '[\"/repo\"]', '', 'IDLE', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let p_bad = write_transcript(&brain_bad, "s-bad", &[serde_json::json!({"type":"USER_INPUT","content":"hi"})]);
+        let p_good = write_transcript(&brain_good, "s-good", &[serde_json::json!({"type":"USER_INPUT","content":"hi"})]);
+        let idx = ConversationIndex::load(&[app_bad.clone(), app_good.clone()]);
+        assert!(idx.is_dir_failed(&app_bad));
+        assert!(!idx.is_dir_failed(&app_good));
+
+        let opts = EligibilityOpts {
+            now: chrono::Utc::now() + chrono::Duration::seconds(900),
+            ..EligibilityOpts::default()
+        };
+        let f_bad = SessionFile {
+            conversation_id: "s-bad".into(),
+            transcript_path: p_bad,
+            app_data_dir: app_bad,
+            mtime: chrono::Utc::now().timestamp() as f64,
+            size: 100,
+        };
+        let f_good = SessionFile {
+            conversation_id: "s-good".into(),
+            transcript_path: p_good,
+            app_data_dir: app_good,
+            mtime: chrono::Utc::now().timestamp() as f64,
+            size: 100,
+        };
+        assert!(!is_eligible(&f_bad, None, &idx, &opts));
+        assert!(
+            is_eligible(&f_good, None, &idx, &opts),
+            "corrupt DB in app_bad must not block healthy sessions in app_good"
+        );
     }
 }

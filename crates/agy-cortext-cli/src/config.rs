@@ -1800,7 +1800,7 @@ mod tests {
         assert_eq!(parsed["version"], 1);
         let ignore = fs::read_to_string(mem_root.join(".gitignore")).unwrap();
         assert!(ignore.lines().any(|l| l.trim() == "config.json"));
-        assert!(ignore.lines().any(|l| l.trim() == "config.json.tmp"));
+        assert!(ignore.lines().any(|l| l.trim() == "config.json.tmp*"));
 
         // File values loaded when no env vars set.
         let s1 = load_config_state_with_env(&cfg_path, |_| None);

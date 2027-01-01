@@ -27,11 +27,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use codex_memory_core::extensions::{
     discover_extensions, prune_old_extension_resources, seed_ad_hoc_extension,
 };
@@ -113,6 +114,10 @@ const PHASE2_PER_FILE_INLINE_MAX_BYTES: usize = 12_000;
 const PHASE2_BATCH_READ_MAX_FILES: usize = 12;
 /// Maximum concurrent dirty-scope workers during Phase 2.
 const MAX_PHASE2_CONCURRENCY: usize = 4;
+/// Maximum tool calls executed in a single Phase 2 assistant turn.
+const MAX_PHASE2_TOOL_CALLS_PER_TURN: usize = 8;
+/// Cumulative input + output token ceiling per Phase 2 scope before aborting.
+const MAX_PHASE2_SCOPE_TOTAL_TOKENS: u64 = 500_000;
 /// Cap on `memory_read` tokens per single tool call during Phase 2 so one read cannot blow context.
 const PHASE2_TOOL_READ_MAX_TOKENS: usize = 12_000;
 /// Run lease duration in minutes.
@@ -183,6 +188,9 @@ pub struct EngramUnitWatermark {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub run_id: String,
+    /// Opaque per-run lease ownership token (separate from public `run_id`).
+    #[serde(default)]
+    pub owner_token: String,
     pub repo_id: String,
     /// Engram-native project name for `cwd` (what Engram itself files saves under).
     pub engram_project: String,
@@ -198,6 +206,10 @@ pub struct Manifest {
     #[serde(default)]
     pub orphan_scopes: Vec<String>,
     pub engram_observations_count: usize,
+    /// Non-`consolidated/` Engram `topic_key` values included in this run's Engram batch.
+    /// Phase 2 `superseded_topics` are filtered strictly to this set.
+    #[serde(default)]
+    pub engram_batch_topics: Vec<String>,
     #[serde(default)]
     pub prev_engram_watermark: EngramWatermark,
     pub engram_watermark: EngramWatermark,
@@ -370,6 +382,71 @@ fn new_run_id(now: DateTime<Utc>, repo_id: &str) -> String {
     format!("{}-{}", now.format("%Y%m%dT%H%M%SZ"), &salt[..6])
 }
 
+fn new_owner_token(run_id: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(run_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn effective_owner_token(manifest: &Manifest) -> &str {
+    let trimmed = manifest.owner_token.trim();
+    if trimmed.is_empty() {
+        manifest.run_id.as_str()
+    } else {
+        trimmed
+    }
+}
+
+fn restore_summary_snapshots_logged(root: &Path, snapshots: &SummarySnapshots) {
+    if let Err(err) = restore_summary_snapshots(root, snapshots) {
+        eprintln!("agy-cortext: failed to restore memory_summary.md snapshots: {err:#}");
+    }
+}
+
+struct SummaryRollbackGuard<'a> {
+    root: &'a Path,
+    snapshots: &'a SummarySnapshots,
+    armed: bool,
+}
+
+impl<'a> SummaryRollbackGuard<'a> {
+    fn new(root: &'a Path, snapshots: &'a SummarySnapshots) -> Self {
+        Self {
+            root,
+            snapshots,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SummaryRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            restore_summary_snapshots_logged(self.root, self.snapshots);
+        }
+    }
+}
+
 fn clean_stale_staging(ctx: &Ctx) {
     let Ok(entries) = fs::read_dir(ctx.staging_root()) else {
         return;
@@ -391,9 +468,9 @@ fn parse_ts(raw: Option<&str>, fallback: DateTime<Utc>) -> DateTime<Utc> {
     raw.and_then(parse_utc_timestamp).unwrap_or(fallback)
 }
 
-fn assert_lease_owner(db: &StateDb, run_id: &str, now: DateTime<Utc>) -> Result<()> {
+fn assert_lease_owner(db: &StateDb, run_id: &str, owner: &str, now: DateTime<Utc>) -> Result<()> {
     let lease_expires_at = now_rfc3339(now + chrono::Duration::minutes(LEASE_DURATION_MINUTES));
-    if !db.heartbeat_run_lease(run_id, run_id, &lease_expires_at, now)? {
+    if !db.heartbeat_run_lease(run_id, owner, &lease_expires_at, now)? {
         bail!("consolidation run {run_id} lost lease ownership or is no longer active");
     }
     Ok(())
@@ -950,6 +1027,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     // - Multi-repo (`all_repos = true`) pulls active projects via `active_projects_since`
     // - Watermarks advance strictly across observations that survived truncation.
     let mut engram_count = 0usize;
+    let mut engram_batch_topics_set: BTreeSet<String> = BTreeSet::new();
     let mut prev_engram_watermark = db.get_engram_watermark(&repo_id).unwrap_or_default();
     let mut engram_watermark = prev_engram_watermark.clone();
     let mut engram_has_more = false;
@@ -1015,6 +1093,14 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                         let next_wm = advance_watermark(&prev_wm, &included);
                         engram_has_more |= batch.has_more || truncated;
                         engram_count += included.len();
+                        for obs in &included {
+                            if let Some(tk) = obs.topic_key.as_deref().map(str::trim)
+                                && !tk.is_empty()
+                                && !tk.to_ascii_lowercase().starts_with(CONSOLIDATED_TOPIC_PREFIX)
+                            {
+                                engram_batch_topics_set.insert(tk.to_string());
+                            }
+                        }
                         if target_rid == repo_id {
                             prev_engram_watermark = prev_wm.clone();
                             engram_watermark = next_wm.clone();
@@ -1086,6 +1172,14 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                     let next_wm = advance_watermark(&global_prev_wm, &included);
                     engram_has_more |= batch.has_more || truncated;
                     engram_count += included.len();
+                    for obs in &included {
+                        if let Some(tk) = obs.topic_key.as_deref().map(str::trim)
+                            && !tk.is_empty()
+                            && !tk.to_ascii_lowercase().starts_with(CONSOLIDATED_TOPIC_PREFIX)
+                        {
+                            engram_batch_topics_set.insert(tk.to_string());
+                        }
+                    }
                     let unit_id = format!("engram-global-{run_id}");
                     let input = redact_text(&render_phase1_input(&Phase1InputParams {
                         rollout_path: &ctx.engram_db_path(),
@@ -1243,8 +1337,10 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     let phase1_results_path = staging.join("phase1_results.json");
     let phase1_prompt_path = staging.join("phase1_prompt.md");
     let phase1_batches = build_phase1_batches(&staging, &units)?;
+    let owner_token = new_owner_token(&run_id);
     let manifest = Manifest {
         run_id: run_id.clone(),
+        owner_token: owner_token.clone(),
         repo_id: repo_id.clone(),
         engram_project: repo.engram_project.clone(),
         cwd: opts.cwd.clone(),
@@ -1257,6 +1353,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         phase1_batches,
         orphan_scopes,
         engram_observations_count: engram_count,
+        engram_batch_topics: engram_batch_topics_set.into_iter().collect(),
         prev_engram_watermark,
         engram_watermark,
         engram_has_more,
@@ -1272,7 +1369,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         &run_id,
         &repo_id,
         &staging,
-        &run_id,
+        &owner_token,
         &lease_expires_at,
         now_start,
     )?;
@@ -1433,8 +1530,9 @@ fn run_phase1_inner(
     allow_native_fallback: bool,
 ) -> Result<Value> {
     let mut manifest = load_manifest(ctx, run_id)?;
+    let owner = effective_owner_token(&manifest).to_string();
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
-    assert_lease_owner(&db, run_id, ctx.current_time())?;
+    assert_lease_owner(&db, run_id, &owner, ctx.current_time())?;
 
     let fallback_or_err = |reason: String, manifest: &mut Manifest, failed: usize| -> Result<Value> {
         if allow_native_fallback {
@@ -1702,7 +1800,7 @@ fn run_phase1_inner(
 
                     // Per-unit lease heartbeat so long Phase 1 runs never lose their lease unexpectedly.
                     if let Ok(guard) = db_mutex.lock()
-                        && assert_lease_owner(&guard, run_id, ctx.current_time()).is_err()
+                        && assert_lease_owner(&guard, run_id, &owner, ctx.current_time()).is_err()
                     {
                         lease_lost.store(true, Ordering::Relaxed);
                         break;
@@ -1726,7 +1824,7 @@ fn run_phase1_inner(
     }
 
     let db = db_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
-    assert_lease_owner(&db, run_id, ctx.current_time())?;
+    assert_lease_owner(&db, run_id, &owner, ctx.current_time())?;
 
     let mut phase1_results = Vec::with_capacity(work_units.len());
     let mut unit_reports = Vec::with_capacity(work_units.len());
@@ -2389,12 +2487,21 @@ fn commit_session_watermark(
 
 fn apply_phase1_locked(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
     let manifest = load_manifest(ctx, run_id)?;
+    let owner = effective_owner_token(&manifest);
     let staging = staging_dir(ctx, run_id)?;
+    if staging.join("applied.json").is_file() {
+        bail!("run {run_id}: apply-phase1 has already been applied; refusing duplicate re-apply");
+    }
     let text = fs::read_to_string(input).with_context(|| format!("read {}", input.display()))?;
     let items = parse_results(&text)?;
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
+    if let Some(run) = db.get_run(run_id)?
+        && matches!(run.status.as_deref(), Some("finished" | "failed"))
+    {
+        bail!("run {run_id}: already in terminal state {:?}; refusing apply-phase1", run.status);
+    }
     let now = ctx.current_time();
-    assert_lease_owner(&db, run_id, now)?;
+    assert_lease_owner(&db, run_id, owner, now)?;
     let paths = ctx.memory_paths();
     paths.ensure_root_layout()?;
     ensure_git_repo(paths.root())?;
@@ -2952,11 +3059,19 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut cut = max_bytes;
-    while !s.is_char_boundary(cut) {
+    const SUFFIX: &str = "…[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut cut = max_bytes;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return s[..cut].to_string();
+    }
+    let mut cut = max_bytes - SUFFIX.len();
+    while cut > 0 && !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}…[truncated]", &s[..cut])
+    format!("{}{SUFFIX}", &s[..cut])
 }
 
 fn validate_write_scope(raw: &str) -> Result<String> {
@@ -3148,11 +3263,65 @@ fn parse_search_match_mode(args: &Value) -> SearchMatchMode {
     }
 }
 
+fn build_phase2_backend(root: &Path, scope_id: &str) -> LocalMemoriesBackend {
+    let (allowed_prefixes, read_only_files) = if scope_id == GLOBAL_SCOPE_ID {
+        (
+            vec!["global".to_string(), "extensions".to_string()],
+            vec![WORKSPACE_DIFF_FILENAME.to_string()],
+        )
+    } else {
+        (
+            vec![format!("projects/{scope_id}"), "extensions".to_string()],
+            vec![
+                "global/memory_summary.md".to_string(),
+                WORKSPACE_DIFF_FILENAME.to_string(),
+            ],
+        )
+    };
+    LocalMemoriesBackend::with_allowed_prefixes(root.to_path_buf(), allowed_prefixes, read_only_files)
+}
+
+fn atomic_write_summary_file(summary_path: &Path, content: &str) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = summary_path
+        .parent()
+        .ok_or_else(|| anyhow!("summary path has no parent"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".memory_summary.md.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp {}", tmp_path.display()))?;
+        use std::io::Write;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, summary_path)
+            .with_context(|| format!("rename {} -> {}", tmp_path.display(), summary_path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
 struct Phase2ToolState<'a> {
     paths: &'a MemoryPaths,
     backend: LocalMemoriesBackend,
     target_scope: String,
     budgets: TokenBudgets,
+    /// Lowercased non-`consolidated/` Engram `topic_key` values included in this run's Engram batch.
+    allowed_superseded_topics: BTreeSet<String>,
     scopes_updated: BTreeSet<String>,
     superseded_by_scope: BTreeMap<String, Vec<String>>,
     tool_calls_count: usize,
@@ -3424,8 +3593,8 @@ fn execute_phase2_tool_call(state: &mut Phase2ToolState<'_>, call: &GatewayToolC
                 .to_string();
             }
 
-            // Atomic write with full parent-chain symlink defense (`root`, `projects`, `scope_dir`, `memory_summary.md`)
-            // and revert-on-error semantics.
+            // Atomic write under a brief workspace lock with full parent-chain symlink defense
+            // (`root`, `projects`, `scope_dir`, `memory_summary.md`).
             if let Ok(meta) = fs::symlink_metadata(state.paths.root())
                 && meta.file_type().is_symlink()
             {
@@ -3434,6 +3603,17 @@ fn execute_phase2_tool_call(state: &mut Phase2ToolState<'_>, call: &GatewayToolC
                 state.last_tool_error = Some(msg.clone());
                 return json!({ "ok": false, "error": msg }).to_string();
             }
+            let _write_lock = match MemoryWorkspaceLock::acquire_with_timeout(
+                state.paths.root(),
+                WORKSPACE_LOCK_TIMEOUT,
+            ) {
+                Ok(l) => l,
+                Err(err) => {
+                    let msg = format!("acquire workspace lock for write failed: {err:#}");
+                    state.last_tool_error = Some(msg.clone());
+                    return json!({ "ok": false, "error": msg }).to_string();
+                }
+            };
             if scope_id != GLOBAL_SCOPE_ID {
                 let projects_dir = state.paths.projects_dir();
                 if let Ok(meta) = fs::symlink_metadata(&projects_dir)
@@ -3488,32 +3668,28 @@ fn execute_phase2_tool_call(state: &mut Phase2ToolState<'_>, call: &GatewayToolC
                 state.last_tool_error = Some(msg.clone());
                 return json!({ "ok": false, "error": msg }).to_string();
             }
-            let prev_bytes = fs::read(&summary_path).ok();
-            if let Err(err) = fs::write(&summary_path, &redacted) {
-                match prev_bytes {
-                    Some(b) => {
-                        let _ = fs::write(&summary_path, b);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&summary_path);
-                    }
-                }
-                let msg = format!("write failed: {err}");
+            if let Err(err) = atomic_write_summary_file(&summary_path, &redacted) {
+                let msg = format!("write failed: {err:#}");
                 state.last_tool_error = Some(msg.clone());
                 return json!({ "ok": false, "error": msg }).to_string();
             }
+            drop(_write_lock);
 
-            // Record non-`consolidated/` superseded topics for this scope (replacing any prior rewrite).
+            // Record non-`consolidated/` superseded topics strictly restricted to keys present
+            // in the current run's Engram batch.
             let mut filtered_topics: Vec<String> = Vec::new();
             if let Some(arr) = args.get("superseded_topics").and_then(Value::as_array) {
                 for item in arr {
-                    if let Some(t) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                        && !t.to_ascii_lowercase().starts_with(CONSOLIDATED_TOPIC_PREFIX)
-                        && !filtered_topics
-                            .iter()
-                            .any(|existing| existing.eq_ignore_ascii_case(t))
-                    {
-                        filtered_topics.push(t.to_string());
+                    if let Some(t) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let lower = t.to_ascii_lowercase();
+                        if !lower.starts_with(CONSOLIDATED_TOPIC_PREFIX)
+                            && state.allowed_superseded_topics.contains(&lower)
+                            && !filtered_topics
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(t))
+                        {
+                            filtered_topics.push(t.to_string());
+                        }
                     }
                 }
             }
@@ -3887,6 +4063,7 @@ fn run_single_scope_phase2(
     db_mutex: &Mutex<StateDb>,
     lease_lost_flag: &AtomicBool,
     run_id: &str,
+    owner: &str,
     scope_id: &str,
     prompt: ScopePhase2Prompt,
     sys_prompt: &str,
@@ -3894,33 +4071,17 @@ fn run_single_scope_phase2(
     call_cfg: &GatewayCallConfig,
     paths: &MemoryPaths,
     budgets: TokenBudgets,
+    allowed_superseded_topics: &BTreeSet<String>,
 ) -> ScopePhase2Outcome {
     let started = Instant::now();
     let max_turns = (8 + prompt.unread_rollout_count.div_ceil(4) * 2).clamp(10, 20);
     let mut messages = vec![GatewayTurnMessage::User(prompt.initial_user)];
-    let (allowed_prefixes, read_only_files) = if scope_id == GLOBAL_SCOPE_ID {
-        (
-            vec!["global".to_string(), "extensions".to_string()],
-            vec![WORKSPACE_DIFF_FILENAME.to_string()],
-        )
-    } else {
-        (
-            vec![format!("projects/{scope_id}"), "extensions".to_string()],
-            vec![
-                "global/memory_summary.md".to_string(),
-                WORKSPACE_DIFF_FILENAME.to_string(),
-            ],
-        )
-    };
     let mut state = Phase2ToolState {
         paths,
-        backend: LocalMemoriesBackend::with_allowed_prefixes(
-            paths.root().to_path_buf(),
-            allowed_prefixes,
-            read_only_files,
-        ),
+        backend: build_phase2_backend(paths.root(), scope_id),
         target_scope: scope_id.to_string(),
         budgets,
+        allowed_superseded_topics: allowed_superseded_topics.clone(),
         scopes_updated: BTreeSet::new(),
         superseded_by_scope: BTreeMap::new(),
         tool_calls_count: 0,
@@ -3944,8 +4105,8 @@ fn run_single_scope_phase2(
             break;
         }
         {
-            let db_guard = db_mutex.lock().expect("state db mutex poisoned");
-            if let Err(err) = assert_lease_owner(&db_guard, run_id, ctx.current_time()) {
+            let db_guard = db_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = assert_lease_owner(&db_guard, run_id, owner, ctx.current_time()) {
                 lease_lost_flag.store(true, Ordering::Relaxed);
                 lost_lease = true;
                 last_error = Some(format!("{err:#}"));
@@ -4005,6 +4166,15 @@ fn run_single_scope_phase2(
         };
 
         total_usage.add_assign(&res.usage);
+        let cumulative_tokens = total_usage
+            .input_tokens
+            .saturating_add(total_usage.output_tokens);
+        if cumulative_tokens > MAX_PHASE2_SCOPE_TOTAL_TOKENS {
+            last_error = Some(format!(
+                "scope token budget exceeded ({cumulative_tokens} > {MAX_PHASE2_SCOPE_TOTAL_TOKENS})"
+            ));
+            break;
+        }
         let calls = res.tool_calls.clone();
         messages.push(res.into_assistant_message());
 
@@ -4023,8 +4193,19 @@ fn run_single_scope_phase2(
         }
 
         let call_count = calls.len();
+        let exec_limit = call_count.min(MAX_PHASE2_TOOL_CALLS_PER_TURN);
         for (idx, tc) in calls.iter().enumerate() {
-            let mut output = execute_phase2_tool_call(&mut state, tc);
+            let mut output = if idx >= exec_limit {
+                json!({
+                    "ok": false,
+                    "error": format!(
+                        "tool call limit per turn ({MAX_PHASE2_TOOL_CALLS_PER_TURN}) exceeded; skipped"
+                    )
+                })
+                .to_string()
+            } else {
+                execute_phase2_tool_call(&mut state, tc)
+            };
             if !state.finished
                 && remaining_after > 0
                 && remaining_after <= 3
@@ -4084,27 +4265,20 @@ fn run_single_scope_phase2(
     }
 }
 /// Run bounded-concurrency per-scope tool-calling Codex V2 Phase 2 consolidation via the configured gateway.
+///
+/// Acquires `MemoryWorkspaceLock` only around short disk/git/DB preparation, individual
+/// atomic summary writes, and final validation/commit — releasing the OS lock across
+/// long LLM network calls while preserving active DB lease ownership + heartbeat.
 pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
-    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
-        .context("acquire memory workspace lock")?;
-    run_phase2_locked(ctx, run_id, ctx.phase1.fallback_to_native)
+    run_phase2_inner(ctx, run_id, ctx.phase1.fallback_to_native)
 }
 
-fn run_phase2_locked(
+fn run_phase2_inner(
     ctx: &Ctx,
     run_id: &str,
     allow_native_fallback: bool,
 ) -> Result<Value> {
     validate_run_id(run_id)?;
-    let db = StateDb::open_resilient(&ctx.state_db_path())?;
-    assert_lease_owner(&db, run_id, ctx.current_time())?;
-
-    let manifest = load_manifest(ctx, run_id)?;
-    let staging = staging_dir(ctx, run_id)?;
-    let mut applied: Applied = serde_json::from_str(
-        &fs::read_to_string(staging.join("applied.json"))
-            .with_context(|| format!("run {run_id}: apply-phase1 has not been run yet"))?,
-    )?;
 
     let fallback_or_err = |reason: String| -> Result<Value> {
         if allow_native_fallback {
@@ -4145,6 +4319,7 @@ fn run_phase2_locked(
     let api_key_env = (!ctx.phase1.gateway_api_key_env.trim().is_empty())
         .then_some(ctx.phase1.gateway_api_key_env.trim());
 
+    // Probe gateway BEFORE acquiring the workspace lock.
     let probe = probe_gateway(gateway_url, api_key_env);
     if !probe.ok {
         return fallback_or_err(format!(
@@ -4160,116 +4335,171 @@ fn run_phase2_locked(
     }
 
     let paths = ctx.memory_paths();
-    ensure_git_repo(paths.root())?;
-    let (diff, _diff_path) = generate_workspace_diff(paths.root())?;
     let budgets = TokenBudgets::default();
+    let staging = staging_dir(ctx, run_id)?;
 
-    let mut dirty_scopes = BTreeSet::new();
-    let mut extensions_changed = false;
-    for c in &diff.changes {
-        if is_obsolete_v1_cleanup(&c.path, c.status) {
-            continue;
-        }
-        if c.path.starts_with("global/") {
-            dirty_scopes.insert(GLOBAL_SCOPE_ID.to_string());
-        } else if let Some(rest) = c.path.strip_prefix("projects/")
-            && let Some((scope, _)) = rest.split_once('/')
-            && !scope.is_empty()
-        {
-            dirty_scopes.insert(scope.to_string());
-        } else if is_actionable_extension_path(&c.path) {
-            extensions_changed = true;
-        }
-    }
-    if extensions_changed {
-        dirty_scopes.insert(GLOBAL_SCOPE_ID.to_string());
-        if !manifest.repo_id.trim().is_empty() {
-            let repo_dir = paths.project_dir(&manifest.repo_id);
-            if repo_dir.join("memory_summary.md").is_file()
-                || dir_has_md_files(&repo_dir.join("rollout_summaries"))
+    // Short lock #1: inspect workspace diff, snapshot pre-Phase-2 summaries, and build scope prompts.
+    let (manifest, owner, mut applied, mut all_scopes, dirty_list, scope_tasks, snapshots, db) = {
+        let _prep_lock =
+            MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
+        let manifest = load_manifest(ctx, run_id)?;
+        let owner = effective_owner_token(&manifest).to_string();
+        let db = StateDb::open_resilient(&ctx.state_db_path())?;
+        assert_lease_owner(&db, run_id, &owner, ctx.current_time())?;
+
+        let mut applied: Applied = serde_json::from_str(
+            &fs::read_to_string(staging.join("applied.json"))
+                .with_context(|| format!("run {run_id}: apply-phase1 has not been run yet"))?,
+        )?;
+
+        ensure_git_repo(paths.root())?;
+        let (diff, _diff_path) = generate_workspace_diff(paths.root())?;
+
+        let mut dirty_scopes = BTreeSet::new();
+        let mut extensions_changed = false;
+        for c in &diff.changes {
+            if is_obsolete_v1_cleanup(&c.path, c.status) {
+                continue;
+            }
+            if c.path.starts_with("global/") {
+                dirty_scopes.insert(GLOBAL_SCOPE_ID.to_string());
+            } else if let Some(rest) = c.path.strip_prefix("projects/")
+                && let Some((scope, _)) = rest.split_once('/')
+                && !scope.is_empty()
             {
-                dirty_scopes.insert(manifest.repo_id.clone());
+                dirty_scopes.insert(scope.to_string());
+            } else if is_actionable_extension_path(&c.path) {
+                extensions_changed = true;
             }
         }
-    }
-    for orphan in &manifest.orphan_scopes {
-        if !orphan.trim().is_empty() {
-            dirty_scopes.insert(orphan.clone());
-        }
-    }
-
-    // Check all known scopes on disk and in `applied.scopes` for missing/invalid/dangling summaries.
-    let mut disk_scopes: BTreeSet<String> = applied.scopes.iter().cloned().collect();
-    disk_scopes.insert(GLOBAL_SCOPE_ID.to_string());
-    if let Ok(entries) = fs::read_dir(paths.projects_dir()) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.is_empty() && !name.starts_with('.') {
-                    disk_scopes.insert(name);
+        if extensions_changed {
+            dirty_scopes.insert(GLOBAL_SCOPE_ID.to_string());
+            if !manifest.repo_id.trim().is_empty() {
+                let repo_dir = paths.project_dir(&manifest.repo_id);
+                if repo_dir.join("memory_summary.md").is_file()
+                    || dir_has_md_files(&repo_dir.join("rollout_summaries"))
+                {
+                    dirty_scopes.insert(manifest.repo_id.clone());
                 }
             }
         }
-    }
-    for scope_id in &disk_scopes {
-        let dir = paths.scope_dir(&scope_of(scope_id));
-        let active_on_disk =
-            dir.join("memory_summary.md").is_file() || dir_has_md_files(&dir.join("rollout_summaries"));
-        if active_on_disk && summary_invalid_or_dangling(&dir, scope_id, budgets) {
-            dirty_scopes.insert(scope_id.clone());
-        }
-    }
-
-    let mut all_scopes: BTreeSet<String> = applied.scopes.iter().cloned().collect();
-    all_scopes.extend(dirty_scopes.iter().cloned());
-    let all_scopes_vec: Vec<String> = all_scopes.iter().cloned().collect();
-    if all_scopes_vec != applied.scopes {
-        applied.scopes = all_scopes_vec.clone();
-        write_json(&staging.join("applied.json"), &applied)?;
-    }
-
-    if dirty_scopes.is_empty() && !extensions_changed {
-        match validate_consolidation_workspace_strict(
-            paths.root(),
-            &manifest.repo_id,
-            budgets,
-            &all_scopes_vec,
-        ) {
-            Ok(()) => {
-                return Ok(json!({
-                    "run_id": run_id,
-                    "executed": true,
-                    "valid": true,
-                    "model": gateway_model,
-                    "protocol": phase2_protocol,
-                    "turns": 0,
-                    "scopes_updated": [],
-                    "retries_used": 0,
-                    "usage": GatewayTokenUsage::default(),
-                    "duration_ms": 0,
-                }));
+        for orphan in &manifest.orphan_scopes {
+            if !orphan.trim().is_empty() {
+                dirty_scopes.insert(orphan.clone());
             }
-            Err(err) => {
-                if allow_native_fallback {
-                    let _ = generate_workspace_diff(paths.root());
+        }
+
+        // Check all known scopes on disk and in `applied.scopes` for missing/invalid/dangling summaries.
+        let mut disk_scopes: BTreeSet<String> = applied.scopes.iter().cloned().collect();
+        disk_scopes.insert(GLOBAL_SCOPE_ID.to_string());
+        if let Ok(entries) = fs::read_dir(paths.projects_dir()) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.is_empty() && !name.starts_with('.') {
+                        disk_scopes.insert(name);
+                    }
                 }
-                return fallback_or_err(format!("phase2 workspace validation failed: {err}"));
             }
         }
-    }
-
-    // Preserve the pre-Phase-2 baseline snapshot saved by `apply-phase1` when re-invoking `run-phase2`.
-    let snapshots = match load_summary_snapshots(&staging) {
-        Some(existing) => existing,
-        None => {
-            let fresh = snapshot_summary_files(paths.root())?;
-            let _ = save_summary_snapshots(&staging, &fresh);
-            fresh
+        for scope_id in &disk_scopes {
+            let dir = paths.scope_dir(&scope_of(scope_id));
+            let active_on_disk = dir.join("memory_summary.md").is_file()
+                || dir_has_md_files(&dir.join("rollout_summaries"));
+            if active_on_disk && summary_invalid_or_dangling(&dir, scope_id, budgets) {
+                dirty_scopes.insert(scope_id.clone());
+            }
         }
+
+        let mut all_scopes: BTreeSet<String> = applied.scopes.iter().cloned().collect();
+        all_scopes.extend(dirty_scopes.iter().cloned());
+        let all_scopes_vec: Vec<String> = all_scopes.iter().cloned().collect();
+        if all_scopes_vec != applied.scopes {
+            applied.scopes = all_scopes_vec.clone();
+            write_json(&staging.join("applied.json"), &applied)?;
+        }
+
+        if dirty_scopes.is_empty() && !extensions_changed {
+            match validate_consolidation_workspace_strict(
+                paths.root(),
+                &manifest.repo_id,
+                budgets,
+                &all_scopes_vec,
+            ) {
+                Ok(()) => {
+                    return Ok(json!({
+                        "run_id": run_id,
+                        "executed": true,
+                        "valid": true,
+                        "model": gateway_model,
+                        "protocol": phase2_protocol,
+                        "turns": 0,
+                        "scopes_updated": [],
+                        "retries_used": 0,
+                        "usage": GatewayTokenUsage::default(),
+                        "duration_ms": 0,
+                    }));
+                }
+                Err(err) => {
+                    if allow_native_fallback {
+                        let _ = generate_workspace_diff(paths.root());
+                    }
+                    return fallback_or_err(format!("phase2 workspace validation failed: {err}"));
+                }
+            }
+        }
+
+        // Preserve the pre-Phase-2 baseline snapshot saved by `apply-phase1` when re-invoking `run-phase2`.
+        let snapshots = match load_summary_snapshots(&staging) {
+            Some(existing) => existing,
+            None => {
+                let fresh = snapshot_summary_files(paths.root())?;
+                let _ = save_summary_snapshots(&staging, &fresh);
+                fresh
+            }
+        };
+
+        let discovered_extensions = discover_extensions(paths.root()).unwrap_or_default();
+        let extensions_block = format_extensions_prompt_block(&discovered_extensions);
+        let dirty_list: Vec<String> = dirty_scopes.iter().cloned().collect();
+        let scope_tasks: Vec<(String, ScopePhase2Prompt)> = dirty_list
+            .iter()
+            .map(|scope_id| {
+                let prompt = build_scope_phase2_prompt(
+                    &paths,
+                    run_id,
+                    scope_id,
+                    &manifest.repo_id,
+                    &diff,
+                    budgets,
+                    extensions_changed,
+                    extensions_block.as_deref(),
+                    &applied.pruning_candidates,
+                );
+                (scope_id.clone(), prompt)
+            })
+            .collect();
+
+        (
+            manifest,
+            owner,
+            applied,
+            all_scopes,
+            dirty_list,
+            scope_tasks,
+            snapshots,
+            db,
+        )
     };
 
-    let discovered_extensions = discover_extensions(paths.root()).unwrap_or_default();
-    let extensions_block = format_extensions_prompt_block(&discovered_extensions);
+    let allowed_superseded_topics: BTreeSet<String> = manifest
+        .engram_batch_topics
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.starts_with(CONSOLIDATED_TOPIC_PREFIX))
+        .collect();
+
     let sys_prompt = phase2_workspace_system_prompt(budgets);
     let tools = phase2_tool_definitions();
     let call_cfg = GatewayCallConfig {
@@ -4279,26 +4509,6 @@ fn run_phase2_locked(
         api_key_env: api_key_env.map(str::to_string),
         timeout_secs: None,
     };
-
-    // Build per-scope prompts up front so workers run concurrently with zero shared prompt state.
-    let dirty_list: Vec<String> = dirty_scopes.iter().cloned().collect();
-    let scope_tasks: Vec<(String, ScopePhase2Prompt)> = dirty_list
-        .iter()
-        .map(|scope_id| {
-            let prompt = build_scope_phase2_prompt(
-                &paths,
-                run_id,
-                scope_id,
-                &manifest.repo_id,
-                &diff,
-                budgets,
-                extensions_changed,
-                extensions_block.as_deref(),
-                &applied.pruning_candidates,
-            );
-            (scope_id.clone(), prompt)
-        })
-        .collect();
 
     let concurrency = ctx
         .phase1
@@ -4311,6 +4521,10 @@ fn run_phase2_locked(
     let db_mutex = Mutex::new(db);
     let outcome_slots: Mutex<Vec<Option<ScopePhase2Outcome>>> =
         Mutex::new(std::iter::repeat_with(|| None).take(scope_tasks.len()).collect());
+
+    // RAII rollback guard guarantees pre-Phase-2 snapshots are restored on any error or unwind
+    // unless explicitly disarmed after strict validation succeeds.
+    let mut rollback_guard = SummaryRollbackGuard::new(paths.root(), &snapshots);
 
     let started = Instant::now();
     std::thread::scope(|thread_scope| {
@@ -4334,6 +4548,7 @@ fn run_phase2_locked(
                         &db_mutex,
                         &lease_lost,
                         run_id,
+                        &owner,
                         scope_id,
                         prompt,
                         &sys_prompt,
@@ -4341,8 +4556,11 @@ fn run_phase2_locked(
                         &call_cfg,
                         &paths,
                         budgets,
+                        &allowed_superseded_topics,
                     );
-                    outcome_slots.lock().expect("outcome slots poisoned")[idx] = Some(outcome);
+                    outcome_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())[idx] = Some(outcome);
                 }
             });
         }
@@ -4350,19 +4568,27 @@ fn run_phase2_locked(
 
     let outcomes: Vec<ScopePhase2Outcome> = outcome_slots
         .into_inner()
-        .expect("outcome slots poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .into_iter()
         .flatten()
         .collect();
 
+    // Short lock #2: validate final workspace state, persist `applied.json`, or roll back.
+    let _commit_lock =
+        MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+            .context("acquire memory workspace lock")?;
+
     if lease_lost.load(Ordering::Relaxed) {
-        let _ = restore_summary_snapshots(paths.root(), &snapshots);
+        drop(rollback_guard);
         let msg = outcomes
             .iter()
             .find_map(|o| o.lease_lost.then(|| o.error.clone()).flatten())
             .unwrap_or_else(|| format!("run {run_id} lost lease during Phase 2"));
         bail!("{msg}");
     }
+
+    let db = db_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+    assert_lease_owner(&db, run_id, &owner, ctx.current_time())?;
 
     let mut total_usage = GatewayTokenUsage::default();
     let mut total_turns = 0usize;
@@ -4417,7 +4643,7 @@ fn run_phase2_locked(
     }
 
     if !failed_errors.is_empty() {
-        let _ = restore_summary_snapshots(paths.root(), &snapshots);
+        drop(rollback_guard);
         if allow_native_fallback {
             let _ = generate_workspace_diff(paths.root());
         }
@@ -4436,7 +4662,7 @@ fn run_phase2_locked(
         budgets,
         &final_scopes,
     ) {
-        let _ = restore_summary_snapshots(paths.root(), &snapshots);
+        drop(rollback_guard);
         if allow_native_fallback {
             let _ = generate_workspace_diff(paths.root());
         }
@@ -4458,8 +4684,8 @@ fn run_phase2_locked(
         })
         .collect();
     write_json(&staging.join("applied.json"), &applied)?;
+    rollback_guard.disarm();
 
-    let db = db_mutex.into_inner().expect("state db mutex poisoned");
     let _ = db.set_run_status(run_id, "phase2_ready");
     let scopes_updated_vec: Vec<String> = scopes_updated.into_iter().collect();
     let combined_summary = if summaries.is_empty() {
@@ -4490,8 +4716,9 @@ fn run_phase2_locked(
 
 // ------------------------------------------------------------ consolidate auto
 
-/// Full headless consolidation pipeline holding ONE continuous `MemoryWorkspaceLock`
-/// across `prepare (all_repos=true)` -> `run-phase1` -> `apply-phase1` -> `run-phase2` -> `finalize`.
+/// Full headless consolidation pipeline acquiring short `MemoryWorkspaceLock`s around
+/// disk/git/DB sections while releasing the OS lock across long LLM network calls
+/// (protected by the active opaque-token DB lease + per-unit/per-turn heartbeats).
 pub fn consolidate_auto(
     ctx: &Ctx,
     cwd: &Path,
@@ -4561,50 +4788,56 @@ fn run_headless_consolidation(ctx: &Ctx, prep_opts: &PrepareOpts) -> Result<Valu
         }));
     }
 
-    // Hold ONE MemoryWorkspaceLock across the entire pipeline so no concurrent control
-    // command or second consolidation run can interleave between stages.
-    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
-        .context("acquire memory workspace lock")?;
+    // Short lock #1: check active lease & prepare staging (released before Phase 1 HTTP calls).
+    let (run_id, owner_token, results_path) = {
+        let _prep_lock =
+            MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
 
-    if let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path())
-        && db
-            .has_active_workspace_lease(
-                ctx.current_time(),
-                chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES),
-            )
-            .unwrap_or(false)
-    {
-        return Ok(json!({
-            "status": "skipped",
-            "reason": "another consolidation run is already active",
-        }));
-    }
+        if let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path())
+            && db
+                .has_active_workspace_lease(
+                    ctx.current_time(),
+                    chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES),
+                )
+                .unwrap_or(false)
+        {
+            return Ok(json!({
+                "status": "skipped",
+                "reason": "another consolidation run is already active",
+            }));
+        }
 
-    let prep = prepare_locked(ctx, prep_opts)?;
-    if prep["nothing_to_do"].as_bool() == Some(true) {
-        return Ok(json!({
-            "status": "noop",
-            "reason": "nothing_to_do",
-            "run_id": prep["run_id"],
-        }));
-    }
+        let prep = prepare_locked(ctx, prep_opts)?;
+        if prep["nothing_to_do"].as_bool() == Some(true) {
+            return Ok(json!({
+                "status": "noop",
+                "reason": "nothing_to_do",
+                "run_id": prep["run_id"],
+            }));
+        }
 
-    let run_id = prep["run_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("prepare returned no run_id"))?
-        .to_string();
-    let results_path = PathBuf::from(
-        prep["phase1_results_path"]
+        let run_id = prep["run_id"]
             .as_str()
-            .ok_or_else(|| anyhow!("prepare returned no phase1_results_path"))?,
-    );
+            .ok_or_else(|| anyhow!("prepare returned no run_id"))?
+            .to_string();
+        let results_path = PathBuf::from(
+            prep["phase1_results_path"]
+                .as_str()
+                .ok_or_else(|| anyhow!("prepare returned no phase1_results_path"))?,
+        );
+        let manifest = load_manifest(ctx, &run_id)?;
+        let owner_token = effective_owner_token(&manifest).to_string();
+        (run_id, owner_token, results_path)
+    };
 
     let heartbeat_step = |step: &str| -> Result<()> {
         let db = StateDb::open_resilient(&ctx.state_db_path())?;
-        assert_lease_owner(&db, &run_id, ctx.current_time())
+        assert_lease_owner(&db, &run_id, &owner_token, ctx.current_time())
             .with_context(|| format!("lease lost before {step}"))
     };
     let pipeline = (|| -> Result<Value> {
+        // Phase 1 runs WITHOUT holding `MemoryWorkspaceLock` (DB lease + per-unit heartbeat active).
         let p1 = run_phase1_inner(ctx, &run_id, None, false)?;
         if p1["executed"].as_bool() != Some(true) {
             bail!(
@@ -4612,8 +4845,15 @@ fn run_headless_consolidation(ctx: &Ctx, prep_opts: &PrepareOpts) -> Result<Valu
                 p1["reason"].as_str().unwrap_or("gateway failed")
             );
         }
-        heartbeat_step("apply-phase1")?;
-        let app = apply_phase1_locked(ctx, &run_id, &results_path)?;
+
+        // Short lock #2: apply Phase 1 results to DB + rollout files.
+        let app = {
+            let _apply_lock =
+                MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                    .context("acquire memory workspace lock")?;
+            heartbeat_step("apply-phase1")?;
+            apply_phase1_locked(ctx, &run_id, &results_path)?
+        };
         if app["status"].as_str() == Some("failed") {
             return Ok(json!({
                 "status": "failed",
@@ -4630,16 +4870,25 @@ fn run_headless_consolidation(ctx: &Ctx, prep_opts: &PrepareOpts) -> Result<Valu
                 "applied": app,
             }));
         }
+
+        // Phase 2 manages short locks internally around prep/writes/commit, releasing during HTTP.
         heartbeat_step("run-phase2")?;
-        let p2 = run_phase2_locked(ctx, &run_id, false)?;
+        let p2 = run_phase2_inner(ctx, &run_id, false)?;
         if p2["executed"].as_bool() != Some(true) || p2["valid"].as_bool() != Some(true) {
             bail!(
                 "run-phase2 did not complete cleanly: {}",
                 p2["reason"].as_str().unwrap_or("invalid output")
             );
         }
-        heartbeat_step("finalize")?;
-        let fin = finalize_locked(ctx, &run_id, false)?;
+
+        // Short lock #3: finalize (validate, Engram sync, git reset, close run).
+        let fin = {
+            let _fin_lock =
+                MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                    .context("acquire memory workspace lock")?;
+            heartbeat_step("finalize")?;
+            finalize_locked(ctx, &run_id, false)?
+        };
         Ok(json!({
             "status": "finished",
             "run_id": run_id,
@@ -4654,7 +4903,12 @@ fn run_headless_consolidation(ctx: &Ctx, prep_opts: &PrepareOpts) -> Result<Valu
         Ok(val) => Ok(val),
         Err(err) => {
             let reason = format!("headless consolidation failed: {err:#}");
-            let _ = fail_locked(ctx, &run_id, &reason);
+            if let Ok(_fail_lock) =
+                MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                && let Err(ferr) = fail_locked(ctx, &run_id, &reason)
+            {
+                eprintln!("agy-cortext: fail_locked({run_id}) error: {ferr:#}");
+            }
             Err(err)
         }
     }
@@ -4874,9 +5128,10 @@ pub fn validate(ctx: &Ctx, run_id: &str) -> Result<Value> {
     let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
         .context("acquire memory workspace lock")?;
     validate_run_id(run_id)?;
-    let db = StateDb::open_resilient(&ctx.state_db_path())?;
-    assert_lease_owner(&db, run_id, ctx.current_time())?;
     let manifest = load_manifest(ctx, run_id)?;
+    let owner = effective_owner_token(&manifest);
+    let db = StateDb::open_resilient(&ctx.state_db_path())?;
+    assert_lease_owner(&db, run_id, owner, ctx.current_time())?;
     let staging = staging_dir(ctx, run_id)?;
     let applied: Applied = fs::read_to_string(staging.join("applied.json"))
         .ok()
@@ -4922,7 +5177,10 @@ fn fail_locked(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
     validate_run_id(run_id)?;
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
     let now = ctx.current_time();
-    if !db.verify_run_owner(run_id, run_id, now)? {
+    let owner = load_manifest(ctx, run_id)
+        .map(|m| effective_owner_token(&m).to_string())
+        .unwrap_or_else(|_| run_id.to_string());
+    if !db.verify_run_owner(run_id, &owner, now)? {
         bail!(
             "consolidation run {run_id} is no longer active or lost lease ownership; refusing to modify workspace"
         );
@@ -4936,7 +5194,7 @@ fn fail_locked(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
         .map(|start| now.signed_duration_since(start).num_milliseconds().max(0));
     let paths = ctx.memory_paths();
     let summaries_restored = if let Some(snapshots) = load_summary_snapshots(&staging) {
-        let _ = restore_summary_snapshots(paths.root(), &snapshots);
+        restore_summary_snapshots_logged(paths.root(), &snapshots);
         true
     } else {
         false
@@ -5136,17 +5394,23 @@ fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<S
             Err(err) => errors.push(format!("{}: {err:#}", up.topic_key)),
         }
     }
-    // Soft-delete non-pinned Engram observations explicitly superseded by Phase 2 implicit invalidation.
+    // Soft-delete non-pinned Engram observations explicitly superseded by Phase 2 implicit invalidation,
+    // strictly filtered to topic keys present in the current run's Engram batch.
+    let allowed_batch_topics: BTreeSet<String> = manifest
+        .engram_batch_topics
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.starts_with(CONSOLIDATED_TOPIC_PREFIX))
+        .collect();
     if !applied.superseded_topics.is_empty()
+        && !allowed_batch_topics.is_empty()
         && let Ok(Some(reader)) = EngramReader::open(&ctx.engram_db_path())
     {
         let mut seen_ids = BTreeSet::new();
         for sup in &applied.superseded_topics {
-            if sup
-                .topic_key
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with(CONSOLIDATED_TOPIC_PREFIX)
+            let tk_lower = sup.topic_key.trim().to_ascii_lowercase();
+            if tk_lower.starts_with(CONSOLIDATED_TOPIC_PREFIX)
+                || !allowed_batch_topics.contains(&tk_lower)
             {
                 continue;
             }
@@ -5196,8 +5460,9 @@ fn finalize_locked(ctx: &Ctx, run_id: &str, no_engram_sync: bool) -> Result<Valu
         }));
     }
     let now = ctx.current_time();
-    assert_lease_owner(&db, run_id, now)?;
     let manifest = load_manifest(ctx, run_id)?;
+    let owner = effective_owner_token(&manifest);
+    assert_lease_owner(&db, run_id, owner, now)?;
     let mut applied: Applied = serde_json::from_str(
         &fs::read_to_string(staging.join("applied.json"))
             .with_context(|| format!("run {run_id}: apply-phase1 has not been run yet"))?,
@@ -5229,7 +5494,7 @@ fn finalize_locked(ctx: &Ctx, run_id: &str, no_engram_sync: bool) -> Result<Valu
         let duration_ms = parse_utc_timestamp(&manifest.created_at)
             .map(|start| now_fail.signed_duration_since(start).num_milliseconds().max(0));
         if let Some(snapshots) = load_summary_snapshots(&staging) {
-            let _ = restore_summary_snapshots(paths.root(), &snapshots);
+            restore_summary_snapshots_logged(paths.root(), &snapshots);
         }
         let _ = remove_workspace_diff(paths.root());
         let _ = db.revert_pending_sessions_for_run(run_id, now_fail);
@@ -5245,7 +5510,7 @@ fn finalize_locked(ctx: &Ctx, run_id: &str, no_engram_sync: bool) -> Result<Valu
     };
 
     // Re-verify active run lease ownership IMMEDIATELY BEFORE resetting `.git` (after `sync_engram`).
-    if !db.verify_run_owner(run_id, run_id, ctx.current_time())? {
+    if !db.verify_run_owner(run_id, owner, ctx.current_time())? {
         bail!(
             "consolidation run {run_id} lost lease ownership before baseline reset; refusing to rewrite git repository"
         );
@@ -5851,7 +6116,7 @@ mod tests {
                                                 "arguments": json!({
                                                     "scope": "global",
                                                     "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Always run offline\n\n## General Tips\n- Verify\n\n## What's in Memory\n- offline builds\n",
-                                                    "superseded_topics": ["consolidated/global/must-be-filtered", "global/old-topic"]
+                                                    "superseded_topics": ["consolidated/global/must-be-filtered", "global/unbatched-topic", "global/old-topic"]
                                                 }).to_string()
                                             }
                                         }]
@@ -5924,6 +6189,20 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        // Seed an Engram global observation for `global/old-topic` so only topics present in the
+        // current run's Engram batch can be marked superseded (`global/unbatched-topic` must be rejected).
+        fs::create_dir_all(&ctx.engram_data_dir).unwrap();
+        let econn = rusqlite::Connection::open(ctx.engram_db_path()).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, created_at TEXT, updated_at TEXT
+                );
+                INSERT INTO observations VALUES (1, 'preference', 'Old pref', 'Old content', 'global', 'personal', 'global/old-topic', '2026-12-20 00:00:01', '2026-12-20 00:00:01');",
+            )
+            .unwrap();
+        drop(econn);
         ctx.now += chrono::Duration::seconds(700);
 
         let res = consolidate_auto(&ctx, &work, None, 7, 10).unwrap();
@@ -6214,6 +6493,7 @@ mod tests {
                 backend: LocalMemoriesBackend::new(&root),
                 target_scope: "demo__12345678".to_string(),
                 budgets: TokenBudgets::default(),
+                allowed_superseded_topics: BTreeSet::new(),
                 scopes_updated: BTreeSet::new(),
                 superseded_by_scope: BTreeMap::new(),
                 tool_calls_count: 0,
@@ -6289,6 +6569,7 @@ mod tests {
             backend: LocalMemoriesBackend::new(paths.root()),
             target_scope: "demo__12345678".to_string(),
             budgets: TokenBudgets::default(),
+            allowed_superseded_topics: BTreeSet::new(),
             scopes_updated: BTreeSet::new(),
             superseded_by_scope: BTreeMap::new(),
             tool_calls_count: 0,
@@ -6431,5 +6712,135 @@ mod tests {
             records[0].last_usage.map(now_rfc3339).as_deref(),
             Some(t2.as_str())
         );
+    }
+
+    #[test]
+    fn clip_utf8_bytes_never_exceeds_max_bytes() {
+        let a = clip_utf8_bytes("abcdefghijklmnopqrstuvwxyz0123456789", 20);
+        assert!(a.len() <= 20, "len={} got={a:?}", a.len());
+        let b = clip_utf8_bytes("中文测试字符串非常长非常长", 18);
+        assert!(b.len() <= 18, "len={} got={b:?}", b.len());
+        let c = clip_utf8_bytes("abcdef", 4);
+        assert!(c.len() <= 4, "len={} got={c:?}", c.len());
+    }
+
+    #[test]
+    fn phase2_tools_cannot_read_config_or_other_project_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("mem");
+        let paths = MemoryPaths::new(&root);
+        paths.ensure_root_layout().unwrap();
+        fs::write(root.join("config.json"), r#"{"secret":"do-not-read"}"#).unwrap();
+        fs::write(root.join("state.db"), b"sqlite-bytes").unwrap();
+        fs::write(paths.global_dir().join("memory_summary.md"), "v1\nglobal ok\n").unwrap();
+        let target_dir = paths.project_dir("demo__12345678");
+        let other_dir = paths.project_dir("other__99999999");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(target_dir.join("memory_summary.md"), "v1\ntarget ok\n").unwrap();
+        fs::write(other_dir.join("memory_summary.md"), "v1\nother secret\n").unwrap();
+
+        let mut state = Phase2ToolState {
+            paths: &paths,
+            backend: build_phase2_backend(paths.root(), "demo__12345678"),
+            target_scope: "demo__12345678".to_string(),
+            budgets: TokenBudgets::default(),
+            allowed_superseded_topics: BTreeSet::from(["allowed/topic".to_string()]),
+            scopes_updated: BTreeSet::new(),
+            superseded_by_scope: BTreeMap::new(),
+            tool_calls_count: 0,
+            read_calls_count: 0,
+            write_calls_count: 0,
+            validation_retries: 0,
+            last_tool_error: None,
+            finished: false,
+            finish_summary: None,
+        };
+
+        for denied in [
+            "config.json",
+            "state.db",
+            "projects/other__99999999/memory_summary.md",
+        ] {
+            let call = GatewayToolCall {
+                call_id: "c_deny".into(),
+                name: "memory_read".into(),
+                arguments: json!({ "path": denied }).to_string(),
+            };
+            let resp: Value =
+                serde_json::from_str(&execute_phase2_tool_call(&mut state, &call)).unwrap();
+            assert_eq!(resp["ok"], json!(false), "expected {denied} denied: {resp}");
+        }
+
+        for allowed in [
+            "projects/demo__12345678/memory_summary.md",
+            "global/memory_summary.md",
+        ] {
+            let call = GatewayToolCall {
+                call_id: "c_allow".into(),
+                name: "memory_read".into(),
+                arguments: json!({ "path": allowed }).to_string(),
+            };
+            let resp: Value =
+                serde_json::from_str(&execute_phase2_tool_call(&mut state, &call)).unwrap();
+            assert!(resp["content"].as_str().unwrap().contains("v1"), "{allowed}: {resp}");
+        }
+
+        // Write with both allowed and unbatched superseded_topics filters strictly to batch topics.
+        let write_call = GatewayToolCall {
+            call_id: "c_w".into(),
+            name: "write_memory_summary".into(),
+            arguments: json!({
+                "scope": "demo__12345678",
+                "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- p\n\n## General Tips\n- t\n\n## What's in Memory\n- m\n",
+                "superseded_topics": ["allowed/topic", "unbatched/topic", "consolidated/demo/x"]
+            })
+            .to_string(),
+        };
+        let w_resp: Value =
+            serde_json::from_str(&execute_phase2_tool_call(&mut state, &write_call)).unwrap();
+        assert_eq!(w_resp["ok"], json!(true), "{w_resp}");
+        assert_eq!(w_resp["superseded_topics_recorded"], json!(1), "{w_resp}");
+        assert_eq!(
+            state.superseded_by_scope.get("demo__12345678").unwrap(),
+            &vec!["allowed/topic".to_string()]
+        );
+    }
+
+    #[test]
+    fn run_phase2_recovers_poisoned_mutex_and_rolls_back() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("mem");
+        let paths = MemoryPaths::new(&root);
+        paths.ensure_root_layout().unwrap();
+        let summary_path = paths.global_dir().join("memory_summary.md");
+        fs::write(&summary_path, "v1\noriginal-baseline\n").unwrap();
+        let snapshots = snapshot_summary_files(&root).unwrap();
+
+        // Simulate a worker panic mid-Phase-2: SummaryRollbackGuard must restore baseline on unwind,
+        // and poisoned Mutex recovery must not panic.
+        let poisoned = Mutex::new(vec![1usize]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SummaryRollbackGuard::new(&root, &snapshots);
+            fs::write(&summary_path, "v1\ncorrupted-partial\n").unwrap();
+            let _lock = poisoned.lock().unwrap();
+            panic!("simulated worker panic");
+        }));
+
+        assert_eq!(
+            fs::read_to_string(&summary_path).unwrap(),
+            "v1\noriginal-baseline\n",
+            "SummaryRollbackGuard must restore snapshot on panic unwind"
+        );
+        let recovered = poisoned.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*recovered, vec![1usize]);
+        drop(recovered);
+
+        // Opaque owner_token is distinct from run_id and non-empty.
+        let tok1 = new_owner_token("run-abc");
+        let tok2 = new_owner_token("run-abc");
+        assert_ne!(tok1, "run-abc");
+        assert_ne!(tok1, tok2);
+        assert_eq!(tok1.len(), 64);
     }
 }

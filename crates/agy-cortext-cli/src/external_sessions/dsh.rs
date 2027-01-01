@@ -57,8 +57,17 @@ pub fn is_session_lock_held(session_file: &Path) -> bool {
     if !fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
-    let Ok(file) = OpenOptions::new().read(true).open(&lock_path) else {
-        return false;
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => f,
+        Err(err) => {
+            #[cfg(windows)]
+            if matches!(err.raw_os_error(), Some(32 | 33)) {
+                // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) -> actively held.
+                return true;
+            }
+            let _ = err;
+            return false;
+        }
     };
     match file.try_lock_shared() {
         Ok(()) => {
@@ -66,7 +75,14 @@ pub fn is_session_lock_held(session_file: &Path) -> bool {
             false
         }
         Err(TryLockError::WouldBlock) => true,
-        Err(TryLockError::Error(_)) => false,
+        Err(TryLockError::Error(err)) => {
+            #[cfg(windows)]
+            if matches!(err.raw_os_error(), Some(32 | 33)) {
+                return true;
+            }
+            let _ = err;
+            false
+        }
     }
 }
 

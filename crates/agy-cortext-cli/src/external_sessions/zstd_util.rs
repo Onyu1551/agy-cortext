@@ -179,13 +179,27 @@ pub fn resync_tail_zstd_frames(buf: &[u8]) -> Vec<ZstdFrame> {
     best
 }
 
-fn decode_single_frame_bounded(frame_bytes: &[u8], max_out: usize) -> Option<String> {
-    let mut decoder = zstd::stream::read::Decoder::new(frame_bytes).ok()?;
+const MAX_ZSTD_WINDOW_LOG: u32 = 23;
+
+fn new_bounded_zstd_decoder<R: Read>(
+    reader: R,
+) -> std::io::Result<zstd::stream::read::Decoder<'static, BufReader<R>>> {
+    let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+    decoder.window_log_max(MAX_ZSTD_WINDOW_LOG)?;
+    Ok(decoder)
+}
+
+fn decode_single_frame_bounded(frame_bytes: &[u8], max_out: usize) -> Option<(String, bool)> {
+    let mut decoder = new_bounded_zstd_decoder(frame_bytes).ok()?;
     let mut out = Vec::new();
     let limit = max_out.min(MAX_SINGLE_FRAME_DECODED_BYTES) as u64;
-    let mut limited = decoder.by_ref().take(limit);
+    let mut limited = decoder.by_ref().take(limit.saturating_add(1));
     limited.read_to_end(&mut out).ok()?;
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let truncated = (out.len() as u64) > limit;
+    if truncated {
+        out.truncate(limit as usize);
+    }
+    Some((String::from_utf8_lossy(&out).into_owned(), truncated))
 }
 
 /// Result of reading a bounded prefix of a plaintext or Zstd transcript.
@@ -257,9 +271,15 @@ pub fn read_head_text(path: &Path, max_raw_bytes: usize, max_decoded_bytes: usiz
                 all_frames_consumed = false;
                 break;
             }
-            if let Some(decoded) = decode_single_frame_bounded(&raw[frame.start..frame.end], remaining) {
+            if let Some((decoded, truncated)) =
+                decode_single_frame_bounded(&raw[frame.start..frame.end], remaining)
+            {
                 remaining = remaining.saturating_sub(decoded.len());
                 out.push_str(&decoded);
+                if truncated {
+                    all_frames_consumed = false;
+                    break;
+                }
                 if !out.ends_with('\n') && !decoded.is_empty() {
                     out.push('\n');
                 }
@@ -279,7 +299,7 @@ pub fn read_head_text(path: &Path, max_raw_bytes: usize, max_decoded_bytes: usiz
     // Single large frame larger than `max_raw_bytes` (common for Codex `.jsonl.zst`):
     // reopen and stream-decode up to `max_decoded_bytes`.
     file.seek(SeekFrom::Start(0))?;
-    let decoder = zstd::stream::read::Decoder::new(file)
+    let decoder = new_bounded_zstd_decoder(file)
         .with_context(|| format!("init zstd decoder for {}", path.display()))?;
     let mut buf = Vec::new();
     let mut limited = decoder.take((max_decoded_bytes + 1) as u64);
@@ -360,7 +380,9 @@ pub fn read_tail_text(path: &Path, max_raw_bytes: usize, max_decoded_bytes: usiz
             break;
         }
         let budget = max_decoded_bytes - total;
-        if let Some(decoded) = decode_single_frame_bounded(&buf[frame.start..frame.end], budget) {
+        if let Some((decoded, _truncated)) =
+            decode_single_frame_bounded(&buf[frame.start..frame.end], budget)
+        {
             total += decoded.len();
             chunks.push(decoded);
         }
@@ -492,7 +514,7 @@ fn read_bounded_zstd_stream(
     max_line_bytes: usize,
 ) -> Result<BoundedTranscriptLines> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let decoder = zstd::stream::read::Decoder::new(file)
+    let decoder = new_bounded_zstd_decoder(file)
         .with_context(|| format!("init zstd decoder for {}", path.display()))?;
     let limited = decoder.take(MAX_TOTAL_ZSTD_DECODED_BYTES);
     let mut reader = BufReader::new(limited);
@@ -515,13 +537,58 @@ fn read_bounded_zstd_frames_fallback(
     if frames.is_empty() {
         anyhow::bail!("no valid zstd frames in {}", path.display());
     }
-    let mut head_lines: Vec<String> = Vec::new();
-    let mut window: VecDeque<String> = VecDeque::new();
-    let mut window_bytes = 0usize;
-    let mut total_lines = 0usize;
-    let mut oversized_lines = 0usize;
-    let mut dropped_any = false;
+    struct FallbackAcc {
+        head_lines: Vec<String>,
+        window: VecDeque<String>,
+        window_bytes: usize,
+        total_lines: usize,
+        oversized_lines: usize,
+        dropped_any: bool,
+        max_decoded_bytes: usize,
+        max_line_bytes: usize,
+    }
+    impl FallbackAcc {
+        fn record_oversized(&mut self) {
+            self.total_lines += 1;
+            self.oversized_lines += 1;
+        }
+        fn emit_line(&mut self, raw_line: &str) {
+            let trimmed = raw_line.trim_end_matches('\r');
+            if trimmed.trim().is_empty() {
+                return;
+            }
+            self.total_lines += 1;
+            if trimmed.len() > self.max_line_bytes {
+                self.oversized_lines += 1;
+                return;
+            }
+            let owned = trimmed.to_string();
+            if self.head_lines.len() < HEAD_CAPTURE_LINES {
+                self.head_lines.push(owned.clone());
+            }
+            push_tail_line(
+                &mut self.window,
+                &mut self.window_bytes,
+                &mut self.dropped_any,
+                owned,
+                self.max_decoded_bytes,
+            );
+        }
+    }
+
+    let mut acc = FallbackAcc {
+        head_lines: Vec::new(),
+        window: VecDeque::new(),
+        window_bytes: 0,
+        total_lines: 0,
+        oversized_lines: 0,
+        dropped_any: false,
+        max_decoded_bytes,
+        max_line_bytes,
+    };
     let mut total_decoded: u64 = 0;
+    let mut pending = String::new();
+    let mut pending_oversized = false;
 
     for frame in &frames {
         if frame.skippable {
@@ -532,36 +599,53 @@ fn read_bounded_zstd_frames_fallback(
             break;
         }
         let frame_cap = (remaining as usize).min(MAX_SINGLE_FRAME_DECODED_BYTES);
-        let Some(decoded) = decode_single_frame_bounded(&raw[frame.start..frame.end], frame_cap) else {
+        let Some((decoded, _truncated)) =
+            decode_single_frame_bounded(&raw[frame.start..frame.end], frame_cap)
+        else {
             break;
         };
         total_decoded = total_decoded.saturating_add(decoded.len() as u64);
-        for raw_line in decoded.split('\n') {
-            let trimmed = raw_line.trim_end_matches('\r');
-            if trimmed.trim().is_empty() {
-                continue;
+        for seg in decoded.split_inclusive('\n') {
+            if let Some(body) = seg.strip_suffix('\n') {
+                if pending_oversized {
+                    acc.record_oversized();
+                    pending.clear();
+                    pending_oversized = false;
+                } else if pending.is_empty() {
+                    acc.emit_line(body);
+                } else if pending.len() + body.len() > max_line_bytes {
+                    acc.record_oversized();
+                    pending.clear();
+                } else {
+                    pending.push_str(body);
+                    acc.emit_line(&pending);
+                    pending.clear();
+                }
+            } else if !pending_oversized {
+                if pending.len() + seg.len() > max_line_bytes {
+                    pending.clear();
+                    pending_oversized = true;
+                } else {
+                    pending.push_str(seg);
+                }
             }
-            total_lines += 1;
-            if trimmed.len() > max_line_bytes {
-                oversized_lines += 1;
-                continue;
-            }
-            let owned = trimmed.to_string();
-            if head_lines.len() < HEAD_CAPTURE_LINES {
-                head_lines.push(owned.clone());
-            }
-            push_tail_line(&mut window, &mut window_bytes, &mut dropped_any, owned, max_decoded_bytes);
         }
     }
 
-    if !dropped_any {
-        head_lines.clear();
+    if pending_oversized {
+        acc.record_oversized();
+    } else if !pending.is_empty() {
+        acc.emit_line(&pending);
+    }
+
+    if !acc.dropped_any {
+        acc.head_lines.clear();
     }
     Ok(BoundedTranscriptLines {
-        head_lines,
-        lines: window.into_iter().collect(),
-        total_lines,
-        oversized_lines,
+        head_lines: acc.head_lines,
+        lines: acc.window.into_iter().collect(),
+        total_lines: acc.total_lines,
+        oversized_lines: acc.oversized_lines,
     })
 }
 
@@ -744,5 +828,55 @@ mod tests {
         assert!(bounded.head_lines[0].contains("session_meta"));
         assert!(bounded.lines.last().unwrap().contains("\"seq\":79"));
         assert!(bounded.lines.len() < 80);
+    }
+
+    #[test]
+    fn read_head_text_marks_whole_false_when_single_frame_exceeds_decoded_cap() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("single-big.jsonl.zst");
+        // Compress >100 KB of repetitive JSONL into ONE tiny compressed frame (< 4 KB raw).
+        let mut text = String::new();
+        for i in 0..900 {
+            text.push_str(&format!("{{\"seq\":{i},\"pad\":\"{}\"}}\n", "a".repeat(120)));
+        }
+        let compressed = compress_frame(&text);
+        assert!(compressed.len() < 16 * 1024, "raw frame should be small: {}", compressed.len());
+        assert!(text.len() > 100 * 1024);
+        std::fs::write(&path, &compressed).unwrap();
+
+        let head = read_head_text(&path, 64 * 1024, 64 * 1024).unwrap();
+        assert!(
+            !head.whole,
+            "single compressed frame truncated at decoded cap must report whole = false"
+        );
+    }
+
+    #[test]
+    fn zstd_decoders_enforce_window_log_max_and_preserve_split_lines() {
+        // 1) Frame claiming a 2^25 (32 MiB) window exceeds MAX_ZSTD_WINDOW_LOG (23 = 8 MiB)
+        // and must be rejected by decode_single_frame_bounded.
+        let mut big_win_buf = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut big_win_buf, 1).unwrap();
+            enc.window_log(25).unwrap();
+            enc.write_all(b"{\"ok\":true}\n").unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(
+            decode_single_frame_bounded(&big_win_buf, 4096).is_none(),
+            "frame with window_log > 23 must be rejected"
+        );
+
+        // 2) Multi-frame fallback must stitch a JSONL line split across two frames.
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("split.jsonl.zst");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&compress_frame("{\"a\":1,\"part\":"));
+        bytes.extend_from_slice(&compress_frame("\"joined\"}\n"));
+        // Append corrupt tail so stream reader triggers frame fallback.
+        bytes.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0x00]);
+        std::fs::write(&path, &bytes).unwrap();
+        let res = read_bounded_jsonl_lines(&path, 64 * 1024, 4096).unwrap();
+        assert_eq!(res.lines, vec![r#"{"a":1,"part":"joined"}"#]);
     }
 }
