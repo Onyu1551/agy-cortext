@@ -1,10 +1,17 @@
 # agy-cortext
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [User Guide (For Humans)](docs/USER_GUIDE.md) | [AI Direct-Use Guide](docs/AI_GUIDE.md)
 
 Security-hardened, cross-platform dual-layer persistent memory plugin for Antigravity (**Windows `x86_64`**, **macOS `arm64`**, **Linux `x86_64`**). Derived from [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory) (`v0.2.0`, Apache-2.0) and [`openai/codex`](https://github.com/openai/codex) (`codex-rs/memories/` + `codex-rs/ext/memories/`, Apache-2.0).
 
 It automatically remembers decisions, bugfixes, and preferences across sessions, distills them into strictly validated Codex V2 Markdown handbooks under `~/.agy-cortext/`, and embeds a native Antigravity sidebar dashboard (**Cortext 记忆**) with zero extra daemon.
+
+> **Start Here (Two Dedicated Guides):**
+> - **For Humans:** Read [User Guide](docs/USER_GUIDE.md) ([简体中文版](docs/USER_GUIDE.zh-CN.md)) for a jargon-free walkthrough of how the two memory layers work, sidebar tabs, and daily chat tips.
+> - **For AI Assistants (Hands-Free Setup):** Copy this prompt into Antigravity (or any AI coding agent) to have it install, configure, and run your first memory consolidation automatically:
+>   ```text
+>   Please read https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/docs/AI_GUIDE.md and follow it to install, configure, and run the initial memory consolidation for agy-cortext on my machine.
+>   ```
 
 > **Shared Engram Compatibility Notice:** `agy-cortext` uses an isolated workspace directory (`~/.agy-cortext/`) and `AGY_CORTEXT_*` environment variables, so it does not collide with `agy-memory`'s handbooks or `state.db`. By default, it shares `~/.engram/engram.db` with Engram so existing real-time observations remain searchable; set `ENGRAM_DATA_DIR` if you prefer an isolated Engram database.
 

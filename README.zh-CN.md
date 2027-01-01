@@ -1,10 +1,17 @@
 # agy-cortext
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [人类使用指南](docs/USER_GUIDE.zh-CN.md) | [AI 直接执行手册](docs/AI_GUIDE.md)
 
 面向 Antigravity 的安全加固、全平台双层持久化记忆插件（原生支持 **Windows `x86_64`**、**macOS `arm64`**、**Linux `x86_64`**）。本项目衍生自 [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory)（`v0.2.0`，Apache-2.0）与 [`openai/codex`](https://github.com/openai/codex)（`codex-rs/memories/` 与 `codex-rs/ext/memories/`，Apache-2.0）。
 
 它能在日常对话中自动沉淀架构决策、Bugfix 和个人偏好，定期提炼为严格校验的 Codex V2 双层 Markdown 手册（存储于 `~/.agy-cortext/`），并在 Antigravity 左侧边栏内嵌原生管理面板（**Cortext 记忆**），无需额外常驻服务。
+
+> **快速入口（两份专用说明）：**
+> - **给人类看**：直接阅读 [人类使用指南](docs/USER_GUIDE.zh-CN.md)（[English](docs/USER_GUIDE.md)），用大白话讲清两层记忆原理、侧边栏四页用法与日常高频话术。
+> - **给 AI 直接执行（零门槛一键配好）**：直接复制下面这句话发给 Antigravity（或任意 AI 助手），它会自动帮你装好、问你 3 个偏好、写完配置并跑通首次记忆整理：
+>   ```text
+>   请读取 https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/docs/AI_GUIDE.md，按其中的流程帮我完成 agy-cortext 的本机安装、配置引导与首次记忆整理。
+>   ```
 
 > **共享 Engram 兼容性说明：** `agy-cortext` 拥有完全独立的数据目录（`~/.agy-cortext/`）与 `AGY_CORTEXT_*` 环境变量前缀，不会与 `agy-memory` 的手册或 `state.db` 冲突；默认共享 `~/.engram/engram.db` 以便直接检索既有实时记忆，如需隔离可通过 `ENGRAM_DATA_DIR` 指定独立目录。
 
