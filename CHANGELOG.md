@@ -5,6 +5,47 @@ All notable changes to `agy-cortext` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Cross-platform Linux (`x86_64`) & macOS (`arm64`) one-line installer
+  `scripts/install.sh` (TLS 1.2+, optional `GITHUB_TOKEN`, SHA-256 verification,
+  safe `tar.gz` extraction rejecting path traversal, absolute paths, symlinks,
+  and hardlinks, atomic install into `~/.local/bin`, persistent plugin bundle
+  fallback when `agy` CLI is absent, and `--from-source` / `--skip-engram` /
+  `--version` / `--repo` / `--bin-dir` flags), packaged in Unix release
+  `.tar.gz` archives and validated in CI alongside `scripts/install.ps1` AST +
+  `Expand-ZipSafe` Zip Slip checks.
+- Branded 128×128 vector plugin logo (`assets/logo.svg`), declared via
+  `plugin.json` (`"logo": "assets/logo.svg"`), packaged in both Unix and Windows
+  release archives, and synced automatically during self-updates
+  (`PLUGIN_SYNC_FILES`).
+
+### Changed
+- Enabled workspace `[profile.release]` binary slimming (`lto = "thin"`,
+  `strip = "symbols"`, `codegen-units = 1`, keeping default `panic = "unwind"`
+  for `catch_unwind` and RAII rollback guards), cutting Windows release binary
+  size by ~42.5% (`16,052,525 B` -> `9,227,264 B`).
+- Upgraded GitHub Actions in `.github/workflows/ci.yml` and
+  `.github/workflows/release.yml` to Node 24-native major versions
+  (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/upload-artifact@v7`,
+  `actions/download-artifact@v8`, `softprops/action-gh-release@v3`, with
+  `Swatinem/rust-cache@v2`), eliminating all Node.js 20 deprecation warnings.
+- Updated `README.md` and `README.zh-CN.md` Linux/macOS quick-install sections
+  to lead with the `scripts/install.sh` one-liner.
+
+### Performance & Maintenance
+- Eliminated `config.json` disk I/O on the `PostToolUse` hook hot path via
+  env-only `Ctx::from_env_without_config()` (also removing a redundant double
+  read of `config.json` in `Ctx::from_env()`) and early short-circuiting of
+  subagents, failed calls, and non-tracked tools before constructing `Ctx`.
+- Split synthetic Google API key test fixtures in
+  `crates/agy-cortext-cli/tests/cli_e2e.rs`,
+  `crates/codex-memory-core/src/redact.rs`, and
+  `crates/codex-memory-core/src/phase1_output.rs` with
+  `concat!("AIza", "Sy...")` to prevent GitHub Secret Scanning false-positive
+  alerts (alerts #1 and #2 resolved as `used_in_tests`).
+
 ## [0.1.0] - 2027-01-01
 
 ### Provenance
