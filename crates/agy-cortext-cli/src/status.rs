@@ -1,8 +1,53 @@
 //! `agy-cortext status --cwd <dir> [--json]`.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const STATUS_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn run_status_cmd_stdout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    crate::config::apply_no_window_flag(cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    status.success().then(|| String::from_utf8_lossy(&out).trim().to_string())
+}
 
 use anyhow::Result;
 use codex_memory_core::extensions::list_ad_hoc_notes;
@@ -60,15 +105,24 @@ fn git_last_commit(root: &Path) -> Value {
     if !root.join(".git").exists() {
         return Value::Null;
     }
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.arg("-C")
         .arg(root)
         .args(["log", "-1", "--format=%H%x1f%cI%x1f%s"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        .env("GIT_TERMINAL_PROMPT", "0");
+    match run_status_cmd_stdout(&mut cmd, STATUS_CMD_TIMEOUT) {
+        Some(s) if !s.is_empty() => {
             let mut parts = s.splitn(3, '\u{1f}');
             json!({ "sha": parts.next(), "date": parts.next(), "subject": parts.next() })
         }
@@ -77,8 +131,9 @@ fn git_last_commit(root: &Path) -> Value {
 }
 
 fn engram_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("version").env("ENGRAM_NO_UPDATE_CHECK", "1").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut cmd = Command::new(bin);
+    cmd.arg("version").env("ENGRAM_NO_UPDATE_CHECK", "1");
+    let text = run_status_cmd_stdout(&mut cmd, STATUS_CMD_TIMEOUT)?;
     (!text.is_empty()).then(|| text.lines().next().unwrap_or("").to_string())
 }
 

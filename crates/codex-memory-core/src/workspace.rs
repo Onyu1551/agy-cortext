@@ -30,9 +30,10 @@ pub const DEFAULT_GITIGNORE_ENTRIES: &[&str] = &[
     ".staging/",
     WORKSPACE_DIFF_FILENAME,
     "config.json",
-    "config.json.tmp",
+    "config.json.tmp*",
     "update-state.json*",
     "update.lock",
+    "auto-consolidate.log",
     "*.lock",
 ];
 

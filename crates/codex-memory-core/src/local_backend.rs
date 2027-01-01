@@ -294,6 +294,7 @@ impl LocalMemoriesBackend {
             || lower.starts_with("state.db")
             || lower == "update-state.json"
             || lower.starts_with("update-state.json.")
+            || lower == "auto-consolidate.log"
             || lower.ends_with(".lock")
         {
             return true;

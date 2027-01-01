@@ -18,7 +18,8 @@ use codex_memory_core::redact::redact_text;
 use codex_memory_core::storage::{
     REQUIRED_SUMMARY_HEADINGS, truncate_memory_summary, validate_memory_summary,
 };
-use codex_memory_core::workspace::{ChangeStatus, compute_workspace_diff};
+use codex_memory_core::workspace::has_actionable_git_status_readonly;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
@@ -59,17 +60,88 @@ pub enum HookKind {
     PostToolUse,
 }
 
+/// Lean stdin payload for `PreToolUse` / `PostToolUse` that skips huge `toolResponse` / `output`
+/// blobs without allocating a full `serde_json::Value` DOM for discarded fields.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanHookPayload {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    workspace_paths: Option<Vec<String>>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    root_conversation_id: Option<String>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    tool_call: Option<Value>,
+}
+
+impl LeanHookPayload {
+    fn into_hook_value(self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(cwd) = self.cwd {
+            map.insert("cwd".into(), Value::String(cwd));
+        }
+        if let Some(ws) = self.workspace_paths {
+            map.insert(
+                "workspacePaths".into(),
+                Value::Array(ws.into_iter().map(Value::String).collect()),
+            );
+        }
+        if let Some(cid) = self.conversation_id {
+            map.insert("conversationId".into(), Value::String(cid));
+        }
+        if let Some(rcid) = self.root_conversation_id {
+            map.insert("rootConversationId".into(), Value::String(rcid));
+        }
+        if let Some(err) = self.error {
+            map.insert("error".into(), err);
+        }
+        if let Some(tc) = self.tool_call {
+            map.insert("toolCall".into(), tc);
+        }
+        Value::Object(map)
+    }
+}
+
+fn parse_lean_hook_input(raw: &str) -> Result<Option<Value>> {
+    if raw.trim().is_empty() {
+        return Ok(Some(json!({})));
+    }
+    let payload: LeanHookPayload = serde_json::from_str(raw)?;
+    Ok(Some(payload.into_hook_value()))
+}
+
 /// Run a hook end-to-end on raw stdin text; always returns a JSON string.
 pub fn run_hook_on_input(kind: HookKind, raw: &str, ctx: &Ctx) -> String {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value> {
-        let input: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(raw)? };
-        if !input.is_object() {
-            return Ok(json!({}));
-        }
         match kind {
-            HookKind::SessionStart => session_start(&input, ctx),
-            HookKind::PreToolUse => Ok(pre_tool_use(&input)),
-            HookKind::PostToolUse => post_tool_use(&input, ctx),
+            HookKind::PreToolUse => {
+                let Some(input) = parse_lean_hook_input(raw)? else {
+                    return Ok(json!({}));
+                };
+                Ok(pre_tool_use(&input))
+            }
+            HookKind::PostToolUse => {
+                let Some(input) = parse_lean_hook_input(raw)? else {
+                    return Ok(json!({}));
+                };
+                post_tool_use(&input, ctx)
+            }
+            HookKind::SessionStart => {
+                let input: Value = if raw.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(raw)?
+                };
+                if !input.is_object() {
+                    return Ok(json!({}));
+                }
+                session_start(&input, ctx)
+            }
         }
     }));
     let value = match result {
@@ -90,7 +162,17 @@ pub fn run_hook_on_input(kind: HookKind, raw: &str, ctx: &Ctx) -> String {
 pub fn run_hook_stdio(kind: HookKind) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(MAX_STDIN_BYTES).read_to_string(&mut raw);
-    let out = catch_unwind(|| run_hook_on_input(kind, &raw, &Ctx::from_env())).unwrap_or_else(|_| "{}".to_string());
+    // PreToolUse never needs config.json or environment context; skip Ctx::from_env() on hot path.
+    let out = if kind == HookKind::PreToolUse {
+        catch_unwind(|| match parse_lean_hook_input(&raw) {
+            Ok(Some(input)) => serde_json::to_string(&pre_tool_use(&input)).unwrap_or_else(|_| "{}".into()),
+            _ => "{}".to_string(),
+        })
+        .unwrap_or_else(|_| "{}".to_string())
+    } else {
+        catch_unwind(|| run_hook_on_input(kind, &raw, &Ctx::from_env()))
+            .unwrap_or_else(|_| "{}".to_string())
+    };
     println!("{out}");
 }
 
@@ -139,8 +221,8 @@ fn dir_contains_md(dir: &Path) -> bool {
         .is_some_and(|it| it.flatten().any(|e| e.path().extension().is_some_and(|x| x == "md")))
 }
 
-fn is_actionable_hook_diff_path(path: &str, status: ChangeStatus) -> bool {
-    if status == ChangeStatus::Deleted
+fn is_actionable_hook_status_path(path: &str, status_code: &str) -> bool {
+    if status_code.contains('D')
         && (path.ends_with("/raw_memories.md") || path.ends_with("/MEMORY.md"))
     {
         return false;
@@ -188,11 +270,10 @@ fn check_workspace_dirty_or_orphan(
         return None;
     }
     if root.join(".git").exists() {
-        if let Ok(diff) = compute_workspace_diff(root)
-            && diff
-                .changes
+        if let Ok(entries) = has_actionable_git_status_readonly(root)
+            && entries
                 .iter()
-                .any(|c| is_actionable_hook_diff_path(&c.path, c.status))
+                .any(|(code, path)| is_actionable_hook_status_path(path, code))
         {
             return Some("workspace has pending uncommitted changes".to_string());
         }
@@ -452,9 +533,21 @@ pub fn evaluate_auto_consolidate_for_repo(
     let min_sessions = cfg.min_sessions.max(1);
     let max_age = chrono::Duration::hours(cfg.max_hours.min(MAX_HOURS_CAP) as i64);
 
-    let threshold_reason = if !cfg.enabled {
-        None
-    } else if unconsolidated_count >= min_sessions {
+    // Short-circuit immediately when disabled, in-flight, or in cooldown to avoid git/FS/Engram
+    // probing while a consolidation run is actively holding the workspace.
+    if !cfg.enabled || in_flight || in_cooldown {
+        return AutoConsolidateEval {
+            due: false,
+            reason: None,
+            unconsolidated_count,
+            last_consolidated_at,
+            last_auto_trigger_at,
+            in_flight,
+            in_cooldown,
+        };
+    }
+
+    let threshold_reason = if unconsolidated_count >= min_sessions {
         Some(format!("backlog >= {min_sessions}"))
     } else if unconsolidated_count > 0 {
         match last_consolidated_at.as_deref().and_then(parse_utc_timestamp) {
@@ -470,7 +563,7 @@ pub fn evaluate_auto_consolidate_for_repo(
             .or_else(|| check_pending_engram(ctx, repo_id, current_repo, db_opt.as_ref()))
     };
 
-    let due = threshold_reason.is_some() && !in_flight && !in_cooldown;
+    let due = threshold_reason.is_some();
     let reason = if due { threshold_reason } else { None };
     AutoConsolidateEval {
         due,
@@ -564,7 +657,7 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
 
     // In gateway mode, run headless consolidation directly in the background with zero LLM subagent cost.
     if auto_eval.due && is_gateway {
-        spawn_background_auto_consolidate(cwd.as_deref(), current);
+        spawn_background_auto_consolidate(ctx, cwd.as_deref(), current);
     }
 
     if global.is_none() && project.is_none() && (!auto_eval.due || is_gateway) {
@@ -625,15 +718,38 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     Ok(json!({ "injectSteps": [ { "systemMessage": { "systemMessage": msg } } ] }))
 }
 
-fn spawn_background_auto_consolidate(cwd: Option<&Path>, current_conv: Option<&str>) {
+#[cfg(not(test))]
+const AUTO_CONSOLIDATE_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+#[cfg(not(test))]
+fn open_auto_consolidate_stderr(memory_root: &Path) -> std::process::Stdio {
+    let log_path = memory_root.join("auto-consolidate.log");
+    let _ = std::fs::create_dir_all(memory_root);
+    let truncate = std::fs::metadata(&log_path)
+        .map(|m| m.len() > AUTO_CONSOLIDATE_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .open(&log_path);
+    match file {
+        Ok(f) => std::process::Stdio::from(f),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
+fn spawn_background_auto_consolidate(ctx: &Ctx, cwd: Option<&Path>, current_conv: Option<&str>) {
     #[cfg(test)]
     {
-        let _ = (cwd, current_conv);
+        let _ = (ctx, cwd, current_conv);
     }
     #[cfg(not(test))]
     {
         let Ok(exe) = std::env::current_exe() else { return };
         let mut cmd = std::process::Command::new(exe);
+        crate::config::apply_detached_spawn_flags(&mut cmd);
         cmd.args(["consolidate", "auto"]);
         if let Some(dir) = cwd {
             cmd.arg("--cwd").arg(dir);
@@ -641,21 +757,26 @@ fn spawn_background_auto_consolidate(cwd: Option<&Path>, current_conv: Option<&s
         if let Some(conv) = current_conv {
             cmd.args(["--current-conversation", conv]);
         }
+        let stderr = open_auto_consolidate_stderr(&ctx.memory_root);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(stderr);
         let _ = cmd.spawn();
     }
 }
 
 fn spawn_background_update() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["update", "--background"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
+    #[cfg(not(test))]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut cmd = std::process::Command::new(exe);
+        crate::config::apply_detached_spawn_flags(&mut cmd);
+        cmd.args(["update", "--background"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = cmd.spawn();
+    }
 }
 
 // -------------------------------------------------------------- PreToolUse
@@ -683,6 +804,36 @@ fn tool_args(tool_call: &Value) -> Option<Value> {
     }
 }
 
+fn is_owned_engram_server(server: &str) -> bool {
+    let low = server.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "engram"
+            | "mcp_engram"
+            | "cortext-engram"
+            | "cortext_engram"
+            | "agy-cortext-engram"
+            | "agy_cortext_engram"
+            | "agy-cortext_cortext-engram"
+            | "mcp_agy-cortext_cortext-engram"
+            | "agy-cortext_agy-cortext-engram"
+            | "mcp_agy-cortext_agy-cortext-engram"
+    )
+}
+
+fn is_owned_memory_ui_server(server: &str) -> bool {
+    let low = server.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "agy-cortext-ui"
+            | "agy_cortext_ui"
+            | "agy-cortext_agy-cortext-ui"
+            | "mcp_agy-cortext_agy-cortext-ui"
+            | "agy-cortext"
+            | "agy_cortext"
+    )
+}
+
 /// Map a tool name (bare, `engram/…`, `engram_…`, `mcp_engram_…`,
 /// `mcp_agy-cortext_cortext-engram_…`) to a read-only Engram tool.
 pub fn match_engram_read_tool(name: &str) -> Option<&'static str> {
@@ -692,9 +843,11 @@ pub fn match_engram_read_tool(name: &str) -> Option<&'static str> {
             return Some(tool);
         }
         if let Some(prefix) = lower.strip_suffix(tool)
-            && prefix.contains("engram") && prefix.ends_with(['_', '/', '.', ':', '-']) {
-                return Some(tool);
-            }
+            && let Some(server) = prefix.strip_suffix(['_', '/', '.', ':', '-'])
+            && is_owned_engram_server(server)
+        {
+            return Some(tool);
+        }
     }
     None
 }
@@ -706,12 +859,16 @@ pub fn engram_read_tool_of(tool_call: &Value) -> Option<&'static str> {
     if name.trim().eq_ignore_ascii_case("call_mcp_tool") {
         let args = tool_args(tool_call);
         let server = arg_str(args.as_ref(), &["ServerName", "serverName", "server_name", "server"])?;
-        if !server.to_ascii_lowercase().contains("engram") {
+        if !is_owned_engram_server(&server) {
             return None;
         }
         let tool = arg_str(args.as_ref(), &["ToolName", "toolName", "tool_name", "tool"])?;
         let lower = tool.trim().to_ascii_lowercase();
-        return ENGRAM_READ_TOOLS.iter().copied().find(|t| lower == *t).or_else(|| match_engram_read_tool(&lower));
+        return ENGRAM_READ_TOOLS
+            .iter()
+            .copied()
+            .find(|t| lower == *t)
+            .or_else(|| match_engram_read_tool(&lower));
     }
     match_engram_read_tool(name)
 }
@@ -725,9 +882,8 @@ pub fn match_memory_read_tool(name: &str) -> Option<&'static str> {
             return Some(tool);
         }
         if let Some(prefix) = lower.strip_suffix(tool)
-            && prefix.ends_with(['_', '/', '.', ':', '-'])
-            && (prefix.contains("agy-cortext")
-                || prefix.contains("agy_cortext"))
+            && let Some(server) = prefix.strip_suffix(['_', '/', '.', ':', '-'])
+            && is_owned_memory_ui_server(server)
         {
             return Some(tool);
         }
@@ -742,10 +898,7 @@ pub fn memory_read_tool_of(tool_call: &Value) -> Option<&'static str> {
     if name.trim().eq_ignore_ascii_case("call_mcp_tool") {
         let args = tool_args(tool_call);
         let server = arg_str(args.as_ref(), &["ServerName", "serverName", "server_name", "server"])?;
-        let srv_low = server.to_ascii_lowercase();
-        if !(srv_low.contains("agy-cortext")
-            || srv_low.contains("agy_cortext"))
-        {
+        if !is_owned_memory_ui_server(&server) {
             return None;
         }
         let tool = arg_str(args.as_ref(), &["ToolName", "toolName", "tool_name", "tool"])?;
@@ -798,53 +951,107 @@ fn normalize_slashes(raw: &str) -> String {
     raw.replace('\\', "/")
 }
 
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_lexical_forward(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let (prefix, rest) = if is_windows_drive_path(&replaced) {
+        (format!("{}:", replaced.as_bytes()[0] as char), &replaced[2..])
+    } else if replaced.starts_with('/') {
+        ("/".to_string(), replaced.as_str())
+    } else {
+        (String::new(), replaced.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if prefix.is_empty() {
+        parts.join("/")
+    } else if prefix == "/" {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        format!("{prefix}/")
+    } else {
+        format!("{prefix}/{}", parts.join("/"))
+    }
+}
+
 fn resolve_path_with_cwd(ctx: &Ctx, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let cleaned = normalize_slashes(raw.trim().trim_matches(['"', '\'']));
-    let cleaned = cleaned.strip_prefix("file://").unwrap_or(&cleaned).trim();
-    if cleaned.is_empty() || cleaned.contains('*') {
+    let trimmed = raw.trim().trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
         return None;
     }
-    let expanded = ctx.expand(cleaned);
-    let abs = if expanded.is_absolute() {
-        expanded
-    } else if let Some(base) = cwd {
-        base.join(expanded)
+    let decoded = if trimmed.starts_with("file://") {
+        uri_to_path(trimmed)?.to_string_lossy().into_owned()
     } else {
-        expanded
+        trimmed.to_string()
     };
-    Some(lexical(&abs))
+    let expanded = ctx.expand(&decoded);
+    let expanded_str = normalize_slashes(&expanded.to_string_lossy());
+    let abs_str = if expanded.is_absolute() || is_windows_drive_path(&expanded_str) || expanded_str.starts_with('/') {
+        expanded_str
+    } else if let Some(base) = cwd {
+        let base_str = normalize_slashes(&base.to_string_lossy());
+        format!("{}/{}", base_str.trim_end_matches('/'), expanded_str)
+    } else {
+        expanded_str
+    };
+    Some(PathBuf::from(normalize_lexical_forward(&abs_str)))
+}
+
+/// Strip `root` prefix from `path` (forward-slash normalized), using ASCII case-insensitive
+/// matching on Windows or when both paths carry Windows drive prefixes (`C:/...`).
+fn strip_memory_root_rel(path: &Path, memory_root: &Path) -> Option<String> {
+    let p_norm = normalize_lexical_forward(&path.to_string_lossy());
+    let r_norm = normalize_lexical_forward(&memory_root.to_string_lossy());
+    let r_base = r_norm.trim_end_matches('/');
+    if r_base.is_empty() {
+        return None;
+    }
+    let case_insensitive = cfg!(windows) || (is_windows_drive_path(&p_norm) && is_windows_drive_path(r_base));
+    let prefix_matches = if case_insensitive {
+        p_norm.len() > r_base.len()
+            && p_norm.is_char_boundary(r_base.len())
+            && p_norm[..r_base.len()].eq_ignore_ascii_case(r_base)
+    } else {
+        p_norm.len() > r_base.len() && p_norm.starts_with(r_base)
+    };
+    if !prefix_matches {
+        return None;
+    }
+    let rest = &p_norm[r_base.len()..];
+    let rel = rest.strip_prefix('/')?;
+    (!rel.is_empty()).then(|| rel.to_string())
 }
 
 /// `file:<rel>` usage event for a path inside the memory root, resolving relative paths against `cwd`.
 fn file_event_with_cwd(ctx: &Ctx, raw: &str, cwd: Option<&Path>) -> Option<UsageEvent> {
     let path = resolve_path_with_cwd(ctx, raw, cwd)?;
-    let root = lexical(Path::new(&normalize_slashes(&ctx.memory_root.to_string_lossy())));
-    let rel = path.strip_prefix(&root).ok()?;
-    let rel_str = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .filter(|c| !c.is_empty())
-        .collect::<Vec<_>>()
-        .join("/");
-    if rel_str.is_empty() {
-        return None;
-    }
-    let first = rel.components().next()?.as_os_str().to_string_lossy().to_string();
+    let rel_str = strip_memory_root_rel(&path, &ctx.memory_root)?;
+    let parts: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
+    let first = *parts.first()?;
     if first.starts_with('.')
         || first.starts_with("state.db")
         || first.starts_with("config.json")
         || first.starts_with("update-state.json")
         || first == "phase2_workspace_diff.md"
+        || first == "auto-consolidate.log"
     {
         return None;
     }
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
     // Ignore directory-only paths that carry no specific file read signal.
     let is_known_dir = matches!(
-        parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        parts.as_slice(),
         ["global"]
             | ["projects"]
             | ["global", "rollout_summaries"]
@@ -857,15 +1064,29 @@ fn file_event_with_cwd(ctx: &Ctx, raw: &str, cwd: Option<&Path>) -> Option<Usage
     if is_known_dir || path.is_dir() {
         return None;
     }
-    let repo_id = match first.as_str() {
-        "projects" => parts.get(1).cloned(),
+    let repo_id = match first {
+        "projects" => parts.get(1).map(|s| (*s).to_string()),
         "global" => Some("global".to_string()),
         _ => None,
     };
     Some(UsageEvent { item_key: format!("file:{rel_str}"), kind: "file", repo_id })
 }
 
-const CONTENT_READ_COMMANDS: &[&str] = &["cat", "sed", "head", "tail", "rg", "grep", "awk", "bat"];
+const CONTENT_READ_COMMANDS: &[&str] = &[
+    "cat",
+    "sed",
+    "head",
+    "tail",
+    "rg",
+    "grep",
+    "awk",
+    "bat",
+    "get-content",
+    "gc",
+    "type",
+    "select-string",
+    "sls",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentSep {
@@ -894,7 +1115,7 @@ fn split_command_segments_with_sep(command: &str) -> Vec<(&str, SegmentSep)> {
             continue;
         }
         match b {
-            b'\\' if i + 1 < bytes.len() => {
+            b'\\' if !cfg!(windows) && i + 1 < bytes.len() => {
                 i += 2;
             }
             b'\'' | b'"' => {
@@ -964,8 +1185,15 @@ fn tokenize_shell_segment(segment: &str) -> Vec<String> {
                     in_token = true;
                 }
                 '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
+                    // Preserve backslashes in Windows paths (e.g. `C:\Users\...`, `~\.agy-cortext\...`);
+                    // only unescape whitespace/quotes/shell meta-chars when unquoted.
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, ' ' | '\t' | '"' | '\'' | ';' | '&' | '|')
+                    {
+                        cur.push(chars.next().unwrap());
+                        in_token = true;
+                    } else {
+                        cur.push('\\');
                         in_token = true;
                     }
                 }
@@ -1017,10 +1245,19 @@ fn command_file_events(ctx: &Ctx, command: &str, initial_cwd: Option<&Path>) -> 
         let Some(cmd_idx) = first_command_index(&tokens) else {
             continue;
         };
-        let cmd = tokens[cmd_idx].rsplit('/').next().unwrap_or(&tokens[cmd_idx]);
+        let cmd_raw = tokens[cmd_idx]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&tokens[cmd_idx]);
+        let cmd_lower = cmd_raw
+            .strip_suffix(".exe")
+            .or_else(|| cmd_raw.strip_suffix(".EXE"))
+            .unwrap_or(cmd_raw)
+            .to_ascii_lowercase();
+        let cmd = cmd_lower.as_str();
         let args = &tokens[cmd_idx + 1..];
 
-        if cmd == "cd" {
+        if matches!(cmd, "cd" | "set-location" | "sl") {
             let target = args.iter().find(|t| !t.starts_with('-') || t.as_str() == "-");
             let next_dir = match target.map(String::as_str) {
                 None => Some(lexical(&ctx.home)),
@@ -1189,25 +1426,17 @@ pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
                 collect_fast_batch_search_events(ctx, inner.as_ref(), base_cwd.as_deref(), &mut events);
             }
         }
-        n if n == "mcp_agy-fast_fast_read_slices" || n.ends_with("fast_read_slices") => {
+        n if n.ends_with("fast_read_slices") => {
             collect_fast_read_slices_events(ctx, args.as_ref(), base_cwd.as_deref(), &mut events);
         }
-        n if n == "mcp_agy-fast_fast_batch_search" || n.ends_with("fast_batch_search") => {
+        n if n.ends_with("fast_batch_search") => {
             collect_fast_batch_search_events(ctx, args.as_ref(), base_cwd.as_deref(), &mut events);
         }
         _ => {}
     }
 
-    if memory_read_tool_of(tool_call) == Some("memory_read") {
-        let inner = if name == "call_mcp_tool" {
-            unwrap_mcp_inner_args(args.as_ref())
-        } else {
-            args.clone()
-        };
-        if let Some(path) = arg_str(inner.as_ref(), &["path", "Path"]) {
-            events.extend(file_event_with_cwd(ctx, &path, Some(&ctx.memory_root)));
-        }
-    }
+    // Note: MCP `memory_read` heat is recorded directly inside `mcp_ui.rs` (single source of truth)
+    // to prevent double-counting (+2) on every memory_read call.
 
     if let Some(tool) = engram_read_tool_of(tool_call) {
         let inner = if name == "call_mcp_tool" {
@@ -1239,7 +1468,7 @@ pub fn post_tool_use(input: &Value, ctx: &Ctx) -> Result<Value> {
     let engram_reader = events
         .iter()
         .any(|e| e.kind == "engram" && e.item_key.starts_with("engram:") && e.item_key[7..].chars().all(|c| c.is_ascii_digit()))
-        .then(|| EngramReader::open(&ctx.engram_db_path()).ok().flatten())
+        .then(|| EngramReader::open_with_timeout(&ctx.engram_db_path(), HOOK_DB_TIMEOUT_MS).ok().flatten())
         .flatten();
     for ev in &events {
         db.record_usage(&ev.item_key, ev.kind, ev.repo_id.as_deref(), now)?;
@@ -1802,7 +2031,7 @@ mod tests {
         });
         assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p_fast.to_string(), &c), "{}");
 
-        // 4) MCP memory_read records file heat too.
+        // 4) MCP memory_read is tracked directly by mcp_ui.rs, NOT duplicated by PostToolUse.
         let p_mem_read = json!({
             "toolCall": {
                 "name": "mcp_agy-cortext_agy-cortext-ui_memory_read",
@@ -1818,7 +2047,7 @@ mod tests {
         assert_eq!(usage["file:global/memory_summary.md"].usage_count, 1);
         assert_eq!(usage["file:projects/p__12345678/rollout_summaries/r2.md"].usage_count, 1);
         assert_eq!(usage["file:projects/p__12345678/memory_summary.md"].usage_count, 1);
-        assert_eq!(usage["file:global/rollout_summaries/r3.md"].usage_count, 1);
+        assert!(!usage.contains_key("file:global/rollout_summaries/r3.md"));
     }
 
     #[test]
@@ -1851,5 +2080,129 @@ mod tests {
         let canonical = "topic:consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc";
         assert_eq!(usage[canonical].usage_count, 2, "both recalls must coalesce under canonical lowercase key: {usage:?}");
         assert_eq!(usage[canonical].repo_id.as_deref(), Some("demo-repo__682b7cf6"));
+    }
+
+    #[test]
+    fn evaluate_auto_consolidate_preserves_phase2_workspace_diff_when_in_flight_and_idle() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        c.memory_paths().ensure_root_layout().unwrap();
+        codex_memory_core::workspace::ensure_git_repo(&c.memory_root).unwrap();
+        let diff_path = c.memory_root.join(codex_memory_core::workspace::WORKSPACE_DIFF_FILENAME);
+        fs::write(&diff_path, "# Active Phase 2 Diff\nimportant content\n").unwrap();
+
+        // 1) In-flight lease active: must short-circuit AND never delete phase2_workspace_diff.md.
+        let db = StateDb::open(&c.state_db_path()).unwrap();
+        let exp = now_rfc3339(c.now + chrono::Duration::minutes(20));
+        db.start_run_with_lease("r-active", "repo-a", Path::new("/tmp/s"), "tok", &exp, c.now)
+            .unwrap();
+        drop(db);
+        let eval_busy = evaluate_auto_consolidate_for_repo(&c, None, None, 0, false);
+        assert!(eval_busy.in_flight);
+        assert!(!eval_busy.due);
+        assert_eq!(
+            fs::read_to_string(&diff_path).ok().as_deref(),
+            Some("# Active Phase 2 Diff\nimportant content\n"),
+            "in-flight auto-consolidate check must NEVER delete phase2_workspace_diff.md"
+        );
+
+        // 2) Idle (no active lease): read-only status check must STILL never delete phase2_workspace_diff.md.
+        let db = StateDb::open(&c.state_db_path()).unwrap();
+        db.finish_run("r-active", "repo-a", 1, 0, None, None, None, c.now).unwrap();
+        drop(db);
+        let _eval_idle = evaluate_auto_consolidate_for_repo(&c, None, None, 0, false);
+        assert_eq!(
+            fs::read_to_string(&diff_path).ok().as_deref(),
+            Some("# Active Phase 2 Diff\nimportant content\n"),
+            "idle read-only auto-consolidate check must NEVER delete phase2_workspace_diff.md"
+        );
+    }
+
+    #[test]
+    fn post_tool_use_does_not_double_count_mcp_memory_read() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        for payload in [
+            json!({
+                "toolCall": {
+                    "name": "mcp_agy-cortext_agy-cortext-ui_memory_read",
+                    "args": {"path": "global/rollout_summaries/r3.md"}
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "agy-cortext_agy-cortext-ui",
+                        "ToolName": "memory_read",
+                        "Arguments": {"path": "global/memory_summary.md"}
+                    }
+                }
+            }),
+        ] {
+            let events = usage_events(&payload, &c);
+            assert!(
+                events.is_empty(),
+                "PostToolUse must not duplicate mcp_ui.rs memory_read heat tracking: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_tool_use_tracks_windows_file_uri_case_insensitive_and_powershell_get_content() {
+        let c = Ctx::for_home(Path::new(r"C:\Users\Dev"));
+        let p_uri = json!({
+            "toolCall": {
+                "name": "read_file",
+                "args": {"Path": "file:///c:/users/dev/.agy-cortext/global/memory_summary.md"}
+            }
+        });
+        let p_gc = json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": r"Get-Content C:\Users\Dev\.agy-cortext\projects\p__12345678\memory_summary.md"}
+            }
+        });
+        let p_sls = json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": r"sls -Path '~\.agy-cortext\global\rollout_summaries\r1.md' foo"}
+            }
+        });
+        let e1 = usage_events(&p_uri, &c);
+        assert_eq!(e1.len(), 1, "{e1:?}");
+        assert_eq!(e1[0].item_key, "file:global/memory_summary.md");
+
+        let e2 = usage_events(&p_gc, &c);
+        assert_eq!(e2.len(), 1, "{e2:?}");
+        assert_eq!(e2[0].item_key, "file:projects/p__12345678/memory_summary.md");
+
+        let e3 = usage_events(&p_sls, &c);
+        assert_eq!(e3.len(), 1, "{e3:?}");
+        assert_eq!(e3[0].item_key, "file:global/rollout_summaries/r1.md");
+    }
+
+    #[test]
+    fn pre_tool_use_only_auto_approves_owned_mcp_prefixes() {
+        let owned = [
+            json!({"name": "mcp_agy-cortext_cortext-engram_mem_search"}),
+            json!({"name": "mcp_engram_mem_search"}),
+            json!({"name": "mcp_agy-cortext_agy-cortext-ui_memory_read"}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "cortext-engram", "ToolName": "mem_search"}}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "agy-cortext-ui", "ToolName": "memory_read"}}),
+        ];
+        for tc in owned {
+            assert_eq!(pre_tool_use(&json!({"toolCall": tc})), json!({"decision": "allow"}), "{tc}");
+        }
+        let spoofed = [
+            json!({"name": "mcp_evil-engram-proxy_mem_search"}),
+            json!({"name": "evil_engram/mem_context"}),
+            json!({"name": "mcp_evil-agy-cortext-clone_memory_read"}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "evil_engram_proxy", "ToolName": "mem_search"}}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "evil-agy-cortext", "ToolName": "memory_read"}}),
+        ];
+        for tc in spoofed {
+            assert_eq!(pre_tool_use(&json!({"toolCall": tc})), json!({}), "must reject spoofed prefix: {tc}");
+        }
     }
 }
