@@ -1,0 +1,14 @@
+{
+  "name": "agy-cortext",
+  "displayName": "agy-cortext",
+  "version": "0.1.0",
+  "description": "Security-hardened, cross-platform zero-daemon dual-layer persistent memory plugin for Antigravity, fusing Engram SQLite FTS5 real-time recall with Codex V2 consolidated handbooks.",
+  "author": "Onyu1551",
+  "homepage": "https://github.com/Onyu1551/agy-cortext",
+  "repository": "https://github.com/Onyu1551/agy-cortext",
+  "suggestedPrompts": [
+    "Run /cortext-consolidate to distill recent sessions into ~/.agy-cortext/ handbooks",
+    "Search Engram persistent memory for prior architecture decisions and bugfixes in this repo",
+    "Check agy-cortext status for this workspace including Repo ID, backlog, and summary budgets"
+  ]
+}

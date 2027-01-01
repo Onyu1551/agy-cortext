@@ -1,0 +1,36 @@
+{
+  "agy-cortext": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agy-cortext hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*|engram.*|mem_.*|memory_(list|read|search)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agy-cortext hook pre-tool-use",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file.*|read_resource|run_command|call_mcp_tool|mcp_.*engram.*|engram.*|mem_.*|mcp_.*memory_.*|memory_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agy-cortext hook post-tool-use",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "cortext-engram": {
+      "command": "engram",
+      "args": [
+        "mcp",
+        "--tools=agent,mem_timeline,mem_stats"
+      ],
+      "env": {
+        "ENGRAM_NO_UPDATE_CHECK": "1"
+      }
+    },
+    "agy-cortext-ui": {
+      "command": "agy-cortext",
+      "args": [
+        "mcp-ui"
+      ]
+    }
+  }
+}

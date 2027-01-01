@@ -1,0 +1,41 @@
+agy-cortext
+Copyright 2026-2027 Onyu1551 and agy-cortext contributors
+Repository: https://github.com/Onyu1551/agy-cortext
+
+This product is licensed under the Apache License, Version 2.0 (see `LICENSE`).
+
+================================================================================
+UPSTREAM & THIRD-PARTY ATTRIBUTIONS
+================================================================================
+
+1. sunstrikes/agy-memory (Apache License, Version 2.0)
+   Upstream repository: https://github.com/sunstrikes/agy-memory
+   Derived baseline:    v0.2.0 (commit 5e9dc64)
+   License:             Apache-2.0
+
+   `agy-cortext` is a derivative work bootstrapped from `sunstrikes/agy-memory`
+   (v0.2.0 @ 5e9dc64). It builds on `agy-memory`'s zero-daemon dual-layer
+   Antigravity memory architecture, CLI runtime, embedded MCP UI dashboard,
+   external session importers, and self-updater foundation, with independent
+   namespace isolation (`agy-cortext`), cross-platform Windows/macOS/Linux
+   hardening, security fixes, and data-integrity improvements documented in
+   `CHANGELOG.md`.
+
+2. openai/codex (Apache License, Version 2.0)
+   Upstream repository: https://github.com/openai/codex
+   Pinned commit:       f8cc658d4616a071489aa0d2d67a04b57cb20412
+   Upstream subtrees:   codex-rs/memories/, codex-rs/ext/memories/
+   License:             Apache-2.0
+
+   `crates/codex-memory-core/` and the adapted prompt templates under
+   `crates/codex-memory-core/templates/memories/` derive from `openai/codex`'s
+   Codex V2 memory subsystem. Exact file provenance and pinned commit metadata
+   are maintained in `upstream/codex-sync.json` and `upstream/UPSTREAM_SYNC.md`.
+
+3. Gentleman-Programming/engram (external companion tool)
+   Repository: https://github.com/Gentleman-Programming/engram
+
+   `agy-cortext` integrates with the standalone `engram` binary via CLI and MCP
+   for real-time SQLite FTS5 cold memory capture and recall (sharing
+   `~/.engram/engram.db`). `engram` source code is not bundled in this
+   repository.
