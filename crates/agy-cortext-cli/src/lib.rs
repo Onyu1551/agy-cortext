@@ -4,6 +4,7 @@
 pub mod config;
 pub mod consolidate;
 pub mod control;
+pub mod doctor;
 pub mod engram;
 pub mod external_sessions;
 pub mod gateway;

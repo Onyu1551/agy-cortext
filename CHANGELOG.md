@@ -5,6 +5,11 @@ All notable changes to `agy-cortext` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Strictly read-only self-diagnosis CLI subcommand `agy-cortext doctor [--cwd <path>] [--json] [--probe-gateway]` verifying `engram` binary & `engram.db`, `git` & `~/.agy-cortext/.git` integrity (`is_own_valid_git_repo`) + read-only dirty state, `state.db` `PRAGMA quick_check` / `user_version` / stuck-or-expired consolidation leases, `config.json` validation & redacted `AGY_CORTEXT_*` env overrides, dual-layer `memory_summary.md` v1 structure & `< 10,000 B` / token / char budgets, and optional `--probe-gateway` reusing `probe_gateway_authorized` SSRF/save-before-probe guards; documented in `docs/USER_GUIDE.md`, `docs/USER_GUIDE.zh-CN.md`, and `docs/AI_GUIDE.md`.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added

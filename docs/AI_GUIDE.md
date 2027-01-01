@@ -91,7 +91,8 @@ Run and confirm exit code `0`:
 2. `engram version`
 3. `agy plugin list` → confirm `agy-cortext (enabled, <version>)` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`
 4. `agy plugin validate --strict <installed_plugin_dir>` → confirm `Validation passed` (0 warnings)
-5. `agy-cortext status --cwd <workspace>`
+5. `agy-cortext doctor --cwd <workspace> --json` → confirm `ok == true` (`summary.fail == 0`; warnings on uninitialized `state.db` / `memory_summary.md` are normal before first consolidation)
+6. `agy-cortext status --cwd <workspace>`
 
 ### Restart Gate (Fresh Install Only)
 
@@ -193,8 +194,9 @@ Same as Template B, except:
 2. If `phase1.backend == "gateway"`, run **after saving `config.json`**:
    ```bash
    agy-cortext gateway models
+   agy-cortext doctor --cwd <workspace> --probe-gateway --json
    ```
-   Confirm the chosen `gateway_model` appears verbatim in the returned model list (or falls back cleanly when `/v1/models` is unsupported).
+   Confirm the chosen `gateway_model` appears verbatim in the returned model list (or falls back cleanly when `/v1/models` is unsupported) and `doctor` reports `ok == true` (`--probe-gateway` enforces the same `probe_gateway_authorized` SSRF & save-before-probe guard as the dashboard).
 
 ---
 
@@ -274,6 +276,7 @@ agy-cortext consolidate auto --cwd <workspace> --current-conversation <conversat
 
 | Task | Command |
 |---|---|
+| Run read-only self-diagnostics (`engram`, `git`, `state.db`, `config`, handbooks, optional SSRF-guarded gateway probe) | `agy-cortext doctor [--cwd <dir>] [--json] [--probe-gateway]` |
 | Inspect status, Repo ID, budgets, backlog, lease | `agy-cortext status --cwd <dir> [--json]` |
 | Print canonical Repo ID | `agy-cortext repo-id --cwd <dir> [--json]` |
 | Probe saved gateway `/v1/models` | `agy-cortext gateway models [--url <url>] [--api-key-env <ENV>]` |

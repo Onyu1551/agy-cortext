@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const STATUS_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn run_status_cmd_stdout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+pub(crate) fn run_cmd_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
     crate::config::apply_no_window_flag(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -121,7 +121,7 @@ fn git_last_commit(root: &Path) -> Value {
         .arg(root)
         .args(["log", "-1", "--format=%H%x1f%cI%x1f%s"])
         .env("GIT_TERMINAL_PROMPT", "0");
-    match run_status_cmd_stdout(&mut cmd, STATUS_CMD_TIMEOUT) {
+    match run_cmd_stdout_with_timeout(&mut cmd, STATUS_CMD_TIMEOUT) {
         Some(s) if !s.is_empty() => {
             let mut parts = s.splitn(3, '\u{1f}');
             json!({ "sha": parts.next(), "date": parts.next(), "subject": parts.next() })
@@ -133,7 +133,7 @@ fn git_last_commit(root: &Path) -> Value {
 fn engram_version(bin: &Path) -> Option<String> {
     let mut cmd = Command::new(bin);
     cmd.arg("version").env("ENGRAM_NO_UPDATE_CHECK", "1");
-    let text = run_status_cmd_stdout(&mut cmd, STATUS_CMD_TIMEOUT)?;
+    let text = run_cmd_stdout_with_timeout(&mut cmd, STATUS_CMD_TIMEOUT)?;
     (!text.is_empty()).then(|| text.lines().next().unwrap_or("").to_string())
 }
 

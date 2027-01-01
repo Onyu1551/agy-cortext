@@ -1207,7 +1207,7 @@ pub fn remove_memory_symlinks(root: &Path) -> Result<usize, CoreError> {
     Ok(removed)
 }
 
-fn is_own_valid_git_repo(root: &Path) -> bool {
+pub fn is_own_valid_git_repo(root: &Path) -> bool {
     let clean_root = crate::strip_trailing_separators(root);
     let Ok(root_meta) = fs::symlink_metadata(&clean_root) else {
         return false;

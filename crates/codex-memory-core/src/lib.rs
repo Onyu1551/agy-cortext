@@ -63,7 +63,8 @@ pub use workspace::{
     WORKSPACE_DIFF_MAX_BYTES, WorkspaceChange, WorkspaceDiff, commit_baseline,
     compute_workspace_diff, current_head_sha, ensure_default_gitignore, ensure_git_repo,
     generate_workspace_diff, has_actionable_git_status_readonly, has_workspace_changes,
-    remove_memory_symlinks, remove_workspace_diff, render_workspace_diff_file,
+    is_own_valid_git_repo, remove_memory_symlinks, remove_workspace_diff,
+    render_workspace_diff_file,
     reset_git_repository, restore_git_baseline, restore_summary_snapshots,
     snapshot_summary_files, validate_consolidation_workspace_strict,
 };

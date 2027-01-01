@@ -119,11 +119,18 @@ Once configured, **95% of the time you don't need to touch anything**. When you 
 
 1. **`agy-cortext` command not found or sidebar panel missing after install?**
    - Restart Antigravity and open a fresh terminal so the updated `PATH` takes effect.
-2. **I previously installed upstream `agy-memory`. Will they conflict?**
+2. **Something looks off (e.g. consolidation stuck, config warning, or gateway connection issue)?**
+   - Run a one-command strictly read-only self-check:
+     ```bash
+     agy-cortext doctor --cwd .
+     ```
+   - It checks `engram` & `engram.db`, `git` & `~/.agy-cortext/.git`, `state.db` integrity & stuck leases, `config.json` & `AGY_CORTEXT_*` env overrides, and Global/Project `memory_summary.md` health/budgets without modifying any file.
+   - If you use **Gateway mode**, add `--probe-gateway` (after saving `config.json`) to also verify live reachability and configured model IDs, or `--json` for machine-readable output.
+3. **I previously installed upstream `agy-memory`. Will they conflict?**
    - Handbooks are isolated (`~/.agy-cortext/` vs `~/.agy-memory/`), but both default to `~/.engram/engram.db`. **Disable or uninstall `agy-memory` before enabling `agy-cortext`**, or set `ENGRAM_DATA_DIR` to isolate the Engram DB.
-3. **How do I update?**
+4. **How do I update?**
    - Click **Check / Apply Update** in **Cortext 记忆 → Settings**, or run `agy-cortext update --target all`.
-4. **How do I wipe one project's memory and start fresh?**
+5. **How do I wipe one project's memory and start fresh?**
    - Run `agy-cortext reset --scope <repo_id_or_global> --yes --keep-extensions` (`--keep-extensions` preserves your ad-hoc notes).
-5. **How do I uninstall?**
+6. **How do I uninstall?**
    - Run `agy plugin uninstall agy-cortext`, and optionally delete `~/.agy-cortext/` if you want to remove stored handbooks and config.

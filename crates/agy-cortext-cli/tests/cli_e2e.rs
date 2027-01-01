@@ -3163,3 +3163,139 @@ fn post_tool_use_skips_config_json_io_and_honors_env_overrides() {
     assert_eq!(e_cnt, 1);
     assert_eq!(t_cnt, 1);
 }
+
+#[test]
+fn doctor_cli_json_human_readonly_and_probe_gateway_e2e() {
+    let env = Env::new();
+    let repo_id = env.repo_id();
+
+    // Cross-platform mock engram binary responding to `engram version`.
+    let mock_engram = {
+        #[cfg(windows)]
+        {
+            let p = env.home.join("mock-engram-version.cmd");
+            fs::write(&p, "@echo off\r\necho engram 3.10.0-e2e\r\n").unwrap();
+            p
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = env.home.join("mock-engram-version");
+            fs::write(&p, "#!/bin/sh\necho 'engram 3.10.0-e2e'\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        }
+    };
+    let engram_env = [("AGY_CORTEXT_ENGRAM_BIN", mock_engram.to_str().unwrap())];
+
+    // 1) Fresh workspace: strictly read-only, exit 0 (warns only, 0 fails), creates no files.
+    let fresh_json = env.json_with_env(
+        &["doctor", "--cwd", env.repo.to_str().unwrap(), "--json"],
+        None,
+        &engram_env,
+    );
+    assert_eq!(fresh_json["ok"], json!(true));
+    assert_eq!(fresh_json["repo_id"], json!(repo_id));
+    assert_eq!(fresh_json["summary"]["fail"], json!(0));
+    assert!(!env.memory_root().exists(), "doctor must never create ~/.agy-cortext");
+    assert!(!env.engram_dir.join("engram.db").exists(), "doctor must never create engram.db");
+
+    // 2) Populate healthy workspace + probe local loopback mock gateway.
+    let (gw_url, gw_handle) = start_mock_gateway(|_method, path, _body| {
+        if path == "/healthz" {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if path == "/v1/models" {
+            (200, r#"{"data":[{"id":"demo-e2e-model"}]}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+
+    // Seed valid engram.db, git repo, state.db, config.json, and dual-layer summaries.
+    {
+        let econn = Connection::open(env.engram_dir.join("engram.db")).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY, content TEXT, project TEXT, scope TEXT, deleted_at TEXT);
+                 INSERT INTO observations VALUES (1, 'hello', 'demo-repo', 'project', NULL);",
+            )
+            .unwrap();
+    }
+    let root = env.memory_root();
+    codex_memory_core::MemoryPaths::new(&root).ensure_root_layout().unwrap();
+    let proj_dir = root.join("projects").join(&repo_id);
+    fs::create_dir_all(&proj_dir).unwrap();
+    let valid_sum = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Fast\n\n## General Tips\n- Check\n\n## What's in Memory\n- Seed\n";
+    fs::write(root.join("global/memory_summary.md"), valid_sum).unwrap();
+    fs::write(proj_dir.join("memory_summary.md"), valid_sum).unwrap();
+    codex_memory_core::ensure_git_repo(&root).unwrap();
+    codex_memory_core::commit_baseline(&root, "seed").unwrap();
+    let _db = agy_cortext_cli::state_db::StateDb::open(&root.join("state.db")).unwrap();
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "phase1": {
+                "backend": "gateway",
+                "gateway_url": gw_url,
+                "gateway_model": "demo-e2e-model",
+                "gateway_protocol": "openai_responses",
+                "gateway_api_key_env": ""
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let healthy_json = env.json_with_env(
+        &["doctor", "--cwd", env.repo.to_str().unwrap(), "--json", "--probe-gateway"],
+        None,
+        &engram_env,
+    );
+    shutdown_mock_gateway(&gw_url, gw_handle);
+
+    assert_eq!(healthy_json["ok"], json!(true), "{healthy_json}");
+    assert_eq!(healthy_json["status"], json!("ok"), "{healthy_json}");
+    assert_eq!(healthy_json["summary"]["fail"], json!(0));
+    assert_eq!(healthy_json["summary"]["warn"], json!(0));
+    assert_eq!(healthy_json["summary"]["ok"], json!(7));
+
+    // Human-readable output succeeds cleanly too.
+    let human_out = env.run_with_env(&["doctor", "--cwd", env.repo.to_str().unwrap()], None, &engram_env);
+    assert!(human_out.status.success());
+    let human_str = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_str.contains("[OK]"), "{human_str}");
+    assert!(human_str.contains(&repo_id), "{human_str}");
+
+    // 3) Unsaved remote gateway + API key env injected via env var must be blocked by SSRF guard and exit non-zero.
+    let ssrf_out = env.run_with_env(
+        &["doctor", "--cwd", env.repo.to_str().unwrap(), "--json", "--probe-gateway"],
+        None,
+        &[
+            ("AGY_CORTEXT_ENGRAM_BIN", mock_engram.to_str().unwrap()),
+            ("AGY_CORTEXT_PHASE1_GATEWAY_URL", "https://attacker.example.com"),
+            ("AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV", "AWS_SECRET_ACCESS_KEY"),
+        ],
+    );
+    assert!(!ssrf_out.status.success(), "SSRF-blocked probe must exit non-zero");
+    let ssrf_json: Value = serde_json::from_slice(&ssrf_out.stdout).unwrap();
+    assert_eq!(ssrf_json["ok"], json!(false));
+    let gw_check = ssrf_json["checks"].as_array().unwrap().iter().find(|c| c["id"] == "gateway").unwrap();
+    assert_eq!(gw_check["status"], json!("fail"));
+    assert!(gw_check["message"].as_str().unwrap().contains("config.json"));
+
+    // 4) Corrupt config.json must fail cleanly with exit non-zero and valid JSON output.
+    fs::write(root.join("config.json"), "{corrupt").unwrap();
+    let bad_out = env.run_with_env(
+        &["doctor", "--cwd", env.repo.to_str().unwrap(), "--json"],
+        None,
+        &engram_env,
+    );
+    assert!(!bad_out.status.success(), "corrupt config must exit non-zero");
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["ok"], json!(false));
+    let cfg_check = bad_json["checks"].as_array().unwrap().iter().find(|c| c["id"] == "config").unwrap();
+    assert_eq!(cfg_check["status"], json!("fail"));
+}

@@ -119,11 +119,18 @@ curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/i
 
 1. **装完以后找不到 `agy-cortext` 命令，或者侧边栏没出现「Cortext 记忆」？**
    - 重启一次 Antigravity，终端也重新打开一个新窗口，让新的 `PATH` 生效。
-2. **我之前装过原版 `agy-memory`，会冲突吗？**
+2. **怀疑配置、数据库或整理状态异常，怎么一键排查？**
+   - 在终端运行纯只读自检命令（不会改动任何本地文件）：
+     ```bash
+     agy-cortext doctor --cwd .
+     ```
+   - 它会一次性检查 `engram` 与 `engram.db`、`git` 与 `~/.agy-cortext/.git`、`state.db` 完整性与卡死租约、`config.json` 与 `AGY_CORTEXT_*` 环境变量覆盖，以及全局/项目 `memory_summary.md` 的格式与预算。
+   - 使用**网关模式**时，可在保存 `config.json` 后追加 `--probe-gateway` 同时测试网关连通性与模型是否存在；需要 JSON 输出时加 `--json`。
+3. **我之前装过原版 `agy-memory`，会冲突吗？**
    - 手册目录完全隔离（`~/.agy-cortext/` vs `~/.agy-memory/`），但两者默认共用 `~/.engram/engram.db`。**请先禁用或卸载 `agy-memory` 再启用 `agy-cortext`**；若想彻底隔离数据库，可设置环境变量 `ENGRAM_DATA_DIR`。
-3. **怎么升级到新版本？**
+4. **怎么升级到新版本？**
    - 在 **Cortext 记忆 → 设置** 里点「检查更新 / 一键更新」，或在终端运行 `agy-cortext update --target all`。
-4. **想清空某个项目的记忆重来？**
+5. **想清空某个项目的记忆重来？**
    - 在终端运行：`agy-cortext reset --scope <项目RepoID或global> --yes --keep-extensions`（加 `--keep-extensions` 可保留你的手动笔记）。
-5. **想彻底卸载？**
+6. **想彻底卸载？**
    - 运行 `agy plugin uninstall agy-cortext`，如需连带清除本地数据再删除 `~/.agy-cortext/` 即可。

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use agy_cortext_cli::config::Ctx;
 use agy_cortext_cli::consolidate::{self, ImportRunOpts, PrepareOpts};
 use agy_cortext_cli::control;
+use agy_cortext_cli::doctor::{self, DoctorOpts};
 use agy_cortext_cli::external_sessions::parse_external_sources_arg;
 use agy_cortext_cli::gateway;
 use agy_cortext_cli::hooks::{HookKind, run_hook_stdio};
@@ -48,6 +49,16 @@ enum Command {
         cwd: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Run strictly read-only self-diagnostics across Engram, git, state.db, config, and handbooks.
+    Doctor {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Probe the configured LLM gateway via `probe_gateway_authorized` (SSRF-guarded).
+        #[arg(long)]
+        probe_gateway: bool,
     },
     /// Print the canonical Repo ID for a directory.
     RepoId {
@@ -365,6 +376,20 @@ fn main() -> ExitCode {
                 }
                 Err(e) => ("status", Err(e)),
             }
+        }
+        Command::Doctor { cwd, json, probe_gateway } => {
+            let cwd = cwd_or_current(cwd);
+            let report = doctor::run_doctor(&ctx, &cwd, DoctorOpts { probe_gateway });
+            if json {
+                println!("{}", serde_json::to_string(&report).unwrap_or_default());
+            } else {
+                println!("{}", doctor::render_human(&report));
+            }
+            return if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
         Command::RepoId { cwd, json } => {
             let info = resolve_repo(&cwd_or_current(cwd));

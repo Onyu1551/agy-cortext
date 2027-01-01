@@ -268,6 +268,28 @@ pub struct Stage1Row {
     pub run_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StateDbLeaseInfo {
+    pub run_id: String,
+    pub repo_id: Option<String>,
+    pub status: Option<String>,
+    pub started_at: Option<String>,
+    pub lease_expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StateDbInspection {
+    pub exists: bool,
+    pub quick_check_ok: bool,
+    pub quick_check_messages: Vec<String>,
+    pub user_version: i64,
+    pub expected_schema_version: i64,
+    pub has_core_tables: bool,
+    pub active_leases: Vec<StateDbLeaseInfo>,
+    pub expired_leases: Vec<StateDbLeaseInfo>,
+    pub failed_sessions_count: usize,
+}
+
 pub struct StateDb {
     conn: Connection,
     path: PathBuf,
@@ -383,6 +405,137 @@ impl StateDb {
 
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Strictly read-only diagnostic inspection of `state.db` (`PRAGMA quick_check`,
+    /// `PRAGMA user_version`, active vs expired consolidation leases, failed session count).
+    /// Never creates, migrates, renames, or modifies the database file.
+    pub fn inspect_readonly(
+        path: &Path,
+        now: DateTime<Utc>,
+        fallback_window: chrono::Duration,
+    ) -> Result<StateDbInspection> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StateDbInspection {
+                    exists: false,
+                    quick_check_ok: false,
+                    quick_check_messages: Vec::new(),
+                    user_version: 0,
+                    expected_schema_version: SCHEMA_VERSION,
+                    has_core_tables: false,
+                    active_leases: Vec::new(),
+                    expired_leases: Vec::new(),
+                    failed_sessions_count: 0,
+                });
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspect metadata of {}", path.display()));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!(
+                "state.db must be a regular file (not a symlink or directory): {}",
+                path.display()
+            );
+        }
+
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open read-only {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(2000))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+
+        let mut quick_check_messages = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA quick_check")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                quick_check_messages.push(row?);
+            }
+        }
+        let quick_check_ok = quick_check_messages.len() == 1
+            && quick_check_messages[0].eq_ignore_ascii_case("ok");
+
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+
+        let table_exists = |name: &str| -> Result<bool> {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    [name],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false))
+        };
+        let has_runs = table_exists("consolidation_runs")?;
+        let has_sessions = table_exists("sessions")?;
+        let has_core_tables = has_runs && has_sessions;
+
+        let db = StateDb { conn, path: path.to_path_buf() };
+        let mut active_leases = Vec::new();
+        let mut expired_leases = Vec::new();
+        if has_runs {
+            let cols = db.table_columns("consolidation_runs")?;
+            let status_filter = if cols.contains("status") {
+                "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "{} WHERE (finished_at IS NULL OR trim(finished_at) = '') {status_filter} ORDER BY started_at DESC, rowid DESC",
+                db.runs_select_with_cols(&cols)
+            );
+            let mut stmt = db.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], run_from_row)?;
+            for row in rows {
+                let row = row?;
+                let info = StateDbLeaseInfo {
+                    run_id: row.run_id.clone(),
+                    repo_id: row.repo_id.clone(),
+                    status: row.status.clone(),
+                    started_at: row.started_at.clone(),
+                    lease_expires_at: row.lease_expires_at.clone(),
+                };
+                if is_run_lease_active(&row, now, fallback_window) {
+                    active_leases.push(info);
+                } else {
+                    expired_leases.push(info);
+                }
+            }
+        }
+
+        let failed_sessions_count = if has_sessions {
+            let cols = db.table_columns("sessions")?;
+            if cols.contains("status") {
+                let count: i64 = db.conn.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE status = ?1",
+                    [status::FAILED],
+                    |r| r.get(0),
+                )?;
+                count.max(0) as usize
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        Ok(StateDbInspection {
+            exists: true,
+            quick_check_ok,
+            quick_check_messages,
+            user_version,
+            expected_schema_version: SCHEMA_VERSION,
+            has_core_tables,
+            active_leases,
+            expired_leases,
+            failed_sessions_count,
+        })
     }
 
     fn migrate(&self) -> Result<()> {
@@ -2702,5 +2855,112 @@ mod tests {
                     .unwrap_or_else(|e| panic!("round {round} failed: {e:#}"));
             }
         }
+    }
+
+    #[test]
+    fn inspect_readonly_reports_quick_check_version_active_and_expired_leases_without_mutating() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let fallback = chrono::Duration::minutes(30);
+
+        // 1) Missing file -> exists == false and file is NOT created.
+        let missing = tmp.path().join("missing-state.db");
+        let insp = StateDb::inspect_readonly(&missing, now, fallback).unwrap();
+        assert!(!insp.exists);
+        assert!(!missing.exists(), "inspect_readonly must never create missing state.db");
+
+        // 2) Healthy DB with 1 active lease, 1 expired lease, 1 finished run, 1 failed session.
+        let db_path = tmp.path().join("state.db");
+        {
+            let db = StateDb::open(&db_path).unwrap();
+            let active_exp = now_rfc3339(now + chrono::Duration::minutes(15));
+            let expired_exp = now_rfc3339(now - chrono::Duration::minutes(10));
+            db.start_run_with_lease(
+                "run-active",
+                "repo__11111111",
+                Path::new("/tmp/s1"),
+                "tok-1",
+                &active_exp,
+                now - chrono::Duration::minutes(5),
+            )
+            .unwrap();
+            db.start_run_with_lease(
+                "run-expired",
+                "repo__22222222",
+                Path::new("/tmp/s2"),
+                "tok-2",
+                &expired_exp,
+                now - chrono::Duration::minutes(40),
+            )
+            .unwrap();
+            db.finish_run(
+                "run-done",
+                "repo__11111111",
+                1,
+                0,
+                Some("abc1234"),
+                None,
+                None,
+                now - chrono::Duration::minutes(60),
+            )
+            .unwrap();
+            db.mark_session_failed(
+                "conv-failed",
+                "/tmp/t.jsonl",
+                Some("repo__11111111"),
+                "run-done",
+                "parse error",
+                300,
+                Some(100.0),
+                now - chrono::Duration::minutes(20),
+            )
+            .unwrap();
+        }
+        let insp = StateDb::inspect_readonly(&db_path, now, fallback).unwrap();
+        assert!(insp.exists);
+        assert!(insp.quick_check_ok);
+        assert_eq!(insp.quick_check_messages, vec!["ok"]);
+        assert_eq!(insp.user_version, SCHEMA_VERSION);
+        assert_eq!(insp.expected_schema_version, SCHEMA_VERSION);
+        assert!(insp.has_core_tables);
+        assert_eq!(insp.active_leases.len(), 1);
+        assert_eq!(insp.active_leases[0].run_id, "run-active");
+        assert_eq!(insp.expired_leases.len(), 1);
+        assert_eq!(insp.expired_leases[0].run_id, "run-expired");
+        assert_eq!(insp.failed_sessions_count, 1);
+
+        // Verify expired lease row was NOT mutated (strictly read-only).
+        let verify_conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let expired_status: String = verify_conn
+            .query_row(
+                "SELECT status FROM consolidation_runs WHERE run_id = 'run-expired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_status, "prepared");
+        drop(verify_conn);
+
+        // 3) Older user_version is reported honestly without upgrading it.
+        let old_path = tmp.path().join("old-state.db");
+        {
+            let db = StateDb::open(&old_path).unwrap();
+            db.conn().execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        let old_insp = StateDb::inspect_readonly(&old_path, now, fallback).unwrap();
+        assert!(old_insp.quick_check_ok);
+        assert_eq!(old_insp.user_version, 3);
+        let ver_after: i64 = Connection::open_with_flags(&old_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, 3, "inspect_readonly must not migrate user_version");
+
+        // 4) Corrupt file returns Err and is NOT renamed/removed.
+        let corrupt_path = tmp.path().join("corrupt-state.db");
+        fs::write(&corrupt_path, b"this is definitely not a sqlite database").unwrap();
+        let err = StateDb::inspect_readonly(&corrupt_path, now, fallback);
+        assert!(err.is_err(), "corrupt state.db must return Err");
+        assert!(corrupt_path.is_file(), "inspect_readonly must not rename or delete corrupt file");
     }
 }
