@@ -12,8 +12,15 @@
 use crate::phase1_output::Stage1Record;
 use crate::storage::{extract_cited_rollout_filenames, rollout_summary_file_stem};
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::LazyLock;
+
+static CITED_THREAD_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[^A-Za-z0-9_])thread_id=([A-Za-z0-9._:@/-]+)"#)
+        .expect("valid cited thread_id regex")
+});
 
 pub const DEFAULT_MAX_UNUSED_DAYS: u32 = 30;
 pub const DEFAULT_GLOBAL_MAX_UNUSED_DAYS: u32 = 180;
@@ -66,19 +73,25 @@ impl CitedSelectionPolicy {
     }
 }
 
-/// Maps `rollout_summaries/<file>.md` citations and Codex V2 `thread_id=<id>` pointers
-/// inside `memory_summary.md` to matching `thread_id`s.
+/// Maps `rollout_summaries/<file>.md` citations and exact Codex V2 `thread_id=<id>` pointers
+/// inside `memory_summary.md` to matching `thread_id`s without prefix collisions.
 pub fn cited_thread_ids_from_summary(
     records: &[Stage1Record],
     summary_md: &str,
 ) -> HashSet<String> {
     let cited_files = extract_cited_rollout_filenames(summary_md);
+    let cited_ids: HashSet<&str> = CITED_THREAD_ID_RE
+        .captures_iter(summary_md)
+        .filter_map(|caps| {
+            let raw = caps.get(1)?.as_str().trim_end_matches(['.', ':', '/']);
+            if raw.is_empty() { None } else { Some(raw) }
+        })
+        .collect();
     records
         .iter()
         .filter(|r| {
             cited_files.contains(&format!("{}.md", rollout_summary_file_stem(r)))
-                || (!r.thread_id.is_empty()
-                    && summary_md.contains(&format!("thread_id={}", r.thread_id)))
+                || (!r.thread_id.is_empty() && cited_ids.contains(r.thread_id.as_str()))
         })
         .map(|r| r.thread_id.clone())
         .collect()
@@ -156,7 +169,10 @@ pub fn select_phase2_memories_with_citations(
     for record in records {
         let is_cited = cited_thread_ids.contains(&record.thread_id);
         let unused_days = if is_cited {
-            policy.cited_max_unused_days.unwrap_or(policy.max_unused_days)
+            policy
+                .cited_max_unused_days
+                .map(|cited| cited.max(policy.max_unused_days))
+                .unwrap_or(policy.max_unused_days)
         } else {
             policy.max_unused_days
         };
@@ -198,7 +214,10 @@ pub fn select_phase2_memories_with_citations(
 }
 
 fn effective_activity_at(record: &Stage1Record) -> DateTime<Utc> {
-    record.last_usage.unwrap_or(record.generated_at)
+    match record.last_usage {
+        Some(last) => last.max(record.generated_at),
+        None => record.generated_at,
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +442,52 @@ mod tests {
         assert_eq!(
             cited,
             HashSet::from(["conv-alpha".to_string(), "conv-beta".to_string()])
+        );
+    }
+
+    #[test]
+    fn cited_thread_ids_no_prefix_collision() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let rec_short = make_record("conv-1", 1, 0, None, now);
+        let rec_long = make_record("conv-10", 1, 0, None, now);
+        let md = "- only cites long id (thread_id=conv-10)\n";
+
+        let cited = cited_thread_ids_from_summary(&[rec_short, rec_long], md);
+        assert!(cited.contains("conv-10"));
+        assert!(
+            !cited.contains("conv-1"),
+            "prefix collision: conv-1 must NOT match thread_id=conv-10"
+        );
+    }
+
+    #[test]
+    fn effective_activity_uses_max_of_last_usage_and_generated_at() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        // Re-extracted 1 day ago, last_usage recorded 60 days ago -> must NOT be pruned as stale!
+        let mut refreshed = make_record("refreshed", 1, 3, Some(60), now);
+        refreshed.generated_at = now - Duration::days(1);
+
+        let res = select_phase2_memories(&[refreshed], now, SelectionPolicy::default());
+        assert_eq!(
+            res.selected.len(),
+            1,
+            "freshly generated record with older last_usage must stay selected"
+        );
+        assert_eq!(res.selected[0].thread_id, "refreshed");
+
+        // Cited retention must never be shorter than uncited `max_unused_days`.
+        let cited_rec = make_record("cited-50d", 50, 0, None, now);
+        let cited_set = HashSet::from(["cited-50d".to_string()]);
+        let policy = CitedSelectionPolicy {
+            max_selected: 10,
+            max_unused_days: 60,
+            cited_max_unused_days: Some(30),
+        };
+        let res2 = select_phase2_memories_with_citations(&[cited_rec], &cited_set, now, policy);
+        assert_eq!(
+            res2.selected.len(),
+            1,
+            "cited_max_unused_days smaller than max_unused_days must not shorten retention"
         );
     }
 }

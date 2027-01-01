@@ -75,13 +75,22 @@ pub struct AdHocNote {
 /// `instructions.md` so user edits are preserved) along with their `notes/*.md` and
 /// `resources/*.md` file paths and metadata.
 pub fn discover_extensions(root: &Path) -> Result<Vec<ExtensionInfo>, CoreError> {
-    let ext_root = root.join(EXTENSIONS_SUBDIR);
+    let clean_root = crate::strip_trailing_separators(root);
+    let root_meta = match fs::symlink_metadata(&clean_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CoreError::io(&clean_root, err)),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let ext_root = clean_root.join(EXTENSIONS_SUBDIR);
     let ext_meta = match fs::symlink_metadata(&ext_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(CoreError::io(&ext_root, err)),
     };
-    if !ext_meta.is_dir() {
+    if ext_meta.file_type().is_symlink() || !ext_meta.is_dir() {
         return Ok(Vec::new());
     }
     let entries = match fs::read_dir(&ext_root) {
@@ -96,14 +105,14 @@ pub fn discover_extensions(root: &Path) -> Result<Vec<ExtensionInfo>, CoreError>
         let file_type = entry
             .file_type()
             .map_err(|e| CoreError::io(entry.path(), e))?;
-        if !file_type.is_dir() {
+        if file_type.is_symlink() || !file_type.is_dir() {
             continue;
         }
         let dir = entry.path();
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.') {
+        if name.starts_with('.') || name.contains(':') || crate::is_windows_reserved_name(name) {
             continue;
         }
 
@@ -113,14 +122,14 @@ pub fn discover_extensions(root: &Path) -> Result<Vec<ExtensionInfo>, CoreError>
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(CoreError::io(&instructions_path, err)),
         };
-        if !instructions_meta.is_file() {
+        if instructions_meta.file_type().is_symlink() || !instructions_meta.is_file() {
             continue;
         }
 
         let instructions =
             fs::read_to_string(&instructions_path).map_err(|e| CoreError::io(&instructions_path, e))?;
-        let notes = list_extension_md_files(root, &dir.join(AD_HOC_NOTES_SUBDIR))?;
-        let resources = list_extension_md_files(root, &dir.join(EXTENSION_RESOURCES_SUBDIR))?;
+        let notes = list_extension_md_files(&clean_root, &dir.join(AD_HOC_NOTES_SUBDIR))?;
+        let resources = list_extension_md_files(&clean_root, &dir.join(EXTENSION_RESOURCES_SUBDIR))?;
 
         discovered.push(ExtensionInfo {
             name: name.to_string(),
@@ -142,7 +151,7 @@ fn list_extension_md_files(root: &Path, dir: &Path) -> Result<Vec<ExtensionFile>
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(CoreError::io(dir, err)),
     };
-    if !dir_meta.is_dir() {
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Ok(Vec::new());
     }
 
@@ -158,18 +167,22 @@ fn list_extension_md_files(root: &Path, dir: &Path) -> Result<Vec<ExtensionFile>
         let file_type = entry
             .file_type()
             .map_err(|e| CoreError::io(entry.path(), e))?;
-        if !file_type.is_file() {
+        if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
         let path = entry.path();
         let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if filename.starts_with('.') || !filename.ends_with(".md") {
+        if filename.starts_with('.')
+            || !filename.ends_with(".md")
+            || filename.contains(':')
+            || crate::is_windows_reserved_name(filename)
+        {
             continue;
         }
         let meta = fs::symlink_metadata(&path).map_err(|e| CoreError::io(&path, e))?;
-        if !meta.is_file() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
         let created_at = parse_filename_timestamp(filename)
@@ -203,8 +216,9 @@ fn list_extension_md_files(root: &Path, dir: &Path) -> Result<Vec<ExtensionFile>
 /// `<root>/extensions/ad_hoc/instructions.md` using `create_new(true)` so user
 /// edits are never overwritten.
 pub fn seed_ad_hoc_extension(root: &Path) -> Result<PathBuf, CoreError> {
-    ensure_root_dir_safe(root)?;
-    let ext_dir = root.join(EXTENSIONS_SUBDIR);
+    let clean_root = crate::strip_trailing_separators(root);
+    ensure_root_dir_safe(&clean_root)?;
+    let ext_dir = clean_root.join(EXTENSIONS_SUBDIR);
     ensure_dir_safe(&ext_dir)?;
     let ad_hoc_dir = ext_dir.join(AD_HOC_EXTENSION_NAME);
     ensure_dir_safe(&ad_hoc_dir)?;
@@ -248,30 +262,31 @@ pub fn seed_ad_hoc_extension(root: &Path) -> Result<PathBuf, CoreError> {
 }
 
 fn ensure_root_dir_safe(path: &Path) -> Result<(), CoreError> {
-    let mut meta = match fs::symlink_metadata(path) {
+    let clean = crate::strip_trailing_separators(path);
+    let mut meta = match fs::symlink_metadata(&clean) {
         Ok(meta) => Some(meta),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(CoreError::io(path, err)),
+        Err(err) => return Err(CoreError::io(&clean, err)),
     };
     if meta.is_none() {
-        if let Err(err) = fs::create_dir_all(path)
+        if let Err(err) = fs::create_dir_all(&clean)
             && err.kind() != ErrorKind::AlreadyExists
         {
-            return Err(CoreError::io(path, err));
+            return Err(CoreError::io(&clean, err));
         }
-        meta = Some(fs::symlink_metadata(path).map_err(|e| CoreError::io(path, e))?);
+        meta = Some(fs::symlink_metadata(&clean).map_err(|e| CoreError::io(&clean, e))?);
     }
     let meta = meta.expect("metadata checked");
     if meta.file_type().is_symlink() {
         return Err(CoreError::InvalidPath(format!(
             "memory root cannot be a symbolic link: {}",
-            path.display()
+            clean.display()
         )));
     }
     if !meta.is_dir() {
         return Err(CoreError::InvalidPath(format!(
             "memory root must be a directory: {}",
-            path.display()
+            clean.display()
         )));
     }
     Ok(())
@@ -316,13 +331,22 @@ pub fn prune_old_extension_resources(
     root: &Path,
     now: DateTime<Utc>,
 ) -> Result<Vec<PathBuf>, CoreError> {
-    let ext_root = root.join(EXTENSIONS_SUBDIR);
+    let clean_root = crate::strip_trailing_separators(root);
+    let root_meta = match fs::symlink_metadata(&clean_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CoreError::io(&clean_root, err)),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let ext_root = clean_root.join(EXTENSIONS_SUBDIR);
     let ext_meta = match fs::symlink_metadata(&ext_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(CoreError::io(&ext_root, err)),
     };
-    if !ext_meta.is_dir() {
+    if ext_meta.file_type().is_symlink() || !ext_meta.is_dir() {
         return Ok(Vec::new());
     }
     let entries = match fs::read_dir(&ext_root) {
@@ -402,7 +426,15 @@ pub fn prune_old_extension_resources(
 /// Lists all regular `*.md` notes under `<root>/extensions/ad_hoc/notes/`
 /// in ascending filename order.
 pub fn list_ad_hoc_notes(root: &Path) -> Result<Vec<AdHocNote>, CoreError> {
-    let mut cur = root.to_path_buf();
+    let mut cur = crate::strip_trailing_separators(root);
+    let root_meta = match fs::symlink_metadata(&cur) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CoreError::io(&cur, err)),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
     for seg in [EXTENSIONS_SUBDIR, AD_HOC_EXTENSION_NAME, AD_HOC_NOTES_SUBDIR] {
         cur.push(seg);
         let meta = match fs::symlink_metadata(&cur) {
@@ -410,7 +442,7 @@ pub fn list_ad_hoc_notes(root: &Path) -> Result<Vec<AdHocNote>, CoreError> {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(CoreError::io(&cur, err)),
         };
-        if !meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             return Ok(Vec::new());
         }
     }
@@ -425,17 +457,24 @@ pub fn list_ad_hoc_notes(root: &Path) -> Result<Vec<AdHocNote>, CoreError> {
     for entry in entries {
         let entry = entry.map_err(|e| CoreError::io(&notes_dir, e))?;
         let file_type = entry.file_type().map_err(|e| CoreError::io(entry.path(), e))?;
-        if !file_type.is_file() {
+        if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
         let path = entry.path();
         let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !filename.ends_with(".md") {
+        if filename.starts_with('.')
+            || !filename.ends_with(".md")
+            || filename.contains(':')
+            || crate::is_windows_reserved_name(filename)
+        {
             continue;
         }
         let meta = fs::symlink_metadata(&path).map_err(|e| CoreError::io(&path, e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
         let content = fs::read_to_string(&path).map_err(|e| CoreError::io(&path, e))?;
         let created_at = parse_filename_timestamp(filename)
             .map(|dt| dt.to_rfc3339())
@@ -516,7 +555,42 @@ pub fn add_ad_hoc_note(
 pub fn remove_ad_hoc_note(root: &Path, filename: &str) -> Result<bool, CoreError> {
     validate_note_filename(filename)?;
 
-    let path = ad_hoc_notes_dir(root).join(filename);
+    let clean_root = crate::strip_trailing_separators(root);
+    let root_meta = match fs::symlink_metadata(&clean_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::io(&clean_root, err)),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to remove ad-hoc note from symlinked memory root: {}",
+            clean_root.display()
+        )));
+    }
+    if !root_meta.is_dir() {
+        return Ok(false);
+    }
+
+    let mut cur = clean_root;
+    for seg in [EXTENSIONS_SUBDIR, AD_HOC_EXTENSION_NAME, AD_HOC_NOTES_SUBDIR] {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(CoreError::io(&cur, err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to traverse symlinked parent directory while removing ad-hoc note: {}",
+                cur.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Ok(false);
+        }
+    }
+
+    let path = cur.join(filename);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
@@ -585,12 +659,15 @@ fn sanitize_note_slug(raw_slug: &str) -> String {
 
 fn validate_note_filename(filename: &str) -> Result<(), CoreError> {
     if filename.is_empty()
+        || filename.starts_with('.')
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains('\0')
+        || filename.contains(':')
         || filename.contains("..")
         || !filename.ends_with(".md")
         || filename == ".md"
+        || crate::is_windows_reserved_name(filename)
     {
         return Err(CoreError::InvalidPath(format!(
             "invalid ad-hoc note filename: {filename}"
@@ -830,5 +907,62 @@ mod tests {
             outside_old.exists(),
             "prune must never delete files outside memory root through symlinked extensions/"
         );
+    }
+
+    fn test_symlink_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let link_win = link.to_string_lossy().replace('/', "\\");
+            let target_win = target.to_string_lossy().replace('/', "\\");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_win, &target_win])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("mklink /J fallback");
+            assert!(status.success(), "mklink /J failed");
+        }
+    }
+
+    #[test]
+    fn remove_ad_hoc_note_rejects_symlinked_parent_dir() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("memory-root");
+        let outside = tmp.path().join("outside-notes");
+        fs::create_dir_all(root.join("extensions/ad_hoc")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("2026-12-25T00-00-00-victim.md");
+        fs::write(&victim, "do not delete outside file\n").unwrap();
+
+        test_symlink_dir(&outside, &root.join("extensions/ad_hoc/notes"));
+
+        let err = remove_ad_hoc_note(&root, "2026-12-25T00-00-00-victim.md");
+        assert!(
+            err.is_err(),
+            "remove_ad_hoc_note must reject symlinked parent directory, got {err:?}"
+        );
+        assert!(
+            victim.exists(),
+            "outside file MUST NOT be deleted through symlinked notes dir"
+        );
+
+        // Trailing separator on symlinked root must also be rejected.
+        let sym_root = tmp.path().join("sym-root");
+        test_symlink_dir(&outside, &sym_root);
+        let sym_root_slash = PathBuf::from(format!("{}{}", sym_root.display(), std::path::MAIN_SEPARATOR));
+        assert!(
+            seed_ad_hoc_extension(&sym_root_slash).is_err(),
+            "seed_ad_hoc_extension must reject symlinked root even with trailing separator"
+        );
+
+        // Leading dot, NTFS ADS `:`, and Windows reserved names rejected.
+        for bad in [".hidden.md", "note.md:ads", "CON.md", "nul.md", "AUX.md", "com1.md", "LPT9.md"] {
+            assert!(
+                remove_ad_hoc_note(&root, bad).is_err(),
+                "expected invalid filename error for {bad:?}"
+            );
+        }
     }
 }

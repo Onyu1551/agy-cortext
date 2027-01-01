@@ -10,6 +10,7 @@ use crate::extensions::{
     AD_HOC_EXTENSION_NAME, AD_HOC_NOTES_SUBDIR, EXTENSION_INSTRUCTIONS_FILENAME, EXTENSIONS_SUBDIR,
 };
 use crate::redact::{estimate_tokens, redact_text};
+use crate::workspace::WORKSPACE_DIFF_FILENAME;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -55,6 +56,8 @@ Read all `*.md` files under `extensions/ad_hoc/notes/` during Phase 2 consolidat
 #[derive(Debug, Clone)]
 pub struct LocalMemoriesBackend {
     root: PathBuf,
+    allowed_prefixes: Option<Vec<String>>,
+    read_only_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,11 +251,84 @@ impl From<MemoriesBackendError> for CoreError {
 
 impl LocalMemoriesBackend {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root_buf = root.into();
+        Self {
+            root: crate::strip_trailing_separators(&root_buf),
+            allowed_prefixes: None,
+            read_only_files: Vec::new(),
+        }
+    }
+
+    /// Creates a scope-confined backend that restricts `list`, `read`, and `search` to
+    /// `allowed_prefixes` (directory/subtree prefixes) plus explicit `read_only_files`,
+    /// while unconditionally blocking runtime/configuration files (`config.json`, `state.db*`,
+    /// `update-state.json*`, `*.lock`), NTFS ADS (`:`), and Windows reserved device names.
+    pub fn with_allowed_prefixes(
+        root: PathBuf,
+        allowed_prefixes: Vec<String>,
+        read_only_files: Vec<String>,
+    ) -> Self {
+        let normalized_prefixes = allowed_prefixes
+            .into_iter()
+            .filter_map(|p| normalize_allowlist_entry(&p))
+            .collect();
+        let normalized_ro = read_only_files
+            .into_iter()
+            .filter_map(|p| normalize_allowlist_entry(&p))
+            .collect();
+        Self {
+            root: crate::strip_trailing_separators(&root),
+            allowed_prefixes: Some(normalized_prefixes),
+            read_only_files: normalized_ro,
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn is_blocked_runtime_top_level(&self, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        if lower == "config.json"
+            || lower.starts_with("config.json.")
+            || lower.starts_with("state.db")
+            || lower == "update-state.json"
+            || lower.starts_with("update-state.json.")
+            || lower.ends_with(".lock")
+        {
+            return true;
+        }
+        if lower == WORKSPACE_DIFF_FILENAME.to_ascii_lowercase() {
+            return !self
+                .read_only_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(WORKSPACE_DIFF_FILENAME));
+        }
+        false
+    }
+
+    fn is_rel_allowed(&self, rel: &str) -> bool {
+        let Some(ref prefixes) = self.allowed_prefixes else {
+            return true;
+        };
+        if rel.is_empty() {
+            return false;
+        }
+        prefixes.iter().any(|p| {
+            rel == p || rel.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        }) || self.read_only_files.iter().any(|f| rel == f)
+    }
+
+    fn is_rel_ancestor_of_allowed(&self, rel: &str) -> bool {
+        let Some(ref prefixes) = self.allowed_prefixes else {
+            return true;
+        };
+        if rel.is_empty() {
+            return !prefixes.is_empty() || !self.read_only_files.is_empty();
+        }
+        let dir_prefix = format!("{rel}/");
+        prefixes.iter().any(|p| p.starts_with(&dir_prefix))
+            || self.read_only_files.iter().any(|f| f.starts_with(&dir_prefix))
     }
 
     /// Lists immediate non-hidden, non-symlink files and directories under `request.path`
@@ -263,7 +339,7 @@ impl LocalMemoriesBackend {
         } else {
             request.max_results.min(MAX_LIST_RESULTS)
         };
-        let start = self.resolve_scoped_path(request.path.as_deref())?;
+        let start = self.resolve_scoped_path(request.path.as_deref(), true)?;
         let start_index = match request.cursor.as_deref() {
             Some(cursor) => cursor.parse::<usize>().map_err(|_| {
                 MemoriesBackendError::invalid_cursor(cursor, "must be a non-negative integer")
@@ -275,28 +351,52 @@ impl LocalMemoriesBackend {
                 path: request.path.unwrap_or_default(),
             });
         };
-        reject_symlink(&display_relative_path(&self.root, &start), &metadata)?;
+        let start_rel = display_relative_path(&self.root, &start);
+        reject_symlink(&start_rel, &metadata)?;
 
         let mut entries = if metadata.is_file() {
+            if !self.is_rel_allowed(&start_rel) {
+                return Err(MemoriesBackendError::invalid_path(
+                    request.path.unwrap_or(start_rel),
+                    "is outside allowed memory scope",
+                ));
+            }
             vec![MemoryEntry {
-                path: display_relative_path(&self.root, &start),
+                path: start_rel,
                 entry_type: MemoryEntryType::File,
             }]
         } else if metadata.is_dir() {
+            let at_root = start == self.root;
             let mut entries = Vec::new();
             for (path, file_type) in read_sorted_dir_entries(&start)? {
                 if is_hidden_path(&path) || file_type.is_symlink() {
                     continue;
                 }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.contains(':') || crate::is_windows_reserved_name(name) {
+                    continue;
+                }
+                if at_root && self.is_blocked_runtime_top_level(name) {
+                    continue;
+                }
+                let rel = display_relative_path(&self.root, &path);
                 let entry_type = if file_type.is_dir() {
+                    if !self.is_rel_allowed(&rel) && !self.is_rel_ancestor_of_allowed(&rel) {
+                        continue;
+                    }
                     MemoryEntryType::Directory
                 } else if file_type.is_file() {
+                    if !self.is_rel_allowed(&rel) {
+                        continue;
+                    }
                     MemoryEntryType::File
                 } else {
                     continue;
                 };
                 entries.push(MemoryEntry {
-                    path: display_relative_path(&self.root, &path),
+                    path: rel,
                     entry_type,
                 });
             }
@@ -333,7 +433,7 @@ impl LocalMemoriesBackend {
             return Err(MemoriesBackendError::InvalidMaxLines);
         }
 
-        let path = self.resolve_scoped_path(Some(request.path.as_str()))?;
+        let path = self.resolve_scoped_path(Some(request.path.as_str()), false)?;
         let Some(metadata) = metadata_or_none(&path)? else {
             return Err(MemoriesBackendError::NotFound { path: request.path });
         };
@@ -387,7 +487,7 @@ impl LocalMemoriesBackend {
         } else {
             request.max_results.min(MAX_SEARCH_RESULTS)
         };
-        let start = self.resolve_scoped_path(request.path.as_deref())?;
+        let start = self.resolve_scoped_path(request.path.as_deref(), true)?;
         let start_index = match request.cursor.as_deref() {
             Some(cursor) => cursor.parse::<usize>().map_err(|_| {
                 MemoriesBackendError::invalid_cursor(cursor, "must be a non-negative integer")
@@ -399,7 +499,14 @@ impl LocalMemoriesBackend {
                 path: request.path.unwrap_or_default(),
             });
         };
-        reject_symlink(&display_relative_path(&self.root, &start), &metadata)?;
+        let start_rel = display_relative_path(&self.root, &start);
+        reject_symlink(&start_rel, &metadata)?;
+        if metadata.is_file() && !self.is_rel_allowed(&start_rel) {
+            return Err(MemoriesBackendError::invalid_path(
+                request.path.unwrap_or(start_rel),
+                "is outside allowed memory scope",
+            ));
+        }
 
         let matcher = SearchMatcher::new(
             queries.clone(),
@@ -409,7 +516,7 @@ impl LocalMemoriesBackend {
         )?;
         let mut matches = Vec::new();
         search_entries(
-            &self.root,
+            self,
             &start,
             &metadata,
             &matcher,
@@ -511,6 +618,7 @@ impl LocalMemoriesBackend {
     fn resolve_scoped_path(
         &self,
         relative_path: Option<&str>,
+        allow_ancestor_dir: bool,
     ) -> Result<PathBuf, MemoriesBackendError> {
         if let Some(root_meta) = metadata_or_none(&self.root)? {
             reject_symlink("", &root_meta)?;
@@ -519,6 +627,12 @@ impl LocalMemoriesBackend {
         let Some(relative_path) = relative_path else {
             return Ok(self.root.clone());
         };
+        if relative_path.contains('\0') {
+            return Err(MemoriesBackendError::invalid_path(
+                relative_path,
+                "must not contain NUL bytes",
+            ));
+        }
         let relative = Path::new(relative_path);
         if relative.components().any(|component| {
             matches!(
@@ -531,16 +645,60 @@ impl LocalMemoriesBackend {
                 "must stay within the memories root",
             ));
         }
-        if relative.components().any(is_hidden_component) {
-            return Err(MemoriesBackendError::NotFound {
-                path: relative_path.to_string(),
-            });
-        }
 
         let components = relative
             .components()
             .filter(|component| !matches!(component, Component::CurDir))
             .collect::<Vec<_>>();
+
+        for component in &components {
+            if let Component::Normal(name) = component {
+                let s = name.to_string_lossy();
+                if s.contains(':') {
+                    return Err(MemoriesBackendError::invalid_path(
+                        relative_path,
+                        "must not contain NTFS alternate data stream separators (`:`)",
+                    ));
+                }
+                if crate::is_windows_reserved_name(&s) {
+                    return Err(MemoriesBackendError::invalid_path(
+                        relative_path,
+                        "must not use a Windows reserved device name",
+                    ));
+                }
+            }
+        }
+
+        if components.iter().copied().any(is_hidden_component) {
+            return Err(MemoriesBackendError::NotFound {
+                path: relative_path.to_string(),
+            });
+        }
+
+        if let Some(Component::Normal(first)) = components.first()
+            && self.is_blocked_runtime_top_level(&first.to_string_lossy())
+        {
+            return Err(MemoriesBackendError::invalid_path(
+                relative_path,
+                "refusing to access runtime or configuration file",
+            ));
+        }
+
+        let rel_norm = components
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if self.allowed_prefixes.is_some()
+            && !self.is_rel_allowed(&rel_norm)
+            && !(allow_ancestor_dir && self.is_rel_ancestor_of_allowed(&rel_norm))
+        {
+            return Err(MemoriesBackendError::invalid_path(
+                relative_path,
+                "is outside allowed memory scope",
+            ));
+        }
+
         let mut scoped_path = self.root.clone();
         for (idx, component) in components.iter().enumerate() {
             scoped_path.push(component.as_os_str());
@@ -582,29 +740,43 @@ impl LocalMemoriesBackend {
 }
 
 fn ensure_root_directory(path: &Path) -> Result<(), MemoriesBackendError> {
-    let mut metadata = metadata_or_none(path)?;
+    let clean = crate::strip_trailing_separators(path);
+    let mut metadata = metadata_or_none(&clean)?;
     if metadata.is_none() {
-        if let Err(err) = fs::create_dir_all(path)
+        if let Err(err) = fs::create_dir_all(&clean)
             && err.kind() != ErrorKind::AlreadyExists
         {
             return Err(err.into());
         }
-        metadata = metadata_or_none(path)?;
+        metadata = metadata_or_none(&clean)?;
     }
 
     let Some(metadata) = metadata else {
         return Err(MemoriesBackendError::NotFound {
-            path: path.display().to_string(),
+            path: clean.display().to_string(),
         });
     };
-    reject_symlink(&path.display().to_string(), &metadata)?;
+    reject_symlink(&clean.display().to_string(), &metadata)?;
     if !metadata.is_dir() {
         return Err(MemoriesBackendError::invalid_path(
-            path.display().to_string(),
+            clean.display().to_string(),
             "must be a directory",
         ));
     }
     Ok(())
+}
+
+fn normalize_allowlist_entry(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn ensure_directory(path: &Path) -> Result<(), MemoriesBackendError> {
@@ -786,10 +958,12 @@ fn truncate_prefix_to_max_tokens(input: &str, max_tokens: usize) -> String {
         }
     }
 
-    if let Some(ch) = input[lo..].chars().next() {
+    while let Some(ch) = input[lo..].chars().next() {
         let next = lo + ch.len_utf8();
         if estimate_tokens(&input[..next]) <= max_tokens {
             lo = next;
+        } else {
+            break;
         }
     }
 
@@ -797,7 +971,7 @@ fn truncate_prefix_to_max_tokens(input: &str, max_tokens: usize) -> String {
 }
 
 fn search_entries(
-    root: &Path,
+    backend: &LocalMemoriesBackend,
     current: &Path,
     current_metadata: &fs::Metadata,
     matcher: &SearchMatcher,
@@ -805,7 +979,10 @@ fn search_entries(
     matches: &mut Vec<MemorySearchMatch>,
 ) -> Result<(), MemoriesBackendError> {
     if current_metadata.is_file() {
-        search_file(root, current, matcher, context_lines, matches)?;
+        let rel = display_relative_path(&backend.root, current);
+        if backend.is_rel_allowed(&rel) {
+            search_file(&backend.root, current, matcher, context_lines, matches)?;
+        }
         return Ok(());
     }
     if !current_metadata.is_dir() {
@@ -814,8 +991,18 @@ fn search_entries(
 
     let mut pending = vec![current.to_path_buf()];
     while let Some(dir_path) = pending.pop() {
+        let at_root = dir_path == backend.root;
         for (path, _) in read_sorted_dir_entries(&dir_path)? {
             if is_hidden_path(&path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.contains(':') || crate::is_windows_reserved_name(name) {
+                continue;
+            }
+            if at_root && backend.is_blocked_runtime_top_level(name) {
                 continue;
             }
             let Some(metadata) = metadata_or_none(&path)? else {
@@ -824,10 +1011,13 @@ fn search_entries(
             if metadata.file_type().is_symlink() {
                 continue;
             }
+            let rel = display_relative_path(&backend.root, &path);
             if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() {
-                search_file(root, &path, matcher, context_lines, matches)?;
+                if backend.is_rel_allowed(&rel) || backend.is_rel_ancestor_of_allowed(&rel) {
+                    pending.push(path);
+                }
+            } else if metadata.is_file() && backend.is_rel_allowed(&rel) {
+                search_file(&backend.root, &path, matcher, context_lines, matches)?;
             }
         }
     }
@@ -1043,6 +1233,15 @@ impl SearchComparison {
 }
 
 fn validate_ad_hoc_filename(filename: &str) -> Result<(), MemoriesBackendError> {
+    if filename.starts_with('.')
+        || filename.contains(':')
+        || crate::is_windows_reserved_name(filename)
+    {
+        return Err(MemoriesBackendError::invalid_filename(
+            filename,
+            "must not start with '.', contain ':', or use a Windows reserved name",
+        ));
+    }
     if filename.len() > AD_HOC_NOTE_FILENAME_MAX_BYTES {
         return Err(MemoriesBackendError::invalid_filename(
             filename,
@@ -1560,5 +1759,212 @@ mod tests {
                 Err(MemoriesBackendError::InvalidPath { .. })
             ));
         }
+    }
+
+    #[test]
+    fn local_backend_blocks_runtime_files_and_windows_reserved_names_and_ads() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("memories");
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/memory_summary.md"), "v1\nhello\n").unwrap();
+        for runtime in [
+            "config.json",
+            "config.json.tmp",
+            "state.db",
+            "state.db-wal",
+            "update-state.json",
+            "phase2_workspace_diff.md",
+            "workspace.lock",
+        ] {
+            fs::write(root.join(runtime), "SENSITIVE_RUNTIME_DATA").unwrap();
+        }
+
+        let backend = LocalMemoriesBackend::new(&root);
+
+        // Listing root must not expose runtime files.
+        let listed = backend.list(ListMemoriesRequest::default()).unwrap();
+        let paths: Vec<&str> = listed.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["global"]);
+
+        // Search must not leak runtime files.
+        let found = backend
+            .search(SearchMemoriesRequest {
+                queries: vec!["SENSITIVE_RUNTIME_DATA".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(found.matches.is_empty(), "runtime files leaked in search: {:?}", found.matches);
+
+        // Direct read/list of runtime files must be blocked.
+        for runtime in [
+            "config.json",
+            "config.json.tmp",
+            "state.db",
+            "state.db-wal",
+            "update-state.json",
+            "phase2_workspace_diff.md",
+            "workspace.lock",
+        ] {
+            assert!(
+                backend
+                    .read(ReadMemoryRequest {
+                        path: runtime.into(),
+                        line_offset: 1,
+                        max_lines: None,
+                        max_tokens: 1000,
+                    })
+                    .is_err(),
+                "expected runtime file {runtime} to be blocked"
+            );
+        }
+
+        // NTFS ADS `:` and Windows reserved device names must be blocked.
+        for bad in [
+            "global/memory_summary.md:secret",
+            "CON",
+            "global/con.md",
+            "global/NUL.md",
+            "global/aux.txt",
+            "global/PRN",
+            "global/COM1.md",
+            "global/lpt9.md",
+        ] {
+            assert!(
+                matches!(
+                    backend.read(ReadMemoryRequest {
+                        path: bad.into(),
+                        line_offset: 1,
+                        max_lines: None,
+                        max_tokens: 1000,
+                    }),
+                    Err(MemoriesBackendError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_backend_scoped_allowlist_blocks_other_projects() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("memories");
+        fs::create_dir_all(root.join("global/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("projects/alpha/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("projects/beta/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("extensions/ad_hoc/notes")).unwrap();
+
+        fs::write(root.join("global/memory_summary.md"), "v1\nglobal_fact\n").unwrap();
+        fs::write(root.join("global/rollout_summaries/g1.md"), "global_rollout_secret\n").unwrap();
+        fs::write(root.join("projects/alpha/memory_summary.md"), "v1\nalpha_fact\n").unwrap();
+        fs::write(root.join("projects/beta/memory_summary.md"), "v1\nbeta_secret\n").unwrap();
+        fs::write(
+            root.join("extensions/ad_hoc/notes/2026-12-25T00-00-00-n.md"),
+            "adhoc_fact\n",
+        )
+        .unwrap();
+
+        let scoped = LocalMemoriesBackend::with_allowed_prefixes(
+            root.clone(),
+            vec!["projects/alpha".into(), "extensions".into()],
+            vec!["global/memory_summary.md".into()],
+        );
+
+        // Allowed reads succeed.
+        assert!(
+            scoped
+                .read(ReadMemoryRequest {
+                    path: "projects/alpha/memory_summary.md".into(),
+                    line_offset: 1,
+                    max_lines: None,
+                    max_tokens: 1000,
+                })
+                .is_ok()
+        );
+        assert!(
+            scoped
+                .read(ReadMemoryRequest {
+                    path: "global/memory_summary.md".into(),
+                    line_offset: 1,
+                    max_lines: None,
+                    max_tokens: 1000,
+                })
+                .is_ok()
+        );
+        assert!(
+            scoped
+                .read(ReadMemoryRequest {
+                    path: "extensions/ad_hoc/notes/2026-12-25T00-00-00-n.md".into(),
+                    line_offset: 1,
+                    max_lines: None,
+                    max_tokens: 1000,
+                })
+                .is_ok()
+        );
+
+        // Other projects and non-read-only global files are blocked.
+        assert!(
+            scoped
+                .read(ReadMemoryRequest {
+                    path: "projects/beta/memory_summary.md".into(),
+                    line_offset: 1,
+                    max_lines: None,
+                    max_tokens: 1000,
+                })
+                .is_err()
+        );
+        assert!(
+            scoped
+                .read(ReadMemoryRequest {
+                    path: "global/rollout_summaries/g1.md".into(),
+                    line_offset: 1,
+                    max_lines: None,
+                    max_tokens: 1000,
+                })
+                .is_err()
+        );
+        assert!(
+            scoped
+                .list(ListMemoriesRequest {
+                    path: Some("projects/beta".into()),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // Listing `projects` only reveals `projects/alpha`, never `projects/beta`.
+        let proj_list = scoped
+            .list(ListMemoriesRequest {
+                path: Some("projects".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let proj_paths: Vec<&str> = proj_list.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(proj_paths, vec!["projects/alpha"]);
+
+        // Search never leaks `beta_secret` or `global_rollout_secret`.
+        let beta_search = scoped
+            .search(SearchMemoriesRequest {
+                queries: vec!["beta_secret".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(beta_search.matches.is_empty());
+        let global_rollout_search = scoped
+            .search(SearchMemoriesRequest {
+                queries: vec!["global_rollout_secret".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(global_rollout_search.matches.is_empty());
+    }
+
+    #[test]
+    fn truncate_prefix_to_max_tokens_preserves_ascii_after_emoji() {
+        // Binary search hits boundary == lo right before the 4-byte emoji;
+        // single `if let` stops right after emoji and drops trailing ASCII that still fits.
+        let input = "aa📚bcdeffffffff";
+        let out = truncate_prefix_to_max_tokens(input, 3);
+        assert_eq!(out, "aa📚bc");
+        assert!(estimate_tokens(&out) <= 3);
     }
 }

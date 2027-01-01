@@ -9,20 +9,18 @@ use std::sync::LazyLock;
 pub const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 pub const REDACTED_PRIVATE: &str = "[REDACTED_PRIVATE]";
 
-static AGY_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?is)<agy-cortext-context\b[^>]*>.*?</agy-cortext-context>|<agy-memory-context\b[^>]*>.*?</agy-memory-context>",
-    )
-    .expect("valid agy-cortext-context regex")
-});
-
-static PRIVATE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<private\b[^>]*>.*?</private>").expect("valid private block regex")
-});
-
 static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-        .expect("valid PEM private key regex")
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    )
+    .expect("valid PEM/PGP private key regex")
+});
+
+static TRUNCATED_PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\r?\n|\\n)[ \t]*){1,2}(?:(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):[ \t][^\r\n"']*|=?[A-Za-z0-9+/=_-]{4,}))*"#,
+    )
+    .expect("valid truncated PEM/PGP private key regex")
 });
 
 static ANTHROPIC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -69,13 +67,19 @@ static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,})").expect("valid Bearer token regex")
 });
 
+static BASIC_AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*Basic\s+)([A-Za-z0-9+/=_-]{6,})")
+        .expect("valid Basic auth header regex")
+});
+
 static RAW_JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
         .expect("valid JWT regex")
 });
 
 static URL_BASIC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)@").expect("valid URL basic auth regex")
+    Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@"'<>]*:[^/\s@"'<>]+)@"#)
+        .expect("valid URL basic auth regex")
 });
 
 static URL_QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -87,10 +91,108 @@ static URL_QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CREDENTIAL_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(["']?\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|token)\b["']?\s*[:=]\s*)(\[REDACTED_(?:SECRET|PRIVATE)\]|"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;}{)\]&#]{4,})"#,
+        r#"(?i)(["']?\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|token)|(?-i:[a-z][a-z0-9]*(?:Password|Passwd|Secret|Token|ApiKey|AccessKey|PrivateKey|ClientSecret|SecretKey|SecretAccessKey)))\b["']?\s*[:=]\s*)(\[REDACTED_(?:SECRET|PRIVATE)\]|"(?:\\.|[^"\\\n]){3,}"|'(?:\\.|[^'\\\n]){3,}'|[^\s"',;}{)\]&#]{4,})"#,
     )
     .expect("valid credential assignment regex")
 });
+
+/// Linear-time, depth-counting scanner for XML-like tags (`<private>`,
+/// `<agy-cortext-context>`, `<agy-memory-context>`). Supports nested tags,
+/// self-closing tags, attributes, case-insensitivity, and optional EOF redaction
+/// for truncated/unclosed `<private>` blocks.
+fn strip_balanced_tag(
+    input: &str,
+    tag_name: &str,
+    replacement: &str,
+    redact_unclosed: bool,
+) -> String {
+    let bytes = input.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let tag_len = tag_bytes.len();
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i + 1..];
+        if rest.first() == Some(&b'/') {
+            // Closing tag: `</tag_name\s*>`
+            let after_slash = &rest[1..];
+            if after_slash.len() > tag_len
+                && after_slash[..tag_len].eq_ignore_ascii_case(tag_bytes)
+            {
+                let mut j = i + 2 + tag_len;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'>' {
+                    if let Some(open_start) = open_stack.pop() {
+                        spans.push((open_start, j + 1));
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        } else if rest.len() > tag_len && rest[..tag_len].eq_ignore_ascii_case(tag_bytes) {
+            let next_byte = rest[tag_len];
+            if (next_byte == b'>' || next_byte == b'/' || next_byte.is_ascii_whitespace())
+                && let Some(rel_gt) = bytes[i + 1 + tag_len..].iter().position(|&b| b == b'>')
+            {
+                let close_gt = i + 1 + tag_len + rel_gt;
+                let self_closing = close_gt > i + 1 && bytes[close_gt - 1] == b'/';
+                if self_closing {
+                    spans.push((i, close_gt + 1));
+                } else {
+                    open_stack.push(i);
+                }
+                i = close_gt + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if redact_unclosed && let Some(&earliest_open) = open_stack.first() {
+        spans.push((earliest_open, input.len()));
+    }
+
+    if spans.is_empty() {
+        return input.to_string();
+    }
+
+    // Coalesce nested/overlapping spans into disjoint top-level spans.
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+            continue;
+        }
+        merged.push((s, e));
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        out.push_str(&input[cursor..s]);
+        out.push_str(replacement);
+        cursor = e;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_private_blocks(input: &str) -> String {
+    strip_balanced_tag(input, "private", REDACTED_PRIVATE, true)
+}
 
 fn is_secret_like_query_value(param_lower: &str, val: &str) -> bool {
     if val == REDACTED_SECRET || val == REDACTED_PRIVATE || is_safe_placeholder_value(val) {
@@ -120,15 +222,17 @@ fn is_secret_like_query_value(param_lower: &str, val: &str) -> bool {
 
 fn is_member_access_identifier(val: &str) -> bool {
     let trimmed = val.trim_end_matches('?');
+    let is_call = trimmed.ends_with('(');
     let base = trimmed.strip_suffix('(').unwrap_or(trimmed);
-    let parts: Vec<&str> = if base.contains("::") {
+    let has_path_sep = base.contains("::");
+    let parts: Vec<&str> = if has_path_sep {
         base.split("::").flat_map(|p| p.split('.')).collect()
     } else if base.contains('.') {
         base.split('.').collect()
     } else {
         return false;
     };
-    if parts.len() < 2 {
+    if parts.len() < 2 || parts.len() > 6 {
         return false;
     }
     parts.iter().all(|seg| {
@@ -145,11 +249,58 @@ fn is_member_access_identifier(val: &str) -> bool {
         {
             return false;
         }
+        let digit_count = bytes.iter().filter(|b| b.is_ascii_digit()).count();
         let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
         let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
-        let has_digit = bytes.iter().any(u8::is_ascii_digit);
-        !(bytes.len() >= 12 && has_upper && has_lower && has_digit)
+        if bytes.len() >= 12 && has_upper && has_lower && digit_count > 0 {
+            return false;
+        }
+        // For bare dot-separated tokens (not `::` paths and not method calls `foo.bar(`),
+        // reject leetspeak/digit-embedded segments (e.g. `s3cr3t.p4ssw0rd`) and long random segments.
+        if !has_path_sep && !is_call {
+            if digit_count > 0 {
+                // Only allow a short trailing version/index suffix like `v1` or `s3`, never interior digits.
+                let first_digit = bytes.iter().position(u8::is_ascii_digit).unwrap();
+                let all_trailing_digits = bytes[first_digit..].iter().all(u8::is_ascii_digit);
+                if !all_trailing_digits || digit_count > 2 || bytes.len() > 8 {
+                    return false;
+                }
+            }
+            if bytes.len() >= 20 && !bytes.contains(&b'_') {
+                return false;
+            }
+        }
+        true
     })
+}
+
+fn is_safe_angle_placeholder_or_type(val: &str) -> bool {
+    // Explicit placeholder like `<your-api-key>` or `<REDACTED>`
+    if let Some(inner) = val.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '));
+    }
+    // Generic type annotation like `Option<String>`, `Result<T, E>`, `Vec<u8>`
+    if let Some(open) = val.find('<')
+        && val.ends_with('>')
+        && open > 0
+    {
+        let head = &val[..open];
+        let inner = &val[open + 1..val.len() - 1];
+        let head_ok = head.as_bytes()[0].is_ascii_alphabetic()
+            && head
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'));
+        let inner_ok = !inner.is_empty()
+            && inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b':' | b'<' | b'>' | b',' | b' ' | b'\'')
+            });
+        return head_ok && inner_ok;
+    }
+    false
 }
 
 fn is_safe_placeholder_value(raw_val: &str) -> bool {
@@ -160,8 +311,11 @@ fn is_safe_placeholder_value(raw_val: &str) -> bool {
         return true;
     }
     if !is_quoted
-        && ((trimmed.contains('<') && trimmed.contains('>'))
-            || trimmed.starts_with("std::")
+        && (is_safe_angle_placeholder_or_type(trimmed)
+            || (trimmed.starts_with("std::")
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'<' | b'>')))
             || is_member_access_identifier(trimmed))
     {
         return true;
@@ -184,7 +338,6 @@ fn is_safe_placeholder_value(raw_val: &str) -> bool {
             | "redacted"
             | "<redacted>"
             | "[redacted]"
-            | "changeme"
             | "example"
             | "placeholder"
     )
@@ -204,9 +357,11 @@ pub fn redact_text(input: &str) -> String {
         return String::new();
     }
 
-    let step1 = AGY_CONTEXT_RE.replace_all(input, "");
-    let step2 = PRIVATE_BLOCK_RE.replace_all(&step1, REDACTED_PRIVATE);
-    let step3 = PEM_PRIVATE_KEY_RE.replace_all(&step2, REDACTED_SECRET);
+    let step1a = strip_balanced_tag(input, "agy-cortext-context", "", false);
+    let step1 = strip_balanced_tag(&step1a, "agy-memory-context", "", false);
+    let step2 = redact_private_blocks(&step1);
+    let step3a = PEM_PRIVATE_KEY_RE.replace_all(&step2, REDACTED_SECRET);
+    let step3 = TRUNCATED_PEM_PRIVATE_KEY_RE.replace_all(&step3a, REDACTED_SECRET);
     let step4 = URL_QUERY_SECRET_RE.replace_all(&step3, |caps: &Captures<'_>| {
         let prefix = &caps[1];
         let param_lower = caps[2].to_ascii_lowercase();
@@ -229,7 +384,7 @@ pub fn redact_text(input: &str) -> String {
     let step12 = GITLAB_PAT_RE.replace_all(&step11, REDACTED_SECRET);
     let step13 = NPM_TOKEN_RE.replace_all(&step12, REDACTED_SECRET);
     let step14 = AWS_KEY_RE.replace_all(&step13, REDACTED_SECRET);
-    let step15 = BEARER_TOKEN_RE.replace_all(&step14, |caps: &Captures<'_>| {
+    let step15a = BEARER_TOKEN_RE.replace_all(&step14, |caps: &Captures<'_>| {
         let prefix = &caps[1];
         let val = &caps[2];
         if val == REDACTED_SECRET {
@@ -237,6 +392,9 @@ pub fn redact_text(input: &str) -> String {
         } else {
             format!("{prefix}{REDACTED_SECRET}")
         }
+    });
+    let step15 = BASIC_AUTH_HEADER_RE.replace_all(&step15a, |caps: &Captures<'_>| {
+        format!("{}{REDACTED_SECRET}", &caps[1])
     });
     let step16 = RAW_JWT_RE.replace_all(&step15, REDACTED_SECRET);
     let step17 = URL_BASIC_AUTH_RE.replace_all(&step16, |caps: &Captures<'_>| {
@@ -266,27 +424,33 @@ pub fn contains_redacted_targets(input: &str) -> bool {
     redact_text(input) != input
 }
 
-/// Estimates LLM token count for mixed English and CJK text without external
+/// Estimates LLM token count for mixed English, CJK, and emoji text without external
 /// tokenizer models.
 ///
-/// Uses ~4 ASCII chars per token and ~1.5 non-ASCII chars per token (~0.67 tokens/char),
-/// closely matching the design spec's budget ratios (~3.5 chars/token for bilingual text).
+/// Calibrated conservatively against real BPE tokenizers:
+/// - ASCII: ~4 chars per token (`ceil(ascii / 4)`)
+/// - BMP non-ASCII (CJK, Cyrillic, etc.): ~1.25 tokens per char (`ceil(bmp * 5 / 4)`)
+/// - Supplementary-plane Unicode (emoji, etc.): 2 tokens per char (`supp * 2`)
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
     let mut ascii = 0usize;
-    let mut non_ascii = 0usize;
+    let mut bmp_non_ascii = 0usize;
+    let mut supp_non_ascii = 0usize;
     for ch in text.chars() {
         if ch.is_ascii() {
             ascii += 1;
+        } else if (ch as u32) <= 0xFFFF {
+            bmp_non_ascii += 1;
         } else {
-            non_ascii += 1;
+            supp_non_ascii += 1;
         }
     }
     let ascii_tokens = ascii.div_ceil(4);
-    let non_ascii_tokens = non_ascii.saturating_mul(2).div_ceil(3);
-    (ascii_tokens + non_ascii_tokens).max(1)
+    let bmp_tokens = bmp_non_ascii.saturating_mul(5).div_ceil(4);
+    let supp_tokens = supp_non_ascii.saturating_mul(2);
+    (ascii_tokens + bmp_tokens + supp_tokens).max(1)
 }
 
 #[cfg(test)]
@@ -444,6 +608,101 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens(&"a".repeat(3500)), 875);
-        assert_eq!(estimate_tokens("中文记忆系统测试"), 6);
+        assert_eq!(estimate_tokens("中文记忆系统测试"), 10);
+    }
+
+    #[test]
+    fn redacts_snake_case_env_and_aws_secret() {
+        let sample = concat!(
+            "DB_PASSWORD=myDbPassword123\n",
+            "POSTGRES_PASSWORD=pgSuperSecret99\n",
+            "JWT_SECRET=jwtSigningSecretValue42\n",
+            "GITHUB_TOKEN=custom_non_ghp_token_value\n",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+            "\"db_password\": \"jsonSecretPass99\"\n",
+            "password=my<Secret>Pass123!\n",
+            "token=s3cr3t.p4ssw0rd\n",
+        );
+        let out = redact_text(sample);
+        for leaked in [
+            "myDbPassword123",
+            "pgSuperSecret99",
+            "jwtSigningSecretValue42",
+            "custom_non_ghp_token_value",
+            "wJalrXUtnFEMI",
+            "jsonSecretPass99",
+            "my<Secret>Pass123!",
+            "s3cr3t.p4ssw0rd",
+        ] {
+            assert!(!out.contains(leaked), "expected `{leaked}` redacted in:\n{out}");
+        }
+        assert_eq!(redact_text(&out), out, "redaction must be idempotent");
+    }
+
+    #[test]
+    fn redacts_nested_and_unclosed_private_and_legacy_context() {
+        let nested_priv = "pre <private>outer <private>inner</private> STILL_SECRET</private> post";
+        let out1 = redact_text(nested_priv);
+        assert!(!out1.contains("STILL_SECRET"), "nested private leaked: {out1}");
+        assert_eq!(out1, "pre [REDACTED_PRIVATE] post");
+        assert_eq!(redact_text(&out1), out1);
+
+        let unclosed_priv = "hello <private>truncated secret to eof";
+        let out2 = redact_text(unclosed_priv);
+        assert!(!out2.contains("truncated secret"), "unclosed private leaked: {out2}");
+        assert_eq!(out2, "hello [REDACTED_PRIVATE]");
+        assert_eq!(redact_text(&out2), out2);
+
+        let nested_ctx = "A<agy-cortext-context>x<agy-cortext-context>y</agy-cortext-context>LEAK1</agy-cortext-context>B<agy-memory-context>p<agy-memory-context>q</agy-memory-context>LEAK2</agy-memory-context>C";
+        let out3 = redact_text(nested_ctx);
+        assert_eq!(out3, "ABC");
+        assert_eq!(redact_text(&out3), out3);
+    }
+
+    #[test]
+    fn redacts_escaped_json_quotes_and_db_uris_and_basic_auth() {
+        let sample = concat!(
+            "\"db_password\": \"pa\\\"ssword99\"\n",
+            "pg=postgres://admin:pg_secret_123@db.internal:5432/app\n",
+            "redis=redis://:redis_secret_tok@127.0.0.1:6379/0\n",
+            "mongo=mongodb+srv://user:mongoPass99@cluster.example.net/db\n",
+            "amqp=amqp://guest:rabbitSecret@broker:5672/\n",
+            "sftp=sftp://deploy:sftpPass99@host/path\n",
+            "empty_user=https://:tok_only_secret@example.com/api\n",
+            "hdr=Authorization: Basic dXNlcjpzZWNyZXRwYXNz\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGXSECRETKEYDATA123456\n-----END PGP PRIVATE KEY BLOCK-----\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAA\nTRUNCATED_KEY_BODY_SECRET\n",
+        );
+        let out = redact_text(sample);
+        for leaked in [
+            "ssword99",
+            "pg_secret_123",
+            "redis_secret_tok",
+            "mongoPass99",
+            "rabbitSecret",
+            "sftpPass99",
+            "tok_only_secret",
+            "dXNlcjpzZWNyZXRwYXNz",
+            "lQOYBGXSECRETKEYDATA123456",
+            "TRUNCATED_KEY_BODY_SECRET",
+        ] {
+            assert!(!out.contains(leaked), "expected `{leaked}` redacted in:\n{out}");
+        }
+        assert!(out.contains("\"db_password\": \"[REDACTED_SECRET]\""));
+        assert!(out.contains("postgres://[REDACTED_SECRET]@db.internal:5432/app"));
+        assert!(out.contains("redis://[REDACTED_SECRET]@127.0.0.1:6379/0"));
+        assert!(out.contains("Authorization: Basic [REDACTED_SECRET]"));
+        assert_eq!(redact_text(&out), out, "redaction must be idempotent");
+    }
+
+    #[test]
+    fn estimate_tokens_cjk_not_underestimated() {
+        // 100 CJK chars must estimate >= 100 tokens (real BPE is 1.0-1.5 tok/char, never 0.67).
+        let cjk = "中".repeat(100);
+        let est = estimate_tokens(&cjk);
+        assert!(est >= 100, "expected >= 100 tokens for 100 CJK chars, got {est}");
+        assert_eq!(est, 125);
+        // Supplementary plane emoji should estimate >= 2 tokens per emoji.
+        assert!(estimate_tokens("📚📚📚") >= 6);
     }
 }

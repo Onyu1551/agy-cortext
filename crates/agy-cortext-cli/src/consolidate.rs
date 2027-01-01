@@ -3898,9 +3898,27 @@ fn run_single_scope_phase2(
     let started = Instant::now();
     let max_turns = (8 + prompt.unread_rollout_count.div_ceil(4) * 2).clamp(10, 20);
     let mut messages = vec![GatewayTurnMessage::User(prompt.initial_user)];
+    let (allowed_prefixes, read_only_files) = if scope_id == GLOBAL_SCOPE_ID {
+        (
+            vec!["global".to_string(), "extensions".to_string()],
+            vec![WORKSPACE_DIFF_FILENAME.to_string()],
+        )
+    } else {
+        (
+            vec![format!("projects/{scope_id}"), "extensions".to_string()],
+            vec![
+                "global/memory_summary.md".to_string(),
+                WORKSPACE_DIFF_FILENAME.to_string(),
+            ],
+        )
+    };
     let mut state = Phase2ToolState {
         paths,
-        backend: LocalMemoriesBackend::new(paths.root()),
+        backend: LocalMemoriesBackend::with_allowed_prefixes(
+            paths.root().to_path_buf(),
+            allowed_prefixes,
+            read_only_files,
+        ),
         target_scope: scope_id.to_string(),
         budgets,
         scopes_updated: BTreeSet::new(),
@@ -6340,7 +6358,8 @@ mod tests {
         let ts = now_rfc3339(ctx.now);
         let scope = "demo-repo__682b7cf6";
 
-        // Pick a conversation ID whose derived Base62 `-<hash4>` contains uppercase letters.
+        // Pick a conversation ID whose derived lowercase Base36 stem contains ASCII letters
+        // so we can seed a legacy mixed/uppercase `topic:*` row alongside the canonical lowercase key.
         let mut chosen = None;
         for idx in 0..100 {
             let cid = format!("conv-stage1-case-{idx}");
@@ -6360,12 +6379,12 @@ mod tests {
                 pinned: false,
             };
             let stem = rollout_summary_file_stem(&rec);
-            if stem.chars().any(|c| c.is_ascii_uppercase()) {
+            if stem.chars().any(|c| c.is_ascii_alphabetic()) {
                 chosen = Some((cid, stem));
                 break;
             }
         }
-        let (cid, stem) = chosen.expect("mixed-case Base62 stem");
+        let (cid, stem) = chosen.expect("alphabetic Base36 stem");
         db.upsert_stage1(&Stage1Row {
             conversation_id: cid.clone(),
             scope: scope.into(),
@@ -6382,11 +6401,11 @@ mod tests {
         })
         .unwrap();
 
-        // Seed both canonical lowercase (engram 3.9.0) AND legacy mixed-case topic:* usage rows.
+        // Seed both canonical lowercase (engram 3.9.0) AND legacy mixed/uppercase topic:* usage rows.
         let lower_tk = topic_key(scope, &stem);
         let legacy_mixed_tk = format!(
             "{CONSOLIDATED_TOPIC_PREFIX}{scope}/{}",
-            crate::repo_id::sanitize_topic_stem(&stem)
+            crate::repo_id::sanitize_topic_stem(&stem).to_ascii_uppercase()
         );
         assert!(legacy_mixed_tk.chars().any(|c| c.is_ascii_uppercase()));
         let t1 = now_rfc3339(ctx.now - chrono::Duration::hours(2));

@@ -2287,7 +2287,8 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z").unwrap().with_timezone(&Utc);
         let old_ts = now_rfc3339(now - chrono::Duration::days(45));
 
-        // Pick conversation IDs whose Base62 `-<hash4>` contains at least one uppercase letter.
+        // Pick conversation IDs whose derived lowercase Base36 stems contain ASCII letters
+        // so we can seed legacy mixed/uppercase `topic:*` rows alongside canonical lowercase keys.
         let mut mixed_ids = Vec::new();
         for idx in 0..100 {
             let cid = format!("conv-mixed-case-{idx}");
@@ -2306,14 +2307,14 @@ mod tests {
                 run_id: Some("r1".into()),
             };
             let stem = stage1_row_stem(&row, now);
-            if stem.chars().any(|c| c.is_ascii_uppercase()) {
+            if stem.chars().any(|c| c.is_ascii_alphabetic()) {
                 mixed_ids.push((row, stem));
                 if mixed_ids.len() == 4 {
                     break;
                 }
             }
         }
-        assert_eq!(mixed_ids.len(), 4, "expected 4 mixed-case Base62 stems");
+        assert_eq!(mixed_ids.len(), 4, "expected 4 alphabetic Base36 stems");
         for (row, _) in &mixed_ids {
             db.upsert_stage1(row).unwrap();
         }
@@ -2322,13 +2323,13 @@ mod tests {
         let (hot_legacy_row, hot_legacy_stem) = &mixed_ids[2];
         let (cold_row, _) = &mixed_ids[3];
 
-        // 1) Pinned topic stored lowercased by real engram 3.9.0 protects mixed-case stem.
+        // 1) Pinned topic stored lowercased by real engram 3.9.0 protects stem.
         let pinned = HashSet::from([format!(
             "consolidated/demo-repo__682b7cf6/{}",
             crate::repo_id::sanitize_topic_stem(pin_stem).to_ascii_lowercase()
         )]);
 
-        // 2) Lowercased `topic:` heat from hooks protects mixed-case stem.
+        // 2) Lowercased `topic:` heat from hooks protects stem.
         let hot_lower_key = format!(
             "topic:consolidated/demo-repo__682b7cf6/{}",
             crate::repo_id::sanitize_topic_stem(hot_lower_stem).to_ascii_lowercase()
@@ -2336,10 +2337,10 @@ mod tests {
         db.record_usage(&hot_lower_key, "topic", Some("demo-repo__682b7cf6"), now - chrono::Duration::days(1))
             .unwrap();
 
-        // 3) Legacy mixed-case `topic:` row directly in SQLite ALSO protects mixed-case stem.
+        // 3) Legacy mixed/uppercase `topic:` row directly in SQLite ALSO protects stem.
         let hot_legacy_mixed_key = format!(
             "topic:consolidated/demo-repo__682b7cf6/{}",
-            crate::repo_id::sanitize_topic_stem(hot_legacy_stem)
+            crate::repo_id::sanitize_topic_stem(hot_legacy_stem).to_ascii_uppercase()
         );
         assert!(hot_legacy_mixed_key.chars().any(|c| c.is_ascii_uppercase()));
         let recent_ts = now_rfc3339(now - chrono::Duration::days(1));

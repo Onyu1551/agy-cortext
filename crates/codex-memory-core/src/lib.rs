@@ -62,8 +62,72 @@ pub use workspace::{
     ChangeStatus, DEFAULT_GITIGNORE_ENTRIES, SummarySnapshots, WORKSPACE_DIFF_FILENAME,
     WORKSPACE_DIFF_MAX_BYTES, WorkspaceChange, WorkspaceDiff, commit_baseline,
     compute_workspace_diff, current_head_sha, ensure_default_gitignore, ensure_git_repo,
-    generate_workspace_diff, has_workspace_changes, remove_memory_symlinks, remove_workspace_diff,
-    render_workspace_diff_file, reset_git_repository, restore_git_baseline,
-    restore_summary_snapshots, snapshot_summary_files, validate_consolidation_workspace_strict,
+    generate_workspace_diff, has_actionable_git_status_readonly, has_workspace_changes,
+    remove_memory_symlinks, remove_workspace_diff, render_workspace_diff_file,
+    reset_git_repository, restore_git_baseline, restore_summary_snapshots,
+    snapshot_summary_files, validate_consolidation_workspace_strict,
 };
 pub use workspace_lock::MemoryWorkspaceLock;
+
+/// Strips trailing path separators (and trailing `.` components) while preserving
+/// filesystem roots (`/` or `C:\`) so `fs::symlink_metadata` inspects a symlink itself
+/// rather than following it.
+pub(crate) fn strip_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
+    path.components().collect()
+}
+
+/// Returns `true` if `name` matches a Windows reserved DOS device basename
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively,
+/// with or without extensions or trailing dots/spaces.
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Returns a backtick fence string strictly longer than any backtick run in `content`
+/// (minimum 3 backticks) so embedded fenced code blocks cannot break out of Markdown fences.
+pub(crate) fn markdown_fence_for(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for byte in content.bytes() {
+        if byte == b'`' {
+            current_run += 1;
+            if current_run > max_run {
+                max_run = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}

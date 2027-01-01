@@ -25,8 +25,7 @@ const MEMORY_SUMMARY_FILENAME: &str = "memory_summary.md";
 const STATE_DB_FILENAME: &str = "state.db";
 const STAGING_SUBDIR: &str = ".staging";
 const ROLLOUT_SLUG_MAX_LEN: usize = 60;
-const SHORT_HASH_ALPHABET: &[u8; 62] =
-    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const SHORT_HASH_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const TRUNCATION_NOTICE: &str = "\n[... truncated to fit budget ...]\n";
 const GLOBAL_SIGNAL_TRUNCATION_NOTICE: &str = "\n[... truncated ...]\n";
 
@@ -41,7 +40,7 @@ pub const DEFAULT_GLOBAL_SIGNAL_MAX_BYTES: usize = 2_048;
 pub const DEFAULT_GLOBAL_STANDALONE_ROLLOUT_MAX_BYTES: usize = 4_096;
 
 static CITED_ROLLOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"rollout_summaries/([^\s/\\`'"()\[\]{}<>,:;#!?。，、（）【】；：！？「」『』《》“”‘’]+)"#)
+    Regex::new(r#"rollout_summaries[/\\]([A-Za-z0-9._-]+\.md)"#)
         .expect("valid cited rollout filename regex")
 });
 
@@ -54,7 +53,7 @@ pub const REQUIRED_SUMMARY_HEADINGS: &[&str] = &[
 ];
 
 /// Logical memory layer inside `~/.agy-cortext/`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MemoryScope {
     Global,
     Project(String),
@@ -117,32 +116,101 @@ impl MemoryPaths {
     /// Ensures the top-level `~/.agy-cortext/` directory structure and default `.gitignore`
     /// exist, rejecting a symlinked root and scrubbing stray symlinks inside the tree.
     pub fn ensure_root_layout(&self) -> Result<(), CoreError> {
-        fs::create_dir_all(&self.root).map_err(|e| CoreError::io(&self.root, e))?;
-        let meta = fs::symlink_metadata(&self.root).map_err(|e| CoreError::io(&self.root, e))?;
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::InvalidPath(format!(
-                "memory root cannot be a symbolic link: {}",
-                self.root.display()
-            )));
-        }
+        let clean_root = crate::strip_trailing_separators(&self.root);
+        ensure_root_dir_non_symlink(&clean_root)?;
 
-        remove_memory_symlinks(&self.root)?;
+        remove_memory_symlinks(&clean_root)?;
         self.ensure_scope_layout(&MemoryScope::Global)?;
-        let projects_dir = self.projects_dir();
-        fs::create_dir_all(&projects_dir).map_err(|e| CoreError::io(&projects_dir, e))?;
+        ensure_child_dir_non_symlink(&clean_root.join("projects"))?;
 
-        ensure_default_gitignore(&self.root)?;
+        ensure_default_gitignore(&clean_root)?;
 
         Ok(())
     }
 
     /// Ensures a specific scope directory (`global/` or `projects/<repo_id>/`) and its
-    /// `rollout_summaries/` subdirectory exist.
+    /// `rollout_summaries/` subdirectory exist, rejecting any symlinked directory component.
     pub fn ensure_scope_layout(&self, scope: &MemoryScope) -> Result<(), CoreError> {
-        let summaries = self.rollout_summaries_dir(scope);
-        fs::create_dir_all(&summaries).map_err(|e| CoreError::io(&summaries, e))?;
+        let clean_root = crate::strip_trailing_separators(&self.root);
+        ensure_root_dir_non_symlink(&clean_root)?;
+
+        let mut cur = clean_root;
+        match scope {
+            MemoryScope::Global => {
+                cur.push("global");
+                ensure_child_dir_non_symlink(&cur)?;
+            }
+            MemoryScope::Project(repo_id) => {
+                cur.push("projects");
+                ensure_child_dir_non_symlink(&cur)?;
+                cur.push(sanitize_repo_segment(repo_id));
+                ensure_child_dir_non_symlink(&cur)?;
+            }
+        }
+        cur.push(ROLLOUT_SUMMARIES_SUBDIR);
+        ensure_child_dir_non_symlink(&cur)?;
         Ok(())
     }
+}
+
+fn ensure_root_dir_non_symlink(path: &Path) -> Result<(), CoreError> {
+    let mut meta = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(CoreError::io(path, err)),
+    };
+    if meta.is_none() {
+        if let Err(err) = fs::create_dir_all(path)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(CoreError::io(path, err));
+        }
+        meta = Some(fs::symlink_metadata(path).map_err(|e| CoreError::io(path, e))?);
+    }
+    let meta = meta.expect("metadata checked");
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory root cannot be a symbolic link: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory root must be a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_child_dir_non_symlink(path: &Path) -> Result<(), CoreError> {
+    let mut meta = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(CoreError::io(path, err)),
+    };
+    if meta.is_none() {
+        if let Err(err) = fs::create_dir(path)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(CoreError::io(path, err));
+        }
+        meta = Some(fs::symlink_metadata(path).map_err(|e| CoreError::io(path, e))?);
+    }
+    let meta = meta.expect("metadata checked");
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory directory cannot be a symbolic link: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory path must be a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Computes a deterministic, filesystem-safe rollout summary filename stem (without `.md`).
@@ -176,11 +244,37 @@ pub fn rollout_summary_file_stem(record: &Stage1Record) -> String {
 }
 
 /// Deletes legacy V1 files (`raw_memories.md`, `MEMORY.md`) under `<scope_root>` if present;
-/// returns `Ok(true)` if at least one obsolete file was removed.
+/// returns `Ok(true)` if at least one obsolete file was removed. Refuses symlinked `scope_root`
+/// or symlinked targets.
 pub fn remove_obsolete_v1_files(scope_root: &Path) -> Result<bool, CoreError> {
+    let clean_scope = crate::strip_trailing_separators(scope_root);
+    match fs::symlink_metadata(&clean_scope) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to clean V1 files inside symlinked scope directory: {}",
+                clean_scope.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::io(&clean_scope, err)),
+    }
     let mut removed = false;
     for name in [RAW_MEMORIES_FILENAME, LEGACY_MEMORY_HANDBOOK_FILENAME] {
-        let path = scope_root.join(name);
+        let path = clean_scope.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CoreError::InvalidPath(format!(
+                    "refusing to remove symlinked V1 file: {}",
+                    path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CoreError::io(&path, err)),
+        }
         match fs::remove_file(&path) {
             Ok(()) => removed = true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -356,7 +450,7 @@ fn extract_explicit_scope_prefix(summary_md: &str, match_start: usize) -> Option
     let before = &summary_md[..match_start];
     let mut prefix_start = 0usize;
     for (idx, ch) in before.char_indices().rev() {
-        if is_citation_prefix_delimiter(ch) {
+        if !is_citation_path_char(ch) {
             prefix_start = idx + ch.len_utf8();
             break;
         }
@@ -388,48 +482,8 @@ fn extract_explicit_scope_prefix(summary_md: &str, match_start: usize) -> Option
     Some(normalized.to_string())
 }
 
-fn is_citation_prefix_delimiter(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '`' | '\''
-                | '"'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | ','
-                | ';'
-                | ':'
-                | '#'
-                | '!'
-                | '?'
-                | '。'
-                | '，'
-                | '、'
-                | '（'
-                | '）'
-                | '【'
-                | '】'
-                | '；'
-                | '：'
-                | '！'
-                | '？'
-                | '「'
-                | '」'
-                | '『'
-                | '』'
-                | '《'
-                | '》'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-        )
+fn is_citation_path_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '\\' | '_' | '-' | '.')
 }
 
 fn prev_utf8_boundary(s: &str, max_bytes: usize) -> usize {
@@ -456,13 +510,16 @@ fn next_utf8_boundary(s: &str, min_bytes: usize) -> usize {
 
 /// Writes canonical rollout summary files under `<scope_root>/rollout_summaries/` for the
 /// retained records and prunes any stale `.md` files not in the retained set.
+/// Rejects symlinked `scope_root`, `rollout_summaries/`, or target rollout files.
 pub fn sync_rollout_summaries(
     scope_root: &Path,
     records: &[Stage1Record],
     max_records: usize,
 ) -> Result<Vec<PathBuf>, CoreError> {
-    let summaries_dir = scope_root.join(ROLLOUT_SUMMARIES_SUBDIR);
-    fs::create_dir_all(&summaries_dir).map_err(|e| CoreError::io(&summaries_dir, e))?;
+    let clean_scope = crate::strip_trailing_separators(scope_root);
+    ensure_root_dir_non_symlink(&clean_scope)?;
+    let summaries_dir = clean_scope.join(ROLLOUT_SUMMARIES_SUBDIR);
+    ensure_child_dir_non_symlink(&summaries_dir)?;
 
     let retained = &records[..records.len().min(max_records)];
     let keep: HashSet<String> = retained.iter().map(rollout_summary_file_stem).collect();
@@ -473,6 +530,14 @@ pub fn sync_rollout_summaries(
     for memory in retained {
         let stem = rollout_summary_file_stem(memory);
         let path = summaries_dir.join(format!("{stem}.md"));
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to write rollout summary through symlink: {}",
+                path.display()
+            )));
+        }
         let body = render_rollout_summary(memory);
         fs::write(&path, body).map_err(|e| CoreError::io(&path, e))?;
         written.push(path);
@@ -481,10 +546,72 @@ pub fn sync_rollout_summaries(
     Ok(written)
 }
 
-/// Truncates a `memory_summary.md` string to fit strictly within both `max_tokens` and
-/// `max_chars` while always preserving the leading `v1` schema header line.
+#[derive(Default, Clone, Copy)]
+struct BudgetCounters {
+    bytes: usize,
+    chars: usize,
+    ascii: usize,
+    bmp_non_ascii: usize,
+    supp_non_ascii: usize,
+}
+
+impl BudgetCounters {
+    fn from_str(s: &str) -> Self {
+        let mut c = Self::default();
+        c.add_str(s);
+        c
+    }
+
+    fn add_char(&mut self, ch: char) {
+        self.bytes += ch.len_utf8();
+        self.chars += 1;
+        if ch.is_ascii() {
+            self.ascii += 1;
+        } else if (ch as u32) <= 0xFFFF {
+            self.bmp_non_ascii += 1;
+        } else {
+            self.supp_non_ascii += 1;
+        }
+    }
+
+    fn add_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.add_char(ch);
+        }
+    }
+
+    fn combined(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            chars: self.chars + other.chars,
+            ascii: self.ascii + other.ascii,
+            bmp_non_ascii: self.bmp_non_ascii + other.bmp_non_ascii,
+            supp_non_ascii: self.supp_non_ascii + other.supp_non_ascii,
+        }
+    }
+
+    fn tokens(self) -> usize {
+        if self.chars == 0 {
+            return 0;
+        }
+        let ascii_tokens = self.ascii.div_ceil(4);
+        let bmp_tokens = self.bmp_non_ascii.saturating_mul(5).div_ceil(4);
+        let supp_tokens = self.supp_non_ascii.saturating_mul(2);
+        (ascii_tokens + bmp_tokens + supp_tokens).max(1)
+    }
+
+    fn fits(self, max_tokens: usize, max_chars: usize, max_bytes: usize) -> bool {
+        self.bytes <= max_bytes && self.chars <= max_chars && self.tokens() <= max_tokens
+    }
+}
+
+/// Truncates a `memory_summary.md` string in O(N) time to fit strictly within `max_tokens`,
+/// `max_chars`, and `< CODEX_V2_SUMMARY_MAX_BYTES` (10,000 UTF-8 bytes) while preserving
+/// the leading `v1` schema header line.
 pub fn truncate_memory_summary(summary: &str, max_tokens: usize, max_chars: usize) -> String {
-    if summary.chars().count() <= max_chars && estimate_tokens(summary) <= max_tokens {
+    let max_bytes = CODEX_V2_SUMMARY_MAX_BYTES - 1;
+    let initial = BudgetCounters::from_str(summary);
+    if initial.fits(max_tokens, max_chars, max_bytes) {
         return summary.to_string();
     }
 
@@ -496,11 +623,10 @@ pub fn truncate_memory_summary(summary: &str, max_tokens: usize, max_chars: usiz
     };
 
     let prefix = if has_v1_header { "v1\n" } else { "" };
-    let notice = TRUNCATION_NOTICE;
-    let prefix_chars = prefix.chars().count();
-    let notice_chars = notice.chars().count();
+    let prefix_c = BudgetCounters::from_str(prefix);
+    let notice_c = BudgetCounters::from_str(TRUNCATION_NOTICE);
 
-    if max_chars <= prefix_chars || max_tokens == 0 {
+    if max_chars <= prefix_c.chars || max_tokens == 0 || max_bytes < prefix_c.bytes {
         return if has_v1_header {
             "v1".chars().take(max_chars).collect()
         } else {
@@ -508,34 +634,39 @@ pub fn truncate_memory_summary(summary: &str, max_tokens: usize, max_chars: usiz
         };
     }
 
-    // Reserve space for the notice when there is room; otherwise do hard char truncation.
-    let use_notice = max_chars > prefix_chars + notice_chars + 8
-        && estimate_tokens(&format!("{prefix}{notice}")) < max_tokens;
-    let suffix = if use_notice { notice } else { "" };
+    let use_notice = max_chars > prefix_c.chars + notice_c.chars + 8
+        && prefix_c.combined(notice_c).fits(
+            max_tokens.saturating_sub(1),
+            max_chars,
+            max_bytes,
+        );
+    let suffix = if use_notice { TRUNCATION_NOTICE } else { "" };
+    let suffix_c = if use_notice {
+        notice_c
+    } else {
+        BudgetCounters::default()
+    };
 
-    // First try line-aligned accumulation for clean Markdown truncation.
-    let mut best = String::from(prefix);
+    let mut best = String::with_capacity(summary.len().min(max_bytes));
+    best.push_str(prefix);
+    let mut cur_c = prefix_c;
+
     for line in body.split_inclusive('\n') {
-        let mut candidate = best.clone();
-        candidate.push_str(line);
-        let with_suffix = format!("{candidate}{suffix}");
-        if with_suffix.chars().count() <= max_chars && estimate_tokens(&with_suffix) <= max_tokens {
-            best = candidate;
+        let line_c = BudgetCounters::from_str(line);
+        let next_c = cur_c.combined(line_c);
+        if next_c.combined(suffix_c).fits(max_tokens, max_chars, max_bytes) {
+            best.push_str(line);
+            cur_c = next_c;
         } else {
-            // If even the first body line didn't fit whole, fall back to char-level fitting
-            // for remaining space on the current line.
-            let remaining_chars = max_chars.saturating_sub(best.chars().count() + suffix.chars().count());
-            if remaining_chars > 0 {
-                let mut partial = String::new();
-                for ch in line.chars().take(remaining_chars) {
-                    partial.push(ch);
-                    let probe = format!("{best}{partial}{suffix}");
-                    if probe.chars().count() > max_chars || estimate_tokens(&probe) > max_tokens {
-                        partial.pop();
-                        break;
-                    }
+            for ch in line.chars() {
+                let mut probe = cur_c;
+                probe.add_char(ch);
+                if probe.combined(suffix_c).fits(max_tokens, max_chars, max_bytes) {
+                    best.push(ch);
+                    cur_c = probe;
+                } else {
+                    break;
                 }
-                best.push_str(&partial);
             }
             break;
         }
@@ -548,9 +679,10 @@ pub fn truncate_memory_summary(summary: &str, max_tokens: usize, max_chars: usiz
         trimmed.to_string()
     };
     if !suffix.is_empty() {
-        let probe = format!("{final_out}{suffix}");
-        if probe.chars().count() <= max_chars && estimate_tokens(&probe) <= max_tokens {
-            final_out = probe;
+        let mut probe_c = BudgetCounters::from_str(&final_out);
+        probe_c.add_str(suffix);
+        if probe_c.fits(max_tokens, max_chars, max_bytes) {
+            final_out.push_str(suffix);
         }
     }
     final_out
@@ -631,6 +763,10 @@ fn prune_stale_rollout_summaries(dir_path: &Path, keep: &HashSet<String>) -> Res
     for entry in entries {
         let entry = entry.map_err(|e| CoreError::io(dir_path, e))?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -651,7 +787,7 @@ fn prune_stale_rollout_summaries(dir_path: &Path, keep: &HashSet<String>) -> Res
 fn short_thread_hash(thread_id: &str) -> String {
     let digest = Sha256::digest(thread_id.as_bytes());
     let mut val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    let mut chars = ['0'; 4];
+    let mut chars = ['0'; 5];
     let base = SHORT_HASH_ALPHABET.len() as u32;
     for ch in chars.iter_mut().rev() {
         *ch = SHORT_HASH_ALPHABET[(val % base) as usize] as char;
@@ -697,10 +833,15 @@ fn sanitize_repo_segment(repo_id: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || crate::is_windows_reserved_name(trimmed)
+    {
         "unknown".to_string()
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
@@ -992,5 +1133,122 @@ Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summar
                 "2026-05-10_cjk_adjacent.md".to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn truncate_memory_summary_enforces_max_bytes_limit() {
+        // 3,500 CJK chars = 10,500 UTF-8 bytes > CODEX_V2_SUMMARY_MAX_BYTES (10,000),
+        // even when max_chars and max_tokens are very large.
+        let big_cjk = format!("v1\n\n## User Profile\n{}\n", "中".repeat(3_500));
+        assert!(big_cjk.len() > CODEX_V2_SUMMARY_MAX_BYTES);
+
+        let truncated = truncate_memory_summary(&big_cjk, 10_000, 10_000);
+        assert!(
+            truncated.len() < CODEX_V2_SUMMARY_MAX_BYTES,
+            "truncated summary must be strictly < {} bytes, got {}",
+            CODEX_V2_SUMMARY_MAX_BYTES,
+            truncated.len()
+        );
+        assert!(validate_memory_summary(&truncated).is_ok());
+
+        // Rollout stem hash must be 5 lowercase base36 chars (case-insensitive FS safe).
+        let rec = sample_record("thread-base36-check", Some("slug"));
+        let stem = rollout_summary_file_stem(&rec);
+        let hash = stem.rsplit('-').next().unwrap();
+        assert_eq!(hash.len(), 5, "expected 5-char base36 hash in {stem}");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()),
+            "expected lowercase base36 hash, got {hash}"
+        );
+    }
+
+    #[test]
+    fn citation_parser_catches_bold_local_missing_and_windows_slash() {
+        let md = "\
+- **global/rollout_summaries/missing_bold.md**
+- See global\\rollout_summaries\\win_slash.md
+- See projects\\demo__1234\\rollout_summaries\\proj_win.md
+- 参见global/rollout_summaries/cjk_prefixed.md。
+";
+        let global_cited = extract_local_cited_rollout_filenames(md, "global");
+        assert!(
+            global_cited.contains("missing_bold.md"),
+            "bold global citation missed: {global_cited:?}"
+        );
+        assert!(
+            global_cited.contains("win_slash.md"),
+            "windows backslash global citation missed: {global_cited:?}"
+        );
+        assert!(
+            global_cited.contains("cjk_prefixed.md"),
+            "cjk-prefixed global citation missed: {global_cited:?}"
+        );
+        assert!(!global_cited.contains("proj_win.md"));
+
+        let proj_cited = extract_local_cited_rollout_filenames(md, "projects/demo__1234");
+        assert!(
+            proj_cited.contains("proj_win.md"),
+            "windows backslash project citation missed: {proj_cited:?}"
+        );
+        assert!(!proj_cited.contains("missing_bold.md"));
+    }
+
+    #[test]
+    fn sanitize_repo_segment_strips_dots_and_blocks_reserved() {
+        assert_eq!(sanitize_repo_segment(".hidden"), "hidden");
+        assert_eq!(sanitize_repo_segment("...trailing..."), "trailing");
+        assert_eq!(sanitize_repo_segment("..."), "unknown");
+        for reserved in ["CON", "con", "PRN", "aux.txt", "NUL", "COM1", "com9.md", "LPT1", "lpt9"] {
+            assert_eq!(
+                sanitize_repo_segment(reserved),
+                "unknown",
+                "expected reserved name {reserved:?} to sanitize to unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_symlink_guards_reject_symlinked_scope_and_summaries_dir() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mem");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let link_dir = |target: &Path, link: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, link).unwrap();
+            #[cfg(windows)]
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                let link_win = link.to_string_lossy().replace('/', "\\");
+                let target_win = target.to_string_lossy().replace('/', "\\");
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link_win, &target_win])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("mklink /J fallback");
+                assert!(status.success(), "mklink /J failed");
+            }
+        };
+
+        // Symlinked `global` rejected by `ensure_scope_layout`.
+        link_dir(&outside, &root.join("global"));
+        let paths = MemoryPaths::new(&root);
+        assert!(matches!(
+            paths.ensure_scope_layout(&MemoryScope::Global),
+            Err(CoreError::InvalidPath(_))
+        ));
+
+        // Symlinked `rollout_summaries` rejected by `sync_rollout_summaries`.
+        let real_scope = root.join("projects/real__12345678");
+        fs::create_dir_all(&real_scope).unwrap();
+        link_dir(&outside, &real_scope.join("rollout_summaries"));
+        let rec = sample_record("conv-sym", Some("s"));
+        assert!(matches!(
+            sync_rollout_summaries(&real_scope, &[rec], 10),
+            Err(CoreError::InvalidPath(_))
+        ));
     }
 }

@@ -43,24 +43,37 @@ impl ScopedPhase2Output {
         let parsed: Self = if trimmed.starts_with('{') {
             match parse_scoped_json_str(trimmed) {
                 Ok(parsed) => parsed,
-                Err(direct_err) => {
-                    if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
-                        parsed
-                    } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                Err(direct_err) => match try_parse_from_code_fences(trimmed) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) | Err(_) => {
+                        if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                            parsed
+                        } else {
+                            return Err(direct_err);
+                        }
+                    }
+                },
+            }
+        } else {
+            match try_parse_from_code_fences(trimmed) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => {
+                    if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
                         parsed
                     } else {
-                        return Err(direct_err);
+                        return Err(CoreError::Validation(
+                            "could not find a valid ScopedPhase2Output JSON object".to_string(),
+                        ));
+                    }
+                }
+                Err(fence_err) => {
+                    if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                        parsed
+                    } else {
+                        return Err(fence_err);
                     }
                 }
             }
-        } else if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
-            parsed
-        } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
-            parsed
-        } else {
-            return Err(CoreError::Validation(
-                "could not find a valid ScopedPhase2Output JSON object".to_string(),
-            ));
         };
 
         Ok(parsed.redacted())
@@ -118,38 +131,91 @@ fn parse_scoped_json_str(text: &str) -> Result<ScopedPhase2Output, CoreError> {
             "JSON object contains no ScopedPhase2Output fields".to_string(),
         ));
     }
+    let no_changes = match obj.get("no_changes") {
+        Some(Value::Bool(b)) => *b,
+        None => false,
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "scoped phase2 output field `no_changes` must be a boolean".to_string(),
+            ));
+        }
+    };
+    if !no_changes {
+        match obj.get("memory_summary") {
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err(CoreError::Validation(
+                    "scoped phase2 output field `memory_summary` must be a JSON string".to_string(),
+                ));
+            }
+            None => {
+                return Err(CoreError::Validation(
+                    "scoped phase2 output with no_changes=false requires string field `memory_summary`"
+                        .to_string(),
+                ));
+            }
+        }
+    }
     Ok(serde_json::from_value(value)?)
 }
 
 fn try_parse_from_code_fences(text: &str) -> Result<Option<ScopedPhase2Output>, CoreError> {
     let mut pos = 0usize;
+    let mut first_err: Option<CoreError> = None;
     while let Some(rel_open) = text[pos..].find("```") {
         let open_idx = pos + rel_open;
         let after_ticks = open_idx + 3;
         let (lang, body_start) = match text[after_ticks..].find('\n') {
-            Some(nl) => (text[after_ticks..after_ticks + nl].trim(), after_ticks + nl + 1),
+            Some(nl) => (
+                text[after_ticks..after_ticks + nl].trim(),
+                after_ticks + nl + 1,
+            ),
             None => break,
         };
+        let (fence_body, next_pos) = match text[body_start..].find("```") {
+            Some(rel_close) => (&text[body_start..body_start + rel_close], body_start + rel_close + 3),
+            None => (&text[body_start..], text.len()),
+        };
         let is_json_fence = lang.is_empty() || lang.eq_ignore_ascii_case("json");
-        let after_ws = body_start
-            + text[body_start..]
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(text.len() - body_start);
+        let trimmed_body = fence_body.trim();
 
-        if is_json_fence && text[after_ws..].starts_with('{') {
-            let Some(obj_end) = find_balanced_object_end(text, after_ws) else {
-                return Err(CoreError::Validation(
-                    "unclosed JSON object in markdown code fence".to_string(),
-                ));
-            };
-            let candidate = &text[after_ws..=obj_end];
-            return Ok(Some(parse_scoped_json_str(candidate)?));
+        if is_json_fence && !trimmed_body.is_empty() {
+            if trimmed_body.starts_with('{') {
+                match find_balanced_object_end(trimmed_body, 0) {
+                    Some(obj_end) => match parse_scoped_json_str(&trimmed_body[..=obj_end]) {
+                        Ok(parsed) => return Ok(Some(parsed)),
+                        Err(err) => {
+                            if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                                return Ok(Some(parsed));
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    },
+                    None => {
+                        if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                            return Ok(Some(parsed));
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(CoreError::Validation(
+                                "unclosed JSON object in markdown code fence".to_string(),
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                return Ok(Some(parsed));
+            }
         }
 
-        let Some(rel_close) = text[body_start..].find("```") else {
+        if next_pos <= pos {
             break;
-        };
-        pos = body_start + rel_close + 3;
+        }
+        pos = next_pos;
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(None)
 }
@@ -172,14 +238,10 @@ fn try_parse_balanced_object_from_prose(text: &str) -> Option<ScopedPhase2Output
         match find_balanced_object_end(text, idx) {
             Some(end) => {
                 let candidate = &text[idx..=end];
-                if let Ok(value) = serde_json::from_str::<Value>(candidate)
-                    && let Some(obj) = value.as_object()
-                    && KNOWN_OUTPUT_KEYS.iter().any(|k| obj.contains_key(*k))
-                    && let Ok(parsed) = serde_json::from_value::<ScopedPhase2Output>(value)
-                {
+                if let Ok(parsed) = parse_scoped_json_str(candidate) {
                     return Some(parsed);
                 }
-                idx = end + 1;
+                idx += 1;
             }
             None => {
                 if starts_with_known_json_key(&text[idx..]) {
@@ -266,5 +328,30 @@ Done."#;
         );
         assert!(schema["properties"].get("memory_patches").is_none());
         assert!(schema["properties"].get("memory_full_replacement").is_none());
+    }
+
+    #[test]
+    fn lenient_parse_skips_invalid_outer_braces_and_bad_fence() {
+        // Invalid outer braces wrapping valid inner JSON.
+        let nested = r#"{note {"memory_summary":"v1","no_changes":false,"superseded_topics":[]} tail}"#;
+        let out = ScopedPhase2Output::parse_lenient(nested)
+            .expect("should scan inside invalid outer braces");
+        assert_eq!(out.memory_summary, "v1");
+
+        // Bad first fence followed by valid second fence.
+        let two_fences = "```json\n{ broken\n```\n```json\n{\"memory_summary\":\"v1 ok\",\"no_changes\":false,\"superseded_topics\":[]}\n```";
+        let out2 = ScopedPhase2Output::parse_lenient(two_fences)
+            .expect("should continue past bad fence");
+        assert_eq!(out2.memory_summary, "v1 ok");
+
+        // Bad fence followed by valid prose JSON.
+        let bad_fence_prose = "```json\n{\"other\":1}\n```\n{\"memory_summary\":\"v1 prose\",\"no_changes\":true,\"superseded_topics\":[]}";
+        let out3 = ScopedPhase2Output::parse_lenient(bad_fence_prose)
+            .expect("should fall back to prose after bad fence");
+        assert_eq!(out3.memory_summary, "v1 prose");
+
+        // When no_changes is false, missing or non-string memory_summary must be rejected.
+        assert!(ScopedPhase2Output::parse_lenient(r#"{"no_changes":false,"superseded_topics":[]}"#).is_err());
+        assert!(ScopedPhase2Output::parse_lenient(r#"{"memory_summary":null,"no_changes":false}"#).is_err());
     }
 }

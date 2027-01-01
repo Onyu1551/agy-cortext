@@ -121,7 +121,8 @@ pub fn format_extensions_prompt_block(extensions: &[ExtensionInfo]) -> Option<St
         let _ = writeln!(out, "#### Extension: `{}` (`extensions/{}/instructions.md`)", ext.name, ext.name);
         let instr = ext.instructions.trim();
         if !instr.is_empty() {
-            let _ = writeln!(out, "```markdown\n{instr}\n```");
+            let fence = crate::markdown_fence_for(instr);
+            let _ = writeln!(out, "{fence}markdown\n{instr}\n{fence}");
         }
         if !ext.notes.is_empty() {
             let _ = writeln!(out, "- Notes:");
@@ -203,13 +204,33 @@ pub fn render_phase2_consolidation_with_extensions(
     )
 }
 
+/// Single-pass placeholder expander for `{{ key }}` tokens.
+/// Substituted values are written directly to the output buffer and never re-scanned,
+/// preventing double interpolation when transcripts contain literal `{{ ... }}` sequences.
 fn render_placeholders(template: &str, vars: &[(&str, &str)]) -> String {
-    let mut rendered = template.to_string();
-    for (key, value) in vars {
-        let token = format!("{{{{ {key} }}}}");
-        rendered = rendered.replace(&token, value);
+    let mut out = String::with_capacity(template.len());
+    let mut cursor = 0usize;
+    while let Some(rel_open) = template[cursor..].find("{{") {
+        let open = cursor + rel_open;
+        out.push_str(&template[cursor..open]);
+        let after_open = open + 2;
+        if let Some(rel_close) = template[after_open..].find("}}") {
+            let close = after_open + rel_close;
+            let inner = &template[after_open..close];
+            if !inner.contains("{{")
+                && let Some(key) = inner.strip_prefix(' ').and_then(|s| s.strip_suffix(' '))
+                && let Some((_, value)) = vars.iter().find(|(k, _)| *k == key)
+            {
+                out.push_str(value);
+                cursor = close + 2;
+                continue;
+            }
+        }
+        out.push_str("{{");
+        cursor = after_open;
     }
-    rendered
+    out.push_str(&template[cursor..]);
+    out
 }
 
 /// Truncates large text while preserving both head (40%) and tail (60%) context on
@@ -398,5 +419,40 @@ mod tests {
         assert!(block.contains("extensions/ad_hoc/instructions.md"));
         assert!(block.contains("# Custom Ad-Hoc"));
         assert!(block.contains("extensions/ad_hoc/notes/2026-12-25T00-00-00-n.md"));
+    }
+
+    #[test]
+    fn render_placeholders_single_pass_no_double_interpolation() {
+        let rendered = render_phase1_input(&Phase1InputParams {
+            rollout_path: Path::new("/tmp/transcript.jsonl"),
+            rollout_cwd: Path::new("/workspace/demo"),
+            repo_id: "demo__1234abcd",
+            rollout_git_branch: Some("main"),
+            rollout_contents: "User asked about literal {{ engram_observations_block }} and {{ repo_id }}",
+            engram_observations: Some("SECRET_OBSERVATION_MARKER"),
+            max_input_chars: None,
+        });
+        assert!(
+            rendered.contains("literal {{ engram_observations_block }} and {{ repo_id }}"),
+            "placeholder inside rollout_contents must not be double-interpolated:\n{rendered}"
+        );
+        // SECRET_OBSERVATION_MARKER must appear only ONCE (in the real engram block), never twice!
+        assert_eq!(
+            rendered.matches("SECRET_OBSERVATION_MARKER").count(),
+            1,
+            "engram_observations_block was double-interpolated:\n{rendered}"
+        );
+
+        // Dynamic fence length in format_extensions_prompt_block prevents fence breakout.
+        let block = format_extensions_prompt_block(&[ExtensionInfo {
+            name: "custom".into(),
+            dir: std::path::PathBuf::from("/tmp/extensions/custom"),
+            instructions_path: std::path::PathBuf::from("/tmp/extensions/custom/instructions.md"),
+            instructions: "Example:\n```sh\necho hi\n```\n".into(),
+            notes: Vec::new(),
+            resources: Vec::new(),
+        }])
+        .expect("block");
+        assert!(block.contains("````markdown\n"), "expected 4-backtick fence in:\n{block}");
     }
 }

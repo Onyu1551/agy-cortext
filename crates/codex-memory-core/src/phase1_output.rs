@@ -68,25 +68,38 @@ impl Phase1Output {
         let parsed = if trimmed.starts_with('{') {
             match parse_phase1_json_str(trimmed) {
                 Ok(parsed) => parsed,
-                Err(direct_err) => {
-                    if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
-                        parsed
-                    } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                Err(direct_err) => match try_parse_from_code_fences(trimmed) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) | Err(_) => {
+                        if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                            parsed
+                        } else {
+                            return Err(direct_err);
+                        }
+                    }
+                },
+            }
+        } else {
+            match try_parse_from_code_fences(trimmed) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => {
+                    if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
                         parsed
                     } else {
-                        return Err(direct_err);
+                        return Err(CoreError::Validation(
+                            "could not find a valid Phase 1 JSON object with string field `rollout_summary`"
+                                .to_string(),
+                        ));
+                    }
+                }
+                Err(fence_err) => {
+                    if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                        parsed
+                    } else {
+                        return Err(fence_err);
                     }
                 }
             }
-        } else if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
-            parsed
-        } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
-            parsed
-        } else {
-            return Err(CoreError::Validation(
-                "could not find a valid Phase 1 JSON object with string field `rollout_summary`"
-                    .to_string(),
-            ));
         };
 
         Ok(parsed.redacted())
@@ -163,7 +176,7 @@ pub fn phase1_output_schema() -> Value {
             "rollout_slug": { "type": ["string", "null"] },
             "global_raw_memory": { "type": ["string", "null"] }
         },
-        "required": ["rollout_summary", "rollout_slug"],
+        "required": ["rollout_summary", "rollout_slug", "global_raw_memory"],
         "additionalProperties": false
     })
 }
@@ -219,33 +232,47 @@ fn try_parse_from_code_fences(text: &str) -> Result<Option<Phase1Output>, CoreEr
             ),
             None => break,
         };
+        let (fence_body, next_pos) = match text[body_start..].find("```") {
+            Some(rel_close) => (&text[body_start..body_start + rel_close], body_start + rel_close + 3),
+            None => (&text[body_start..], text.len()),
+        };
         let is_json_fence = lang.is_empty() || lang.eq_ignore_ascii_case("json");
-        let after_ws = body_start
-            + text[body_start..]
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(text.len() - body_start);
+        let trimmed_body = fence_body.trim();
 
-        if is_json_fence && text[after_ws..].starts_with('{') {
-            let Some(obj_end) = find_balanced_object_end(text, after_ws) else {
-                return Err(CoreError::Validation(
-                    "unclosed JSON object in markdown code fence".to_string(),
-                ));
-            };
-            let candidate = &text[after_ws..=obj_end];
-            match parse_phase1_json_str(candidate) {
-                Ok(parsed) => return Ok(Some(parsed)),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+        if is_json_fence && !trimmed_body.is_empty() {
+            if trimmed_body.starts_with('{') {
+                match find_balanced_object_end(trimmed_body, 0) {
+                    Some(obj_end) => match parse_phase1_json_str(&trimmed_body[..=obj_end]) {
+                        Ok(parsed) => return Ok(Some(parsed)),
+                        Err(err) => {
+                            if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                                return Ok(Some(parsed));
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    },
+                    None => {
+                        if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                            return Ok(Some(parsed));
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(CoreError::Validation(
+                                "unclosed JSON object in markdown code fence".to_string(),
+                            ));
+                        }
                     }
                 }
+            } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed_body) {
+                return Ok(Some(parsed));
             }
         }
 
-        let Some(rel_close) = text[body_start..].find("```") else {
+        if next_pos <= pos {
             break;
-        };
-        pos = body_start + rel_close + 3;
+        }
+        pos = next_pos;
     }
     if let Some(err) = first_err {
         return Err(err);
@@ -267,7 +294,7 @@ fn try_parse_balanced_object_from_prose(text: &str) -> Option<Phase1Output> {
                 if let Ok(parsed) = parse_phase1_json_str(candidate) {
                     return Some(parsed);
                 }
-                idx = end + 1;
+                idx += 1;
             }
             None => {
                 if starts_with_phase1_key(&text[idx..]) {
@@ -493,8 +520,51 @@ mod tests {
         assert_eq!(schema["additionalProperties"], json!(false));
         assert_eq!(
             schema["required"],
-            json!(["rollout_summary", "rollout_slug"])
+            json!(["rollout_summary", "rollout_slug", "global_raw_memory"])
         );
         assert!(schema["properties"].get("raw_memory").is_none());
+    }
+
+    #[test]
+    fn phase1_schema_requires_all_properties() {
+        let schema = phase1_output_schema();
+        let props = schema["properties"].as_object().expect("properties object");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for key in props.keys() {
+            assert!(
+                required.contains(&key.as_str()),
+                "strict schema must include property `{key}` in required: {required:?}"
+            );
+        }
+        assert!(required.contains(&"global_raw_memory"));
+    }
+
+    #[test]
+    fn lenient_parse_skips_invalid_outer_braces_and_bad_fence() {
+        // Outer non-JSON braces wrap a valid inner JSON object.
+        let nested_braces =
+            r#"{wrapper note {"rollout_summary":"inner ok","rollout_slug":"inner-slug"} end}"#;
+        let out = Phase1Output::parse_lenient(nested_braces)
+            .expect("should scan inside invalid outer braces");
+        assert_eq!(out.rollout_summary, "inner ok");
+        assert_eq!(out.rollout_slug.as_deref(), Some("inner-slug"));
+
+        // First fence has broken/unclosed JSON; second fence has valid payload.
+        let two_fences = "```json\n{ broken\n```\n```json\n{\"rollout_summary\":\"second fence\",\"rollout_slug\":\"ok\"}\n```";
+        let out2 = Phase1Output::parse_lenient(two_fences)
+            .expect("should recover from bad first fence");
+        assert_eq!(out2.rollout_summary, "second fence");
+
+        // Bad first fence followed by valid prose JSON.
+        let bad_fence_then_prose =
+            "```json\n{\"other\":1}\n```\nResult: {\"rollout_summary\":\"from prose\",\"rollout_slug\":\"p\"}";
+        let out3 = Phase1Output::parse_lenient(bad_fence_then_prose)
+            .expect("should fall back to prose when fence has wrong JSON");
+        assert_eq!(out3.rollout_summary, "from prose");
     }
 }
