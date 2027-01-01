@@ -63,12 +63,15 @@ class AgyMemoryApp {
   private trackedLeaseRunId: string | null = null;
   private lastRunIdBeforeTrigger: string | null = null;
   private opsPollTimer: number | null = null;
+  private opsPollConsecutiveErrors = 0;
   private releasingLease = false;
   private listResponse: ListMemoriesResponse | null = null;
   private listLoading = false;
   private listError: string | null = null;
   private listRequestSeq = 0;
   private overviewRequestSeq = 0;
+  private handbooksRequestSeq = 0;
+  private drawerRequestSeq = 0;
   private userFiltered = false;
   private searchTimer: number | null = null;
   private selectedIds = new Set<number>();
@@ -117,9 +120,9 @@ class AgyMemoryApp {
   private gatewayProbe: GatewayProbeResult | null = null;
   private fetchingGatewayModels = false;
   private updateCheck: UpdateCheckResult | null = null;
-  private updateFeedback: { ok: boolean; target: 'agy_memory' | 'engram'; message: string } | null = null;
+  private updateFeedback: { ok: boolean; target: 'agy_cortext' | 'engram'; message: string } | null = null;
   private checkingUpdate = false;
-  private updatingTarget: 'agy_memory' | 'engram' | null = null;
+  private updatingTarget: 'agy_cortext' | 'engram' | null = null;
   private restartingServer = false;
 
   // DOM slots
@@ -215,14 +218,17 @@ class AgyMemoryApp {
     this.overviewTab = new OverviewTabView({
       onFilterChange: (patch, resetOffset = true) => {
         this.userFiltered = true;
-        const trashChanged =
-          patch.deleted_only !== undefined && patch.deleted_only !== this.filter.deleted_only;
+        const scopeOrFilterChanged =
+          (patch.deleted_only !== undefined && patch.deleted_only !== this.filter.deleted_only) ||
+          (patch.project !== undefined && patch.project !== this.filter.project) ||
+          (patch.mem_type !== undefined && patch.mem_type !== this.filter.mem_type) ||
+          (patch.important_only !== undefined && patch.important_only !== this.filter.important_only);
         this.filter = {
           ...this.filter,
           ...patch,
           offset: resetOffset ? 0 : patch.offset ?? this.filter.offset,
         };
-        if (trashChanged) {
+        if (scopeOrFilterChanged) {
           this.selectedIds.clear();
         }
         this.renderActiveTab();
@@ -232,6 +238,7 @@ class AgyMemoryApp {
         this.userFiltered = true;
         this.filter.query = query;
         this.filter.offset = 0;
+        this.selectedIds.clear();
         if (this.searchTimer !== null) {
           window.clearTimeout(this.searchTimer);
         }
@@ -243,6 +250,7 @@ class AgyMemoryApp {
       onPageChange: (nextOffset) => {
         this.userFiltered = true;
         this.filter.offset = nextOffset;
+        this.selectedIds.clear();
         void this.loadMemories();
       },
       onToggleSelect: (id, checked) => {
@@ -418,8 +426,13 @@ class AgyMemoryApp {
         onSave: async (cfg) => {
           await this.saveConfig(cfg);
         },
-        onFetchGatewayModels: async (gatewayUrl, gatewayApiKeyEnv) => {
-          await this.fetchGatewayModels(gatewayUrl, gatewayApiKeyEnv);
+        onFetchGatewayModels: async (gatewayUrl, gatewayApiKeyEnv, saveBeforeProbe) => {
+          await this.fetchGatewayModels(gatewayUrl, gatewayApiKeyEnv, saveBeforeProbe);
+        },
+        onClearGatewayProbe: () => {
+          if (this.gatewayProbe !== null) {
+            this.gatewayProbe = null;
+          }
         },
         onCheckUpdate: async (channel) => {
           await this.checkForUpdates(channel);
@@ -503,7 +516,7 @@ class AgyMemoryApp {
           <div class="topbar-left">
             <div class="brand">
               <span class="brand-mark" aria-hidden="true">${ICONS.brandMark}</span>
-              <span class="brand-name">agy-memory</span>
+              <span class="brand-name">agy-cortext</span>
             </div>
             <nav class="tabs" role="tablist" aria-label="记忆典册导航">
               <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">总览</button>
@@ -736,6 +749,7 @@ class AgyMemoryApp {
   private async loadOps(): Promise<void> {
     try {
       const ops = await this.bridge.getOpsStatus();
+      this.opsPollConsecutiveErrors = 0;
       this.ops = ops;
 
       if (ops.active_lease) {
@@ -773,7 +787,16 @@ class AgyMemoryApp {
       if (this.activeTab === 'overview' || this.activeTab === 'import') this.renderActiveTab();
     } catch {
       if (this.awaitingLeaseStart || this.trackedLeaseRunId !== null) {
-        this.scheduleOpsPoll(3000);
+        this.opsPollConsecutiveErrors += 1;
+        if (this.opsPollConsecutiveErrors <= 5) {
+          const delay = Math.min(30_000, 3000 * 2 ** (this.opsPollConsecutiveErrors - 1));
+          this.scheduleOpsPoll(delay);
+        } else {
+          this.awaitingLeaseStart = false;
+          this.trackedLeaseRunId = null;
+          this.stopOpsPolling();
+          this.toast.show('后台状态轮询连续失败 5 次，已暂停轮询，请手动刷新重试', 'warning', 5000);
+        }
       }
     }
   }
@@ -849,6 +872,7 @@ class AgyMemoryApp {
   }
 
   private async openExternalSessionDrawer(item: ExternalSessionItem): Promise<void> {
+    const reqSeq = ++this.drawerRequestSeq;
     this.drawer.setLoading(item.title || item.conversation_id);
     try {
       const preview = await this.bridge.previewExternalSession(
@@ -856,8 +880,10 @@ class AgyMemoryApp {
         item.source_path,
         16,
       );
+      if (reqSeq !== this.drawerRequestSeq) return;
       this.drawer.openExternalSession(preview);
     } catch (err) {
+      if (reqSeq !== this.drawerRequestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.drawer.setError(item.title || item.conversation_id, msg);
     }
@@ -987,7 +1013,7 @@ class AgyMemoryApp {
         <p>确定重置全局作用域 <span class="mono">global</span> 的全部记忆吗？</p>
         <ul class="md-list">
           <li>清空 <span class="mono">global/memory_summary.md</span> 与 <span class="mono">global/rollout_summaries/</span></li>
-          <li>清除全局 <span class="mono">stage1_outputs</span>、<span class="mono">consolidation_runs</span> Engram 水位与冷却，以及对应 Engram 全局记忆</li>
+          <li>清除全局 <span class="mono">stage1_outputs</span>、<span class="mono">consolidation_runs</span> Engram 水位与冷却，以及对应的 <span class="mono">consolidated/global/*</span> 整理产物（保留用户手动保存的 Engram 记忆与已遗忘墓碑）</li>
           <li>重置跨项目全局信号提取水位，下次整理将重新提取跨项目信号</li>
         </ul>
         <p class="muted"><strong>不影响项目私有记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
@@ -1032,9 +1058,9 @@ class AgyMemoryApp {
       ${headerHtml}
       <ul class="md-list">
         <li>该项目 <span class="mono">memory_summary.md</span> 与 <span class="mono">rollout_summaries/</span></li>
-        <li>该项目 <span class="mono">stage1_outputs</span> 与会话水位（<span class="mono">sessions</span>）</li>
+        <li>该项目 <span class="mono">stage1_outputs</span> 与非墓碑会话水位（保留已遗忘墓碑）</li>
         <li>对应的 <span class="mono">consolidation_runs</span> Engram 水位与自动整理冷却</li>
-        <li>对应的 Engram 项目记忆</li>
+        <li>对应的 <span class="mono">consolidated/&lt;scope&gt;/*</span> Engram 整理产物（保留用户手动保存的 Engram 记忆）</li>
       </ul>
       <p class="muted"><strong>不影响 <span class="mono">global</span> 全局记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
     `;
@@ -1078,6 +1104,10 @@ class AgyMemoryApp {
   private confirmClearProjectMemory(engramProject: string): void {
     const trimmed = engramProject.trim();
     if (!trimmed) return;
+    if (trimmed.toLowerCase() === 'all') {
+      this.toast.show('面板禁止使用通配符 all 批量重置，请选择单个具体项目或 global 作用域', 'warning', 4500);
+      return;
+    }
     if (trimmed === 'global') {
       this.confirmResetScope('global');
       return;
@@ -1235,23 +1265,29 @@ class AgyMemoryApp {
   }
 
   private async openMemoryDrawer(id: number): Promise<void> {
+    const reqSeq = ++this.drawerRequestSeq;
     this.drawer.setLoading(`记忆 #${id}`);
     try {
       const detail = await this.bridge.getMemoryDetail(id);
+      if (reqSeq !== this.drawerRequestSeq) return;
       this.drawer.openMemory(detail);
     } catch (err) {
+      if (reqSeq !== this.drawerRequestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.drawer.setError(`记忆 #${id}`, msg);
     }
   }
 
   private async openRolloutDrawer(relPath: string): Promise<void> {
+    const reqSeq = ++this.drawerRequestSeq;
     const filename = relPath.split('/').pop() || relPath;
     this.drawer.setLoading(filename);
     try {
       const detail = await this.bridge.getRolloutDetail(relPath);
+      if (reqSeq !== this.drawerRequestSeq) return;
       this.drawer.openRollout(detail);
     } catch (err) {
+      if (reqSeq !== this.drawerRequestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.drawer.setError(filename, msg);
     }
@@ -1475,18 +1511,21 @@ class AgyMemoryApp {
   }
 
   private async loadHandbooks(scope?: string): Promise<void> {
+    const reqSeq = ++this.handbooksRequestSeq;
     this.handbooksLoading = true;
     this.handbooksError = null;
     if (this.activeTab === 'handbooks') this.renderActiveTab();
 
     try {
       const res = await this.bridge.getHandbooks(scope);
+      if (reqSeq !== this.handbooksRequestSeq) return;
       this.handbooks = res;
       this.selectedScope = res.selected_scope;
       if (res.ops) this.ops = res.ops;
       this.handbooksLoading = false;
       if (this.activeTab === 'handbooks') this.renderActiveTab();
     } catch (err) {
+      if (reqSeq !== this.handbooksRequestSeq) return;
       this.handbooksLoading = false;
       this.handbooksError = err instanceof Error ? err.message : String(err);
       if (this.activeTab === 'handbooks') this.renderActiveTab();
@@ -1578,7 +1617,7 @@ class AgyMemoryApp {
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(
-        `配置已保存至 ${res.config_path}，下次 SessionStart 与 /consolidate-memory 立即生效`,
+        `配置已保存至 ${res.config_path}，下次 SessionStart 与 /cortext-consolidate 立即生效`,
         'success',
         4500,
       );
@@ -1594,10 +1633,18 @@ class AgyMemoryApp {
     }
   }
 
-  private async fetchGatewayModels(gatewayUrl: string, gatewayApiKeyEnv: string): Promise<void> {
+  private async fetchGatewayModels(
+    gatewayUrl: string,
+    gatewayApiKeyEnv: string,
+    saveBeforeProbe?: ConfigData,
+  ): Promise<void> {
     this.fetchingGatewayModels = true;
     if (this.activeTab === 'config') this.renderActiveTab();
     try {
+      if (saveBeforeProbe) {
+        const saved = await this.bridge.saveConfig(saveBeforeProbe);
+        this.configRes = saved;
+      }
       const res = await this.bridge.fetchGatewayModels({
         gateway_url: gatewayUrl,
         gateway_api_key_env: gatewayApiKeyEnv || undefined,
@@ -1637,12 +1684,16 @@ class AgyMemoryApp {
       this.updateCheck = res;
       this.checkingUpdate = false;
       if (this.activeTab === 'config') this.renderActiveTab();
-      if (res.agy_memory.error) {
-        this.toast.show(`检查更新失败：${res.agy_memory.error}`, 'warning', 4500);
-      } else if (res.agy_memory.update_available) {
-        this.toast.show(`发现 agy-memory 新版本 ${res.agy_memory.latest_tag || res.agy_memory.latest_version}`, 'info', 4500);
+      if (res.agy_cortext.error) {
+        this.toast.show(`检查更新失败：${res.agy_cortext.error}`, 'warning', 4500);
+      } else if (res.agy_cortext.update_available) {
+        this.toast.show(
+          `发现 agy-cortext 新版本 ${res.agy_cortext.latest_tag || res.agy_cortext.latest_version}`,
+          'info',
+          4500,
+        );
       } else {
-        this.toast.show('agy-memory 当前已是最新版本', 'success', 2600);
+        this.toast.show('agy-cortext 当前已是最新版本', 'success', 2600);
       }
     } catch (err) {
       this.checkingUpdate = false;
@@ -1651,7 +1702,7 @@ class AgyMemoryApp {
     }
   }
 
-  private async applyUpdate(target: 'agy_memory' | 'engram', channel: UpdateChannel): Promise<void> {
+  private async applyUpdate(target: 'agy_cortext' | 'engram', channel: UpdateChannel): Promise<void> {
     this.updatingTarget = target;
     this.updateFeedback = null;
     if (this.activeTab === 'config') this.renderActiveTab();
@@ -1663,7 +1714,7 @@ class AgyMemoryApp {
       this.toast.show(res.message, res.ok ? 'success' : 'error', 5500);
       if (res.ok && res.updated) {
         void this.checkForUpdates(channel);
-        if (target === 'agy_memory') {
+        if (target === 'agy_cortext') {
           void this.loadConfig(false);
         }
       }
@@ -1684,7 +1735,11 @@ class AgyMemoryApp {
       if (!res.ok) {
         this.restartingServer = false;
         if (this.activeTab === 'config') this.renderActiveTab();
-        this.toast.show(res.message || '重启后端服务失败', 'error', 5000);
+        this.toast.show(
+          res.message || '当前平台不支持原地热重启，请在 Antigravity 中重新连接 MCP 服务',
+          res.restarting === false ? 'info' : 'error',
+          5500,
+        );
         return;
       }
       await new Promise((resolve) => window.setTimeout(resolve, 400));

@@ -50,18 +50,22 @@ type PendingRequest = {
   timer: number;
 };
 
-function applyDocumentTheme(theme: 'light' | 'dark'): void {
+function applyDocumentTheme(theme: unknown): void {
+  if (theme !== 'light' && theme !== 'dark') return;
   const root = document.documentElement;
   root.setAttribute('data-theme', theme);
   root.style.colorScheme = theme;
 }
 
+const UNSAFE_CSS_VALUE_RE = /url\(|expression\(|;/i;
+
 function applyHostStyleVariables(variables: Record<string, string | undefined>): void {
   const root = document.documentElement;
   for (const [key, value] of Object.entries(variables)) {
-    if (value !== undefined) {
-      root.style.setProperty(key, value);
-    }
+    if (!key.startsWith('--') || typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed || UNSAFE_CSS_VALUE_RE.test(trimmed)) continue;
+    root.style.setProperty(key, trimmed);
   }
 }
 
@@ -148,23 +152,25 @@ export class MemoryApiBridge {
   private toolInputReceived = false;
   private fallbackTriggered = false;
   private connected = false;
+  private trustedHostOrigin: string | null = null;
+  private initRequestId: number | string | null = null;
   private messageListener: ((event: MessageEvent) => void) | null = null;
   private fallbackTimer: number | null = null;
 
   private applyHostTheme(
-    theme?: 'light' | 'dark',
+    theme?: unknown,
     variables?: Record<string, string | undefined>,
   ): void {
-    if (theme) {
+    if (theme === 'light' || theme === 'dark') {
       applyDocumentTheme(theme);
     }
-    if (variables) {
+    if (variables && typeof variables === 'object') {
       applyHostStyleVariables(variables);
     }
   }
 
   private post(message: Record<string, unknown>): void {
-    window.parent.postMessage(message, '*');
+    window.parent.postMessage(message, this.trustedHostOrigin ?? '*');
   }
 
   private sendRequest(
@@ -173,6 +179,9 @@ export class MemoryApiBridge {
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
     const id = this.nextId++;
+    if (method === 'ui/initialize') {
+      this.initRequestId = id;
+    }
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
@@ -233,6 +242,7 @@ export class MemoryApiBridge {
     // Register listener BEFORE sending ui/initialize so no host notification is missed.
     this.messageListener = (event: MessageEvent) => {
       if (event.source !== window.parent) return;
+      if (this.trustedHostOrigin !== null && event.origin !== this.trustedHostOrigin) return;
       const data = event.data;
       if (!data || typeof data !== 'object' || data.jsonrpc !== '2.0') return;
 
@@ -242,6 +252,16 @@ export class MemoryApiBridge {
         if (!entry) return;
         this.pending.delete(data.id as number | string);
         window.clearTimeout(entry.timer);
+        if (
+          data.id === this.initRequestId &&
+          !data.error &&
+          this.trustedHostOrigin === null &&
+          typeof event.origin === 'string' &&
+          event.origin.length > 0 &&
+          event.origin !== 'null'
+        ) {
+          this.trustedHostOrigin = event.origin;
+        }
         if (data.error && typeof data.error === 'object') {
           const msg =
             typeof data.error.message === 'string' && data.error.message
@@ -321,7 +341,7 @@ export class MemoryApiBridge {
     try {
       const initResult = (await this.sendRequest('ui/initialize', {
         appCapabilities: {},
-        appInfo: { name: 'agy-memory', version: '0.2.0' },
+        appInfo: { name: 'agy-cortext', version: '0.1.0' },
         protocolVersion: PROTOCOL_VERSION,
       })) as { hostContext?: HostContextLike } | undefined;
 
@@ -434,7 +454,7 @@ export class MemoryApiBridge {
   }
 
   applyUpdate(params: {
-    target: 'agy_memory' | 'engram';
+    target: 'agy_cortext' | 'engram';
     channel?: UpdateChannel;
     force?: boolean;
   }): Promise<UpdateApplyResult> {

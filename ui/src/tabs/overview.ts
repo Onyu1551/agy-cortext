@@ -389,7 +389,23 @@ export class OverviewTabView {
   private renderCorpusAndBudget(vm: OverviewViewModel): void {
     if (!this.corpusEl || !this.budgetEl || !this.recalledEl) return;
     const ov = vm.overview;
-    const key = `${ov ? `${ov.active_memories}|${ov.deleted_memories}|${ov.important_memories}|${ov.total_exact_recalls}|${ov.total_search_hits}|${ov.projects.length}|${ov.summaries.length}|${ov.top_recalled.length}` : 'null'}|${vm.filter.project}`;
+    const summarySig = ov
+      ? ov.summaries
+          .map(
+            (s) =>
+              `${s.scope}:${s.exists ? 1 : 0}:${s.est_tokens}:${s.bytes ?? 0}:${s.over_budget ? 1 : 0}:${s.valid_v1 ? 1 : 0}:${s.injection_count}`,
+          )
+          .join(',')
+      : '';
+    const recalledSig = ov
+      ? ov.top_recalled
+          .map((r) => `${r.id}:${r.pinned ? 1 : 0}:${r.usage_count}:${r.title}`)
+          .join(',')
+      : '';
+    const projectsSig = ov
+      ? ov.projects.map((p) => `${p.name}:${p.active_count}`).join(',')
+      : '';
+    const key = `${ov ? `${ov.active_memories}|${ov.deleted_memories}|${ov.important_memories}|${ov.total_exact_recalls}|${ov.total_search_hits}|${projectsSig}|${summarySig}|${recalledSig}` : 'null'}|${vm.filter.project}`;
     if (key === this.lastCorpusKey) return;
     this.lastCorpusKey = key;
 
@@ -567,10 +583,10 @@ export class OverviewTabView {
     const triggerTitle = !ops
       ? '正在同步状态'
       : !isGateway
-        ? 'native 模式请在聊天中输入 /consolidate-memory'
+        ? 'native 模式请在聊天中输入 /cortext-consolidate'
         : lease || vm.awaitingLeaseStart
           ? '已有运行中的整理任务'
-          : '在后台运行 agy-memory consolidate auto';
+          : '在后台运行 agy-cortext consolidate auto';
 
     const statusBadge = lease
       ? `<span class="tag tag-accent">整理中</span>`

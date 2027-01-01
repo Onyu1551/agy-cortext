@@ -1,27 +1,11 @@
 import { defineConfig, type Plugin } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
-/** Trim indentation inside minified JS template literals (HTML markup) with zero runtime cost. */
-function trimTemplateHtmlIndent(): Plugin {
-  return {
-    name: 'trim-template-html-indent',
-    renderChunk(code) {
-      return {
-        code: code
-          .replace(/\n[ \t]+/g, '\n')
-          .replace(/>\n+(?=<)/g, '>')
-          .replace(/`\n(?=<)/g, '`')
-          .replace(/>\n`/g, '>`'),
-        map: null,
-      };
-    },
-  };
-}
-
 /**
  * Place inline `<style>` in `<head>` and inline `<script type="module">` at the
  * end of `<body>` so the browser paints the pre-rendered themed shell immediately
- * before parsing/compiling JS (eliminating blank-screen flash on first cold open).
+ * before parsing/compiling JS (eliminating blank-screen flash on first cold open),
+ * while escaping `</script` inside inline JS payloads so script breakout is impossible.
  */
 function reorderSingleFileTags(): Plugin {
   return {
@@ -39,8 +23,10 @@ function reorderSingleFileTags(): Plugin {
           return '';
         });
         const scripts: string[] = [];
-        html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, (m) => {
-          scripts.push(m.replace(/\s+crossorigin(?:="[^"]*")?/g, ''));
+        html = html.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script>)/g, (_m, open: string, body: string, close: string) => {
+          const cleanOpen = open.replace(/\s+crossorigin(?:="[^"]*")?/g, '');
+          const safeBody = body.replace(/<\/script/gi, '<\\/script');
+          scripts.push(`${cleanOpen}${safeBody}${close}`);
           return '';
         });
         if (styles.length > 0) {
@@ -49,7 +35,6 @@ function reorderSingleFileTags(): Plugin {
         if (scripts.length > 0) {
           html = html.replace('</body>', `${scripts.join('')}</body>`);
         }
-        html = html.replace(/\n[ \t]+/g, '\n').replace(/>\n+(?=<)/g, '>');
         item.source = html;
       }
     },
@@ -57,7 +42,7 @@ function reorderSingleFileTags(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [trimTemplateHtmlIndent(), viteSingleFile(), reorderSingleFileTags()],
+  plugins: [viteSingleFile(), reorderSingleFileTags()],
   esbuild: {
     legalComments: 'none',
   },

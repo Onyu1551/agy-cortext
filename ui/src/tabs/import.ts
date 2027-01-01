@@ -209,7 +209,7 @@ export class ImportTabView {
         : ops && !isGateway
           ? `<div class="banner banner-warning">
               ${ICONS.warning}
-              <span>当前处于 <strong>native</strong> 模式：你可以在此快扫和预览外部会话；如需在面板内一键导入，请前往「设置」切换 Phase 1 为 <strong>gateway</strong> 模式，或在终端运行 <span class="mono">agy-memory import run --prepare-only</span> 后在聊天中执行 <span class="mono">/consolidate-memory</span>。</span>
+              <span>当前处于 <strong>native</strong> 模式：你可以在此快扫和预览外部会话；如需在面板内一键导入，请前往「设置」切换 Phase 1 为 <strong>gateway</strong> 模式，或在终端运行 <span class="mono">agy-cortext import run --prepare-only</span> 后在聊天中执行 <span class="mono">/cortext-consolidate</span>。</span>
               <button type="button" class="btn btn-sm" data-imp-goto-config>前往设置</button>
             </div>`
           : '';
@@ -243,8 +243,8 @@ export class ImportTabView {
               <div class="empty-desc">可放宽时间窗口（如切换为「全部历史」）、切换状态筛选为「全部」，或在「设置 -> 外部会话源」核对目录路径。</div>
             </div>`
           : `
-            <div class="table-wrap">
-              <table class="ledger-table">
+            <div class="table-scroll">
+              <table class="data-table">
                 <thead>
                   <tr>
                     <th class="col-check">
@@ -255,7 +255,7 @@ export class ImportTabView {
                     <th>来源</th>
                     <th>会话标题与元信息</th>
                     <th>归属作用域</th>
-                    <th>更新时间</th>
+                    <th class="col-num">更新时间</th>
                     <th>状态</th>
                     <th class="col-actions">操作</th>
                   </tr>
@@ -267,7 +267,7 @@ export class ImportTabView {
                       const checked = vm.selectedIds.has(it.conversation_id);
                       const st = importStatusMeta(it.import_status);
                       return `
-                        <tr class="ledger-row ${checked ? 'is-selected' : ''}" data-imp-row="${escapeHtml(
+                        <tr class="clickable-row ${checked ? 'selected-row' : ''}" data-imp-row="${escapeHtml(
                           it.conversation_id,
                         )}">
                           <td class="col-check">
@@ -284,20 +284,22 @@ export class ImportTabView {
                               it.source_label,
                             )}</span>
                           </td>
-                          <td class="col-title">
-                            <button
-                              type="button"
-                              class="row-title-btn"
-                              data-imp-preview="${escapeHtml(it.conversation_id)}"
-                            >${escapeHtml(it.title)}</button>
-                            <div class="row-sub mono">
-                              <span>${escapeHtml(it.conversation_id)}</span>
-                              ${
-                                it.git_branch
-                                  ? `<span>· ${escapeHtml(it.git_branch)}</span>`
-                                  : ''
-                              }
-                              <span>· ${escapeHtml(formatBytes(it.size_bytes))}</span>
+                          <td>
+                            <div class="cell-title-wrap">
+                              <button
+                                type="button"
+                                class="row-title-btn"
+                                data-imp-preview="${escapeHtml(it.conversation_id)}"
+                              >${escapeHtml(it.title)}</button>
+                              <div class="cell-sub mono">
+                                <span>${escapeHtml(it.conversation_id)}</span>
+                                ${
+                                  it.git_branch
+                                    ? `<span>· ${escapeHtml(it.git_branch)}</span>`
+                                    : ''
+                                }
+                                <span>· ${escapeHtml(formatBytes(it.size_bytes))}</span>
+                              </div>
                             </div>
                           </td>
                           <td>
@@ -305,7 +307,7 @@ export class ImportTabView {
                               it.cwd || 'global',
                             )}">${escapeHtml(it.repo_id || 'global')}</span>
                           </td>
-                          <td class="col-time" title="${escapeHtml(
+                          <td class="cell-time col-num" title="${escapeHtml(
                             formatLocalTime(it.updated_at, true),
                           )}">
                             ${escapeHtml(formatRelativeTime(it.updated_at))}

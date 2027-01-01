@@ -408,7 +408,7 @@ export class HandbooksTabView {
           ${baselineBar}
           <div class="empty-state">
             <div class="empty-title">暂无整理运行记录</div>
-            <div>执行首次后台整理或 /consolidate-memory 后，每次运行的统计与耗时将记录于此。</div>
+            <div>执行首次后台整理或 /cortext-consolidate 后，每次运行的统计与耗时将记录于此。</div>
           </div>
         </div>
       `;

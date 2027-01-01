@@ -17,9 +17,14 @@ import { escapeHtml, formatLocalTime, ICONS } from '../utils';
 
 export interface ConfigTabCallbacks {
   onSave: (config: ConfigData) => Promise<void>;
-  onFetchGatewayModels: (gatewayUrl: string, gatewayApiKeyEnv: string) => Promise<void>;
+  onFetchGatewayModels: (
+    gatewayUrl: string,
+    gatewayApiKeyEnv: string,
+    saveBeforeProbe?: ConfigData,
+  ) => Promise<void>;
+  onClearGatewayProbe?: () => void;
   onCheckUpdate: (channel: UpdateChannel) => Promise<void>;
-  onApplyUpdate: (target: 'agy_memory' | 'engram', channel: UpdateChannel) => Promise<void>;
+  onApplyUpdate: (target: 'agy_cortext' | 'engram', channel: UpdateChannel) => Promise<void>;
   onRestartServer: () => Promise<void>;
   onResetDefaults?: () => void;
 }
@@ -32,9 +37,9 @@ export interface ConfigViewModel {
   gatewayProbe: GatewayProbeResult | null;
   fetchingGatewayModels: boolean;
   updateCheck: UpdateCheckResult | null;
-  updateFeedback: { ok: boolean; target: 'agy_memory' | 'engram'; message: string } | null;
+  updateFeedback: { ok: boolean; target: 'agy_cortext' | 'engram'; message: string } | null;
   checkingUpdate: boolean;
-  updatingTarget: 'agy_memory' | 'engram' | null;
+  updatingTarget: 'agy_cortext' | 'engram' | null;
   restarting: boolean;
 }
 
@@ -232,66 +237,66 @@ export class ConfigTabView {
     const overrideCount = Object.keys(overrides).length;
     const dirty = !configsEqual(this.draft, data.config);
 
-    const ovEnabled = findOverride(overrides, 'auto_consolidate.enabled', 'AGY_MEMORY_AUTO_CONSOLIDATE');
-    const ovAutoModel = findOverride(overrides, 'auto_consolidate.model', 'AGY_MEMORY_AUTO_MODEL');
+    const ovEnabled = findOverride(overrides, 'auto_consolidate.enabled', 'AGY_CORTEXT_AUTO_CONSOLIDATE');
+    const ovAutoModel = findOverride(overrides, 'auto_consolidate.model', 'AGY_CORTEXT_AUTO_MODEL');
     const ovMinSessions = findOverride(
       overrides,
       'auto_consolidate.min_sessions',
-      'AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS',
+      'AGY_CORTEXT_AUTO_CONSOLIDATE_MIN_SESSIONS',
     );
     const ovMaxHours = findOverride(
       overrides,
       'auto_consolidate.max_hours',
-      'AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS',
+      'AGY_CORTEXT_AUTO_CONSOLIDATE_MAX_HOURS',
     );
     const ovCooldown = findOverride(
       overrides,
       'auto_consolidate.cooldown_minutes',
-      'AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES',
+      'AGY_CORTEXT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES',
     );
     const ovMinIdle = findOverride(
       overrides,
       'auto_consolidate.min_idle_minutes',
-      'AGY_MEMORY_MIN_IDLE_MINUTES',
+      'AGY_CORTEXT_MIN_IDLE_MINUTES',
     );
     const ovMaxFail = findOverride(
       overrides,
       'auto_consolidate.max_fail_count',
-      'AGY_MEMORY_MAX_FAIL_COUNT',
+      'AGY_CORTEXT_MAX_FAIL_COUNT',
     );
-    const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_MEMORY_MANUAL_MODEL');
-    const ovP2GwModel = findOverride(overrides, 'phase2.gateway_model', 'AGY_MEMORY_PHASE2_GATEWAY_MODEL');
-    const ovP2GwProto = findOverride(overrides, 'phase2.gateway_protocol', 'AGY_MEMORY_PHASE2_GATEWAY_PROTOCOL');
-    const ovP2NoThink = findOverride(overrides, 'phase2.disable_thinking', 'AGY_MEMORY_PHASE2_DISABLE_THINKING');
-    const ovP2Effort = findOverride(overrides, 'phase2.reasoning_effort', 'AGY_MEMORY_PHASE2_REASONING_EFFORT');
-    const ovP1Backend = findOverride(overrides, 'phase1.backend', 'AGY_MEMORY_PHASE1_BACKEND');
-    const ovP1NativeModel = findOverride(overrides, 'phase1.native_model', 'AGY_MEMORY_PHASE1_MODEL');
-    const ovP1GwUrl = findOverride(overrides, 'phase1.gateway_url', 'AGY_MEMORY_PHASE1_GATEWAY_URL');
-    const ovP1GwModel = findOverride(overrides, 'phase1.gateway_model', 'AGY_MEMORY_PHASE1_GATEWAY_MODEL');
-    const ovP1GwProto = findOverride(overrides, 'phase1.gateway_protocol', 'AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL');
-    const ovP1GwKeyEnv = findOverride(overrides, 'phase1.gateway_api_key_env', 'AGY_MEMORY_PHASE1_GATEWAY_API_KEY_ENV');
-    const ovP1Concurrency = findOverride(overrides, 'phase1.concurrency', 'AGY_MEMORY_PHASE1_CONCURRENCY');
-    const ovUpdateEnabled = findOverride(overrides, 'update.auto_enabled', 'AGY_MEMORY_AUTO_UPDATE');
-    const ovUpdateChannel = findOverride(overrides, 'update.channel', 'AGY_MEMORY_UPDATE_CHANNEL');
+    const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_CORTEXT_MANUAL_MODEL');
+    const ovP2GwModel = findOverride(overrides, 'phase2.gateway_model', 'AGY_CORTEXT_PHASE2_GATEWAY_MODEL');
+    const ovP2GwProto = findOverride(overrides, 'phase2.gateway_protocol', 'AGY_CORTEXT_PHASE2_GATEWAY_PROTOCOL');
+    const ovP2NoThink = findOverride(overrides, 'phase2.disable_thinking', 'AGY_CORTEXT_PHASE2_DISABLE_THINKING');
+    const ovP2Effort = findOverride(overrides, 'phase2.reasoning_effort', 'AGY_CORTEXT_PHASE2_REASONING_EFFORT');
+    const ovP1Backend = findOverride(overrides, 'phase1.backend', 'AGY_CORTEXT_PHASE1_BACKEND');
+    const ovP1NativeModel = findOverride(overrides, 'phase1.native_model', 'AGY_CORTEXT_PHASE1_MODEL');
+    const ovP1GwUrl = findOverride(overrides, 'phase1.gateway_url', 'AGY_CORTEXT_PHASE1_GATEWAY_URL');
+    const ovP1GwModel = findOverride(overrides, 'phase1.gateway_model', 'AGY_CORTEXT_PHASE1_GATEWAY_MODEL');
+    const ovP1GwProto = findOverride(overrides, 'phase1.gateway_protocol', 'AGY_CORTEXT_PHASE1_GATEWAY_PROTOCOL');
+    const ovP1GwKeyEnv = findOverride(overrides, 'phase1.gateway_api_key_env', 'AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV');
+    const ovP1Concurrency = findOverride(overrides, 'phase1.concurrency', 'AGY_CORTEXT_PHASE1_CONCURRENCY');
+    const ovUpdateEnabled = findOverride(overrides, 'update.auto_enabled', 'AGY_CORTEXT_AUTO_UPDATE');
+    const ovUpdateChannel = findOverride(overrides, 'update.channel', 'AGY_CORTEXT_UPDATE_CHANNEL');
     const ovExtClaude = findOverride(
       overrides,
       'external_sources.claude_code.enabled',
-      'AGY_MEMORY_EXTERNAL_CLAUDE_ENABLED',
+      'AGY_CORTEXT_EXTERNAL_CLAUDE_ENABLED',
     );
     const ovExtDsh = findOverride(
       overrides,
       'external_sources.dsh.enabled',
-      'AGY_MEMORY_EXTERNAL_DSH_ENABLED',
+      'AGY_CORTEXT_EXTERNAL_DSH_ENABLED',
     );
     const ovExtCodex = findOverride(
       overrides,
       'external_sources.codex.enabled',
-      'AGY_MEMORY_EXTERNAL_CODEX_ENABLED',
+      'AGY_CORTEXT_EXTERNAL_CODEX_ENABLED',
     );
     const ovExtCodexArchived = findOverride(
       overrides,
       'external_sources.codex.include_archived',
-      'AGY_MEMORY_EXTERNAL_CODEX_INCLUDE_ARCHIVED',
+      'AGY_CORTEXT_EXTERNAL_CODEX_INCLUDE_ARCHIVED',
     );
     const extCfg = normalizeExternalSources(this.draft.external_sources);
     const extEnabledCount =
@@ -388,7 +393,7 @@ export class ConfigTabView {
           <div class="config-nav-meta">
             <span>配置文件路径</span>
             <span class="mono config-path-val">${escapeHtml(data.config_path)}</span>
-            <span>保存后在下一次 SessionStart 与 /consolidate-memory 生效，无需重启 Antigravity。</span>
+            <span>保存后在下一次 SessionStart 与 /cortext-consolidate 生效，无需重启 Antigravity。</span>
             ${
               overrideCount > 0
                 ? `<span class="text-brass">当前有 ${overrideCount} 项环境变量覆盖生效中</span>`
@@ -445,7 +450,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-native-model">
                       <span>Phase 1 原生模型</span>
-                      <span class="form-hint">通过插件剥离版 agy-memory-phase1-extractor 提取（推荐 Low 档位）</span>
+                      <span class="form-hint">通过插件剥离版 agy-cortext-phase1-extractor 提取（推荐 Low 档位）</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -621,7 +626,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label">
                       <span>网关不可用时自动降级</span>
-                      <span class="form-hint">手动 /consolidate-memory 时退回原生代理；后台无头任务不可用时静默跳过</span>
+                      <span class="form-hint">手动 /cortext-consolidate 时退回原生代理；后台无头任务不可用时静默跳过</span>
                     </label>
                     <div class="form-control">
                       <label class="switch">
@@ -648,7 +653,7 @@ export class ConfigTabView {
                 <span>自动整理总开关</span>
                 <span class="form-hint">${
                   isGateway
-                    ? '满足全局积压或时间阈值时，由 SessionStart 直接拉起无头 agy-memory consolidate auto'
+                    ? '满足全局积压或时间阈值时，由 SessionStart 直接拉起无头 agy-cortext consolidate auto'
                     : '当前仓库满足积压或时间阈值时，注入 &lt;auto-consolidate-due&gt; 触发后台子 Agent 整理'
                 }</span>
               </label>
@@ -921,7 +926,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label" for="cfg-manual-model">
                       <span>手动兜底原生模型</span>
-                      <span class="form-hint">仅在手动 /consolidate-memory 且网关降级时生效</span>
+                      <span class="form-hint">仅在手动 /cortext-consolidate 且网关降级时生效</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -948,7 +953,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label" for="cfg-manual-model">
                       <span>手动整理 Phase 2 合并模型</span>
-                      <span class="form-hint">执行 /consolidate-memory 的原生合并模型</span>
+                      <span class="form-hint">执行 /cortext-consolidate 的原生合并模型</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -983,7 +988,7 @@ export class ConfigTabView {
               <span class="tag ${extEnabledCount > 0 ? 'tag-jade' : 'tag-neutral'}">已启用 ${extEnabledCount} / 3</span>
             </div>
             <div class="muted" style="margin-bottom:10px;">
-              开启后，常规 <span class="mono">SessionStart</span> 积压统计与 <span class="mono">consolidate auto</span> 将自动增量纳管对应工具的新会话；即使保持关闭，仍可随时在「会话导入」页签或 <span class="mono">agy-memory import</span> 手动按需导入。所有外部目录均为严格只读。
+              开启后，常规 <span class="mono">SessionStart</span> 积压统计与 <span class="mono">consolidate auto</span> 将自动增量纳管对应工具的新会话；即使保持关闭，仍可随时在「会话导入」页签或 <span class="mono">agy-cortext import</span> 手动按需导入。所有外部目录均为严格只读。
             </div>
 
             <div class="form-row">
@@ -1145,15 +1150,15 @@ export class ConfigTabView {
     const rt = vm.data?.runtime;
     const stale = Boolean(rt?.binary_stale);
     const busy = vm.checkingUpdate || vm.updatingTarget !== null || vm.restarting;
-    const agy = chk?.agy_memory;
+    const agy = chk?.agy_cortext;
     const eng = chk?.engram;
 
     const staleBanner = stale
       ? `<div class="banner banner-warning">
           ${ICONS.warning}
-          <span>检测到磁盘上的 <span class="mono">agy-memory</span> 二进制已更新（${escapeHtml(
-            rt?.stale_reason === 'deleted' ? '旧二进制已替换' : 'inode 已变更',
-          )}）。点击「重启后端服务」可原地热切换并保留 stdio 连接；若界面或工具列表变更，请重开面板。</span>
+          <span>检测到磁盘上的 <span class="mono">agy-cortext</span> 二进制已更新（${escapeHtml(
+            rt?.stale_reason === 'deleted' ? '旧二进制已替换' : '磁盘文件已变更',
+          )}）。Unix 上可点击「重启后端服务」原地热切换；Windows 请在 Antigravity 中重新连接 MCP 服务。</span>
         </div>`
       : '';
 
@@ -1173,7 +1178,7 @@ export class ConfigTabView {
       ? `
         <div class="meta-grid">
           <div class="meta-item">
-            <span class="meta-key">agy-memory 版本</span>
+            <span class="meta-key">agy-cortext 版本</span>
             <span class="meta-val mono">
               v${escapeHtml(agy?.current_version || '?')}
               ${
@@ -1206,7 +1211,7 @@ export class ConfigTabView {
           </div>
           ${
             agy?.error
-              ? `<div class="meta-item meta-item-full"><span class="meta-key">agy-memory 错误</span><span class="meta-val meta-val-wrap text-danger">${escapeHtml(
+              ? `<div class="meta-item meta-item-full"><span class="meta-key">agy-cortext 错误</span><span class="meta-val meta-val-wrap text-danger">${escapeHtml(
                   agy.error,
                 )}</span></div>`
               : ''
@@ -1227,7 +1232,7 @@ export class ConfigTabView {
           }
         </div>
       `
-      : `<div class="muted">点击「检查更新」查询 sunstrikes/agy-memory 与 engram 最新 GitHub Release。</div>`;
+      : `<div class="muted">点击「检查更新」查询 Onyu1551/agy-cortext 与 engram 最新 GitHub Release。</div>`;
 
     const persistedErr =
       !vm.updateFeedback &&
@@ -1259,12 +1264,12 @@ export class ConfigTabView {
             ${vm.checkingUpdate ? '正在检查…' : '检查更新'}
           </button>
           <button type="button" class="btn ${stale ? '' : 'btn-primary'}" data-upd-apply-agy ${busy ? 'disabled' : ''}>
-            ${vm.updatingTarget === 'agy_memory' ? '正在更新…' : '更新 agy-memory'}
+            ${vm.updatingTarget === 'agy_cortext' ? '正在更新…' : '更新 agy-cortext'}
           </button>
           <button type="button" class="btn" data-upd-apply-engram ${busy ? 'disabled' : ''}>
             ${vm.updatingTarget === 'engram' ? '正在更新…' : '更新 engram'}
           </button>
-          <button type="button" class="btn ${stale ? 'btn-primary' : ''}" data-upd-restart ${busy ? 'disabled' : ''} title="原地 exec() 热重启 mcp-ui 后端进程，保留 stdio 连接">
+          <button type="button" class="btn ${stale ? 'btn-primary' : ''}" data-upd-restart ${busy ? 'disabled' : ''} title="Unix 原地 exec() 热重启 mcp-ui 后端；Windows 需在 Antigravity 中重连 MCP">
             ${vm.restarting ? '正在重启…' : '重启后端服务'}
           </button>
         </div>
@@ -1327,11 +1332,13 @@ export class ConfigTabView {
 
     this.container.querySelector<HTMLInputElement>('[data-cfg-p1-gw-url]')?.addEventListener('input', (e) => {
       this.draft.phase1.gateway_url = (e.target as HTMLInputElement).value;
+      this.callbacks.onClearGatewayProbe?.();
       this.syncDirtyText();
     });
 
     this.container.querySelector<HTMLInputElement>('[data-cfg-p1-gw-key-env]')?.addEventListener('input', (e) => {
       this.draft.phase1.gateway_api_key_env = (e.target as HTMLInputElement).value;
+      this.callbacks.onClearGatewayProbe?.();
       this.syncDirtyText();
     });
 
@@ -1350,7 +1357,25 @@ export class ConfigTabView {
       }
       this.validationError = null;
       this.draftGatewayModelCustom = false;
-      void this.callbacks.onFetchGatewayModels(gwUrl, keyEnv);
+      // Save-Before-Probe: persist gateway connection fields first when modified so the
+      // backend S1 authorization check recognizes the user-configured remote endpoint + env var.
+      const serverCfg = this.lastVm?.data?.config;
+      const connDirty =
+        !serverCfg ||
+        serverCfg.phase1.gateway_url.trim() !== gwUrl ||
+        serverCfg.phase1.gateway_api_key_env.trim() !== keyEnv;
+      const savePayload =
+        connDirty && serverCfg
+          ? {
+              ...cloneConfig(serverCfg),
+              phase1: {
+                ...serverCfg.phase1,
+                gateway_url: gwUrl,
+                gateway_api_key_env: keyEnv,
+              },
+            }
+          : undefined;
+      void this.callbacks.onFetchGatewayModels(gwUrl, keyEnv, savePayload);
     });
 
     this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-gw-model-select]')?.addEventListener('change', (e) => {
@@ -1585,7 +1610,7 @@ export class ConfigTabView {
       void this.callbacks.onCheckUpdate(this.draft.update.channel);
     });
     this.container.querySelector('[data-upd-apply-agy]')?.addEventListener('click', () => {
-      void this.callbacks.onApplyUpdate('agy_memory', this.draft.update.channel);
+      void this.callbacks.onApplyUpdate('agy_cortext', this.draft.update.channel);
     });
     this.container.querySelector('[data-upd-apply-engram]')?.addEventListener('click', () => {
       void this.callbacks.onApplyUpdate('engram', this.draft.update.channel);

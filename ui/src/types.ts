@@ -307,6 +307,7 @@ export type MutateHandbookParams =
   | {
       action: 'reset_scope';
       scope: string;
+      keep_extensions?: boolean;
     };
 
 export interface MutateHandbookResponse {
@@ -340,7 +341,7 @@ export interface UpdateCheckResult {
   channel: string;
   repo: string;
   checked_at: string;
-  agy_memory: ComponentUpdateInfo;
+  agy_cortext: ComponentUpdateInfo;
   engram: ComponentUpdateInfo | null;
   last_update_at: string | null;
   last_status: string | null;
