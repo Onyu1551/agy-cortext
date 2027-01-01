@@ -36,10 +36,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Typecheck & build embedded MCP App UI
+      - name: Test, typecheck & build embedded MCP App UI
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Verify embedded UI bundle is up-to-date

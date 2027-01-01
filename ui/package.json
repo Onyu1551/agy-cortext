@@ -6,11 +6,14 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "build": "tsc --noEmit && vite build"
   },
   "devDependencies": {
+    "happy-dom": "^21.0.4",
     "typescript": "^5.8.0",
     "vite": "^6.3.0",
-    "vite-plugin-singlefile": "^2.3.0"
+    "vite-plugin-singlefile": "^2.3.0",
+    "vitest": "^5.1.2"
   }
 }

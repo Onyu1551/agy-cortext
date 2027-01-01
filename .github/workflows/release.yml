@@ -61,10 +61,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Build embedded MCP App UI
+      - name: Test & build embedded MCP App UI
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Setup Rust
