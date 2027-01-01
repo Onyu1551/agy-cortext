@@ -1,9 +1,11 @@
 //! Self-updater and `engram` dependency updater for `agy-cortext`.
 //!
-//! Fetches GitHub Releases via `curl` (no extra HTTP/TLS crates), verifies
-//! SHA-256 checksums (`SHA256SUMS.txt` / `checksums.txt`), guards against
-//! tag re-tagging (`observed_tags`), performs smoke tests (`--version` / `version`),
-//! backs up existing binaries/plugin files, and rolls back automatically on failure.
+//! Fetches GitHub Releases via pure-Rust `ureq` (`rustls`/`ring` + OS
+//! `platform-verifier`, TLS 1.2+, post-DNS IP pinning, and manual SSRF-guarded
+//! redirects), verifies SHA-256 checksums (`SHA256SUMS.txt` / `checksums.txt`),
+//! guards against tag re-tagging (`observed_tags`), performs smoke tests
+//! (`--version` / `version`), backs up existing binaries/plugin files, and rolls
+//! back automatically on failure.
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -25,6 +27,10 @@ use sha2::{Digest, Sha256};
 #[cfg(not(windows))]
 use crate::config::DEFAULT_ENGRAM_BIN;
 use crate::config::{Ctx, ensure_config_gitignored, normalize_update_channel};
+use crate::http_client::{
+    DEFAULT_MAX_REDIRECTS, HttpRequestOptions, IpPolicy, MAX_DOWNLOAD_BYTES, download_to_file,
+    is_loopback_url_host, send_request,
+};
 use crate::state_db::{now_rfc3339, parse_utc_timestamp};
 
 pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
@@ -785,11 +791,6 @@ fn url_matches_base(url: &str, base: &str) -> bool {
     prefix.eq_ignore_ascii_case(base) && rest.starts_with('/') && !rest.starts_with("//")
 }
 
-fn format_curl_auth_config(token: &str) -> String {
-    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("header = \"Authorization: Bearer {escaped}\"\n")
-}
-
 #[derive(Debug, Clone)]
 struct HttpResponse {
     status: u16,
@@ -808,178 +809,55 @@ struct HttpRequest<'a> {
     max_body_bytes: usize,
 }
 
-fn parse_last_http_header_block(raw: &str) -> Option<(u16, HashMap<String, String>)> {
-    let mut last_valid: Option<(u16, HashMap<String, String>)> = None;
-    let mut current_status: Option<u16> = None;
-    let mut current_headers: HashMap<String, String> = HashMap::new();
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.starts_with("HTTP/") {
-            if let Some(code) = current_status.take() {
-                last_valid = Some((code, std::mem::take(&mut current_headers)));
-            }
-            current_headers.clear();
-            current_status = line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|tok| tok.parse::<u16>().ok());
-            continue;
-        }
-        if current_status.is_some()
-            && let Some((name, val)) = line.split_once(':')
-        {
-            let key = name.trim().to_ascii_lowercase();
-            if !key.is_empty() {
-                current_headers.insert(key, val.trim().to_string());
-            }
-        }
+fn updater_ip_policy() -> IpPolicy {
+    #[cfg(test)]
+    {
+        IpPolicy::TestAllowLoopback
     }
-    if let Some(code) = current_status {
-        last_valid = Some((code, current_headers));
-    }
-    last_valid
-}
-
-fn curl_protocol_args(allow_http_for_test: bool) -> &'static [&'static str] {
-    if allow_http_for_test {
-        &["--proto", "=http,https", "--proto-redir", "=http,https"]
-    } else {
-        &["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]
+    #[cfg(not(test))]
+    {
+        IpPolicy::PublicOnly
     }
 }
 
-fn build_curl_request_args(
-    req: &HttpRequest<'_>,
-    hdr_path: &Path,
-    allow_http_for_test: bool,
-) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = vec![
-        "-sS".into(),
-        "--retry".into(),
-        "0".into(),
-        "--connect-timeout".into(),
-        "8".into(),
-        "--max-time".into(),
-        req.max_time_secs.to_string().into(),
-    ];
-    for a in curl_protocol_args(allow_http_for_test) {
-        args.push((*a).into());
-    }
-    args.push("-D".into());
-    args.push(hdr_path.as_os_str().to_os_string());
-    args.push("-H".into());
-    args.push("User-Agent: agy-cortext-updater".into());
-
+fn http_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
+    let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(acc) = req.accept {
-        args.push("-H".into());
-        args.push(format!("Accept: {acc}").into());
+        headers.push(("Accept".to_string(), acc.to_string()));
     }
     for (k, v) in req.extra_headers {
-        args.push("-H".into());
-        args.push(format!("{k}: {v}").into());
+        headers.push(((*k).to_string(), (*v).to_string()));
     }
-    // Never combine `-L` with custom `Authorization` headers to prevent leaking bearer tokens across redirects.
-    if req.follow_redirects && req.token.is_none() {
-        args.push("-L".into());
-    }
-    if req.method.eq_ignore_ascii_case("HEAD") {
-        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        args.push("-I".into());
-        args.push("-o".into());
-        args.push(null_dev.into());
-    }
-    if req.token.is_some() {
-        args.push("-K".into());
-        args.push("-".into());
-    }
-    args.push("--".into());
-    args.push(req.url.into());
-    args
-}
-
-fn curl_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
-    let scratch = ScratchDir::new("agy-cortext-http")?;
-    let hdr_path = scratch.path().join("headers.txt");
-
-    let mut cmd = Command::new("curl");
-    crate::config::apply_no_window_flag(&mut cmd);
-    cmd.args(build_curl_request_args(req, &hdr_path, cfg!(test)));
-    if req.token.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().context("spawn curl")?;
-    if let Some(tok) = req.token
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let cfg = format_curl_auth_config(tok);
-        if let Err(err) = stdin.write_all(cfg.as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(err).context("write curl auth config");
-        }
+    if let Some(tok) = req.token {
+        headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
     }
 
-    let max_body = req.max_body_bytes;
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let cap = (max_body as u64).saturating_add(1);
-            let _ = out.take(cap).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if stdout_bytes.len() > req.max_body_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        bail!(
-            "HTTP response too large for {} (> {} byte limit)",
-            req.url,
-            req.max_body_bytes
-        );
-    }
-
-    let exit_status = child.wait().context("wait for curl")?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if !exit_status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        bail!("HTTP fetch failed for {}: {stderr}", req.url);
-    }
-
-    let hdr_raw = fs::read_to_string(&hdr_path).unwrap_or_default();
-    let Some((status, headers)) = parse_last_http_header_block(&hdr_raw) else {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        if stderr.is_empty() {
-            bail!("HTTP fetch failed for {}: missing HTTP response headers", req.url);
-        }
-        bail!("HTTP fetch failed for {}: {stderr}", req.url);
+    let policy = updater_ip_policy();
+    let opts = HttpRequestOptions {
+        method: req.method,
+        url: req.url,
+        headers: &headers,
+        body: None,
+        user_agent: "agy-cortext-updater",
+        connect_timeout: std::time::Duration::from_secs(8),
+        total_timeout: std::time::Duration::from_secs(req.max_time_secs.max(1)),
+        max_body_bytes: req.max_body_bytes,
+        https_only: !cfg!(test),
+        bypass_proxy: is_loopback_url_host(req.url),
+        follow_redirects: req.follow_redirects,
+        max_redirects: DEFAULT_MAX_REDIRECTS,
+        initial_ip_policy: policy,
+        redirect_ip_policy: policy,
     };
-    let body = if req.method.eq_ignore_ascii_case("HEAD") {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&stdout_bytes).into_owned()
-    };
-    Ok(HttpResponse { status, headers, body })
+
+    let resp = send_request(&opts)
+        .map_err(|err| anyhow!("HTTP fetch failed for {}: {}", req.url, err.message))?;
+    let body = resp.body_string_lossy();
+    Ok(HttpResponse {
+        status: resp.status,
+        headers: resp.headers,
+        body,
+    })
 }
 
 fn is_rate_limited_response(resp: &HttpResponse) -> bool {
@@ -1031,100 +909,44 @@ fn format_http_error(url: &str, resp: &HttpResponse) -> String {
     }
 }
 
-fn curl_download_with_opts(
+fn http_download_with_opts(
     url: &str,
     dest: &Path,
     accept: Option<&str>,
     token: Option<&str>,
-    disable_retry: bool,
+    _disable_retry: bool,
 ) -> Result<()> {
-    // When a bearer token is attached, never pass `-L` to curl so `Authorization` cannot leak
-    // across a cross-host 302 redirect (e.g. GitHub API -> pre-signed objects.githubusercontent.com).
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(acc) = accept {
+        headers.push(("Accept".to_string(), acc.to_string()));
+    }
     if let Some(tok) = token {
-        let scratch = ScratchDir::new("agy-cortext-dlhdr")?;
-        let hdr_path = scratch.path().join("headers.txt");
-        let mut cmd = Command::new("curl");
-        crate::config::apply_no_window_flag(&mut cmd);
-        cmd.args(["-sS", "--connect-timeout", "10", "--max-time", "120"]);
-        cmd.args(curl_protocol_args(cfg!(test)));
-        if disable_retry {
-            cmd.args(["--retry", "0"]);
-        }
-        cmd.arg("-D").arg(&hdr_path);
-        cmd.args(["-H", "User-Agent: agy-cortext-updater"]);
-        if let Some(acc) = accept {
-            cmd.args(["-H", &format!("Accept: {acc}")]);
-        }
-        cmd.args(["-K", "-"])
-            .arg("-o")
-            .arg(dest)
-            .arg("--")
-            .arg(url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
+    }
 
-        let mut child = cmd.spawn().context("spawn curl")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let cfg = format_curl_auth_config(tok);
-            if let Err(err) = stdin.write_all(cfg.as_bytes())
-                && err.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(err).context("write curl auth config");
-            }
-        }
-        let output = child.wait_with_output().context("wait for curl")?;
-        if !output.status.success() {
-            let _ = fs::remove_file(dest);
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            bail!("download failed for {url}: {stderr}");
-        }
-        let hdr_raw = fs::read_to_string(&hdr_path).unwrap_or_default();
-        let Some((status, headers)) = parse_last_http_header_block(&hdr_raw) else {
-            let _ = fs::remove_file(dest);
-            bail!("download failed for {url}: missing HTTP headers");
-        };
-        if (200..=299).contains(&status) {
-            return Ok(());
-        }
-        if (300..=399).contains(&status)
-            && let Some(loc) = headers.get("location").map(|s| s.trim()).filter(|s| !s.is_empty())
-        {
-            let _ = fs::remove_file(dest);
-            let allowed_scheme = loc.starts_with("https://")
-                || (cfg!(test) && loc.starts_with("http://"));
-            if !allowed_scheme {
-                bail!("refusing insecure redirect target `{loc}` during download of {url}");
-            }
-            return curl_download_with_opts(loc, dest, None, None, disable_retry);
-        }
+    let policy = updater_ip_policy();
+    let opts = HttpRequestOptions {
+        method: "GET",
+        url,
+        headers: &headers,
+        body: None,
+        user_agent: "agy-cortext-updater",
+        connect_timeout: std::time::Duration::from_secs(10),
+        total_timeout: std::time::Duration::from_secs(120),
+        max_body_bytes: MAX_DOWNLOAD_BYTES,
+        https_only: !cfg!(test),
+        bypass_proxy: is_loopback_url_host(url),
+        follow_redirects: true,
+        max_redirects: DEFAULT_MAX_REDIRECTS,
+        initial_ip_policy: policy,
+        redirect_ip_policy: policy,
+    };
+
+    let status = download_to_file(&opts, dest, MAX_DOWNLOAD_BYTES)
+        .map_err(|err| anyhow!("download failed for {url}: {}", err.message))?;
+    if !(200..=299).contains(&status) {
         let _ = fs::remove_file(dest);
         bail!("download failed for {url}: HTTP {status}");
-    }
-
-    let mut cmd = Command::new("curl");
-    crate::config::apply_no_window_flag(&mut cmd);
-    cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "120"]);
-    cmd.args(curl_protocol_args(cfg!(test)));
-    if disable_retry {
-        cmd.args(["--retry", "0"]);
-    }
-    cmd.args(["-H", "User-Agent: agy-cortext-updater"]);
-    if let Some(acc) = accept {
-        cmd.args(["-H", &format!("Accept: {acc}")]);
-    }
-    cmd.stdin(Stdio::null())
-        .arg("-o")
-        .arg(dest)
-        .arg("--")
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let output = cmd.output().context("wait for curl")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("download failed for {url}: {stderr}");
     }
     Ok(())
 }
@@ -1144,20 +966,20 @@ fn download_release_asset(
             && url_matches_base(api_url, api_base)
         {
             let _ = fs::remove_file(dest);
-            if curl_download_with_opts(api_url, dest, Some("application/octet-stream"), Some(tok), true).is_ok() {
+            if http_download_with_opts(api_url, dest, Some("application/octet-stream"), Some(tok), true).is_ok() {
                 return Ok(());
             }
             let _ = fs::remove_file(dest);
         }
         if web_base.is_some_and(|wb| url_matches_base(&asset.download_url, wb)) {
             let _ = fs::remove_file(dest);
-            if curl_download_with_opts(&asset.download_url, dest, None, Some(tok), true).is_ok() {
+            if http_download_with_opts(&asset.download_url, dest, None, Some(tok), true).is_ok() {
                 return Ok(());
             }
             let _ = fs::remove_file(dest);
         }
     }
-    curl_download_with_opts(&asset.download_url, dest, None, None, false)
+    http_download_with_opts(&asset.download_url, dest, None, None, false)
 }
 
 #[derive(Debug, Clone)]
@@ -1513,7 +1335,7 @@ fn fetch_web_release_assets(web_base: &str, repo_slug: &str, tag: &str, version:
     let base = web_base.trim().trim_end_matches('/');
     let enc_tag = percent_encode_path_segment(tag);
     let url = format!("{base}/{repo_slug}/releases/expanded_assets/{enc_tag}");
-    if let Ok(resp) = curl_request(&HttpRequest {
+    if let Ok(resp) = http_request(&HttpRequest {
         method: "GET",
         url: &url,
         accept: Some("text/html, */*;q=0.8"),
@@ -1535,7 +1357,7 @@ fn fetch_web_release_assets(web_base: &str, repo_slug: &str, tag: &str, version:
 fn fetch_stable_release_via_web(web_base: &str, repo_slug: &str, need_assets: bool) -> Result<ReleaseInfo> {
     let base = web_base.trim().trim_end_matches('/');
     let url = format!("{base}/{repo_slug}/releases/latest");
-    let head = curl_request(&HttpRequest {
+    let head = http_request(&HttpRequest {
         method: "HEAD",
         url: &url,
         accept: None,
@@ -1547,7 +1369,7 @@ fn fetch_stable_release_via_web(web_base: &str, repo_slug: &str, need_assets: bo
     });
     let resp = match head {
         Ok(r) if !matches!(r.status, 405 | 501) => r,
-        _ => curl_request(&HttpRequest {
+        _ => http_request(&HttpRequest {
             method: "GET",
             url: &url,
             accept: None,
@@ -1600,7 +1422,7 @@ fn fetch_stable_release_via_web(web_base: &str, repo_slug: &str, need_assets: bo
 fn fetch_beta_release_via_atom(web_base: &str, repo_slug: &str, need_assets: bool) -> Result<ReleaseInfo> {
     let base = web_base.trim().trim_end_matches('/');
     let url = format!("{base}/{repo_slug}/releases.atom");
-    let resp = curl_request(&HttpRequest {
+    let resp = http_request(&HttpRequest {
         method: "GET",
         url: &url,
         accept: Some("application/atom+xml, application/xml;q=0.9, */*;q=0.8"),
@@ -1686,7 +1508,7 @@ fn fetch_latest_release_with_bases(
         format!("{base}/repos/{repo_slug}/releases/latest")
     };
 
-    let mut resp = curl_request(&HttpRequest {
+    let mut resp = http_request(&HttpRequest {
         method: "GET",
         url: &url,
         accept: Some("application/vnd.github+json"),
@@ -1699,7 +1521,7 @@ fn fetch_latest_release_with_bases(
 
     // If an env token is expired/invalid/scoped and rejected with 401/403, retry anonymously before falling back.
     if token.is_some() && matches!(resp.status, 401 | 403) {
-        resp = curl_request(&HttpRequest {
+        resp = http_request(&HttpRequest {
             method: "GET",
             url: &url,
             accept: Some("application/vnd.github+json"),
@@ -3757,27 +3579,56 @@ mod tests {
     }
 
     #[test]
-    fn curl_args_enforce_https_and_double_dash() {
-        let req = HttpRequest {
-            method: "GET",
-            url: "https://api.github.com/repos/Onyu1551/agy-cortext/releases/latest",
-            accept: Some("application/vnd.github+json"),
-            extra_headers: &[],
-            token: Some("ghp_test"),
-            follow_redirects: true,
-            max_time_secs: 15,
-            max_body_bytes: 1024,
+    fn updater_download_strips_bearer_token_across_302_redirect_and_blocks_ssrf_redirects() {
+        let tmp = TempDir::new().unwrap();
+
+        // Target server simulating pre-signed objects.githubusercontent.com on a distinct port (cross-origin).
+        let (cdn_base, cdn_handle) = spawn_mock_http_server(1, |_m, path, req| {
+            let leaked = req.to_ascii_lowercase().contains("authorization:");
+            if path == "/signed/pkg.bin" && !leaked {
+                let body = "signed-asset-bytes";
+                return format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        });
+
+        // API server redirecting 302 to cdn_base (cross-origin) and another route redirecting to metadata IP.
+        let cdn_url = format!("{cdn_base}/signed/pkg.bin");
+        let (api_base, api_handle) = spawn_mock_http_server(2, move |_m, path, req| {
+            if path == "/repos/owner/repo/releases/assets/1"
+                && req.to_ascii_lowercase().contains("authorization: bearer ghp_secret")
+            {
+                return format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+            if path == "/evil-redirect" {
+                return "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            }
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        });
+
+        let asset = ReleaseAsset {
+            name: "pkg.bin".into(),
+            download_url: format!("{api_base}/fallback"),
+            api_url: Some(format!("{api_base}/repos/owner/repo/releases/assets/1")),
         };
-        let args: Vec<String> = build_curl_request_args(&req, Path::new("headers.txt"), false)
-            .into_iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]), "{args:?}");
-        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]), "{args:?}");
-        assert!(args.contains(&"--tlsv1.2".to_string()), "{args:?}");
-        assert!(!args.contains(&"-L".to_string()), "must never combine -L with bearer token: {args:?}");
-        assert_eq!(args[args.len() - 2], "--", "must place -- immediately before URL: {args:?}");
-        assert_eq!(args[args.len() - 1], req.url);
+        let dest = tmp.path().join("pkg.bin");
+        download_release_asset(&asset, &dest, &api_base, None, Some("ghp_secret")).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "signed-asset-bytes");
+
+        let evil_dest = tmp.path().join("evil.bin");
+        let err = http_download_with_opts(&format!("{api_base}/evil-redirect"), &evil_dest, None, None, true)
+            .unwrap_err();
+        assert!(err.to_string().to_ascii_lowercase().contains("blocked"), "{err:#}");
+        assert!(!evil_dest.exists());
+
+        api_handle.join().unwrap();
+        cdn_handle.join().unwrap();
     }
 
     #[test]

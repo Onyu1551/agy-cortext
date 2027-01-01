@@ -9,6 +9,7 @@ pub mod engram;
 pub mod external_sessions;
 pub mod gateway;
 pub mod hooks;
+pub mod http_client;
 pub mod mcp_ui;
 pub mod repo_id;
 pub mod sessions;

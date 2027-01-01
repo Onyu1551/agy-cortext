@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Strictly read-only self-diagnosis CLI subcommand `agy-cortext doctor [--cwd <path>] [--json] [--probe-gateway]` verifying `engram` binary & `engram.db`, `git` & `~/.agy-cortext/.git` integrity (`is_own_valid_git_repo`) + read-only dirty state, `state.db` `PRAGMA quick_check` / `user_version` / stuck-or-expired consolidation leases, `config.json` validation & redacted `AGY_CORTEXT_*` env overrides, dual-layer `memory_summary.md` v1 structure & `< 10,000 B` / token / char budgets, and optional `--probe-gateway` reusing `probe_gateway_authorized` SSRF/save-before-probe guards; documented in `docs/USER_GUIDE.md`, `docs/USER_GUIDE.zh-CN.md`, and `docs/AI_GUIDE.md`.
 
+### Changed
+- Replaced external `curl` subprocess calls in `gateway.rs` and `updater.rs` (plus test shutdown helpers) with a unified pure-Rust HTTP client module (`http_client.rs`) powered by `ureq 3` (`rustls` + `ring` + OS `platform-verifier` + `gzip`, TLS 1.2+), eliminating runtime `curl` dependencies and temporary header/body files while enabling persistent HTTP/1.1 connection pooling across multi-turn Phase 2 calls.
+
+### Security
+- Added post-DNS IP pinning (`ValidatingResolver`) and manual 301/302/303/307/308 redirect inspection in `http_client.rs`: blocks cloud metadata, link-local, loopback, RFC1918/ULA/CGNAT private IPs (including IPv4-mapped/NAT64 IPv6 and `inet_aton` octal/hex/shorthand literals) and mixed-record DNS rebinding before TCP connect, blocks HTTPS-to-HTTP downgrade and non-http(s) redirect schemes, and strips `Authorization` / `x-api-key` / `Cookie` headers across origins while explicitly allowing user-configured loopback and LAN gateways on the initial hop.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added

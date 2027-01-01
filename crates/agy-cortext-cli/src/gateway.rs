@@ -1,22 +1,16 @@
-//! Direct stateless HTTP gateway client for Phase 1 extraction and Phase 2 multi-turn tool consolidation.
+//! Direct HTTP gateway client for Phase 1 extraction and Phase 2 multi-turn tool consolidation.
 //!
-//! Zero external HTTP/TLS Rust crates: invokes `curl` (matching `updater.rs`),
-//! passes JSON bodies via a private `0600` temporary file (`--data-binary @<path>`)
-//! and headers via a private `0600` temporary config file, both removed on drop via
-//! RAII guards so no credentials ever appear in process argv and large (>64 KB)
-//! payloads never hit stdin pipe deadlocks or `Broken pipe` error masking.
+//! Powered by pure-Rust `ureq` (`rustls`/`ring` + OS `platform-verifier`) via
+//! `crate::http_client` with persistent connection pooling across multi-turn
+//! Phase 2 calls, post-DNS IP pinning, and manual SSRF-hardened redirect inspection
+//! (zero external `curl` subprocess or temp files).
 //!
 //! Design invariant: **NO model ID aliasing or prefix remapping**. Callers fetch
 //! the exact model catalog from `GET <endpoint>/v1/models` and send the user's
 //! chosen model ID verbatim.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +25,10 @@ use crate::config::{
     PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
     REASONING_EFFORT_HIGH, REASONING_EFFORT_LOW, REASONING_EFFORT_MEDIUM,
     is_valid_env_var_name, normalize_phase1_protocol, normalize_reasoning_effort,
+};
+use crate::http_client::{
+    DEFAULT_MAX_REDIRECTS, HttpRequestOptions, IpPolicy, gateway_initial_ip_policy,
+    parse_inet_aton_ipv4, parse_retry_after_header, send_request,
 };
 
 const HEALTH_TIMEOUT_SECS: u64 = 3;
@@ -57,9 +55,8 @@ const MODEL_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const MODEL_CATALOG_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_GATEWAY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const ANTHROPIC_NON_STREAMING_MAX_TOKENS: u64 = 8_192;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static TEMP_SWEEP_ONCE: OnceLock<()> = OnceLock::new();
+const GATEWAY_CONNECT_TIMEOUT_SECS: u64 = 5;
+const GATEWAY_USER_AGENT: &str = concat!("agy-cortext/", env!("CARGO_PKG_VERSION"));
 
 struct CachedModelCatalog {
     fetched_at: Instant,
@@ -276,54 +273,6 @@ fn extract_url_host(url: &str) -> Option<String> {
         return Some(after_bracket[..end].to_string());
     }
     Some(authority.split(':').next().unwrap_or(authority).to_string())
-}
-
-/// Parse a POSIX `inet_aton` IPv4 literal (1–4 dot-separated decimal, `0`-prefixed octal,
-/// or `0x`/`0X`-prefixed hexadecimal parts, e.g. `0251.0376.0251.0376`, `0xa9fea9fe`,
-/// `169.254.43518`, `0x0`). Returns `None` for non-numeric hostnames or out-of-range parts.
-fn parse_inet_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(parts.len());
-    for part in parts {
-        if part.is_empty() {
-            return None;
-        }
-        let val = if let Some(hex_digits) = part
-            .strip_prefix("0x")
-            .or_else(|| part.strip_prefix("0X"))
-        {
-            if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            u64::from_str_radix(hex_digits, 16).ok()?
-        } else if part.len() > 1 && part.starts_with('0') {
-            if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-                return None;
-            }
-            u64::from_str_radix(&part[1..], 8).ok()?
-        } else {
-            if !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            part.parse::<u64>().ok()?
-        };
-        vals.push(val);
-    }
-    let addr: u32 = match vals.as_slice() {
-        [a] if *a <= 0xffff_ffff => *a as u32,
-        [a, b] if *a <= 0xff && *b <= 0xff_ffff => ((*a << 24) | *b) as u32,
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
-            ((*a << 24) | (*b << 16) | *c) as u32
-        }
-        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
-            ((*a << 24) | (*b << 16) | (*c << 8) | *d) as u32
-        }
-        _ => return None,
-    };
-    Some(std::net::Ipv4Addr::from(addr))
 }
 
 /// Returns `true` if `url` targets cloud metadata endpoints or link-local ranges
@@ -685,7 +634,7 @@ pub fn probe_gateway(endpoint: &str, api_key_env: Option<&str>) -> GatewayProbeR
     };
 
     // Best-effort health probe (optional; standard OpenAI / Ollama endpoints may return 404).
-    let health_ok = curl_http(
+    let health_ok = gateway_http(
         "GET",
         &format!("{base}/healthz"),
         &[],
@@ -702,7 +651,7 @@ pub fn probe_gateway(endpoint: &str, api_key_env: Option<&str>) -> GatewayProbeR
     }
 
     let models_url = format!("{base}/v1/models");
-    match curl_http("GET", &models_url, &headers, None, MODELS_TIMEOUT_SECS, is_loopback_url(&base)) {
+    match gateway_http("GET", &models_url, &headers, None, MODELS_TIMEOUT_SECS, is_loopback_url(&base)) {
         Ok((code, body)) if (200..300).contains(&code) => match parse_models_catalog(&body) {
             Ok(models) => {
                 insert_model_catalog_cache(cache_key(&base, api_key_env), models.clone());
@@ -1096,7 +1045,7 @@ fn call_gateway_raw(
                 let body = build_anthropic_messages_body(model, max_output_tokens, req, include_thinking);
                 let sent_thinking = body.get("thinking").is_some();
                 let payload = serde_json::to_vec(&body)?;
-                let (code, resp) = curl_http_with_retry(
+                let (code, resp) = gateway_http_with_retry(
                     "POST",
                     &url,
                     &headers,
@@ -1120,7 +1069,7 @@ fn call_gateway_raw(
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             }
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http_with_retry(
+            let (code, resp) = gateway_http_with_retry(
                 "POST",
                 &format!("{base}/v1/responses"),
                 &headers,
@@ -1152,7 +1101,7 @@ fn call_gateway_raw(
                     use_max_completion_tokens,
                 );
                 let payload = serde_json::to_vec(&body)?;
-                let (code, resp) = curl_http_with_retry(
+                let (code, resp) = gateway_http_with_retry(
                     "POST",
                     &url,
                     &headers,
@@ -2434,7 +2383,7 @@ pub fn call_gateway_tool_turn(
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             }
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http_with_retry(
+            let (code, resp) = gateway_http_with_retry(
                 "POST",
                 &format!("{base}/v1/responses"),
                 &headers,
@@ -2459,7 +2408,7 @@ pub fn call_gateway_tool_turn(
                 let body = build_anthropic_messages_tool_body(&params, include_thinking);
                 let sent_thinking = body.get("thinking").is_some();
                 let payload = serde_json::to_vec(&body)?;
-                let (code, resp) = curl_http_with_retry(
+                let (code, resp) = gateway_http_with_retry(
                     "POST",
                     &url,
                     &headers,
@@ -2494,7 +2443,7 @@ pub fn call_gateway_tool_turn(
                     use_max_completion_tokens,
                 );
                 let payload = serde_json::to_vec(&body)?;
-                let (code, resp) = curl_http_with_retry(
+                let (code, resp) = gateway_http_with_retry(
                     "POST",
                     &url,
                     &headers,
@@ -2532,123 +2481,8 @@ pub fn call_gateway_tool_turn(
     Ok(result)
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn private_gateway_temp_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("agy-cortext-gw");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
-    TEMP_SWEEP_ONCE.get_or_init(|| {
-        let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(3600))
-            .unwrap_or(UNIX_EPOCH);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(meta) = fs::symlink_metadata(&p)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && meta.modified().is_ok_and(|m| m < cutoff)
-                {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
-    });
-    Ok(dir)
-}
-
-fn create_unique_private_file_in(dir: &Path, prefix: &str, ext: &str) -> Result<(TempFileGuard, String, fs::File)> {
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{prefix}-{pid}-{seq}.{ext}");
-        let path = dir.join(&name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(file) => return Ok((TempFileGuard(path), name, file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err).with_context(|| format!("create private temp file {}", path.display()));
-            }
-        }
-    }
-    bail!("failed to allocate unique private temporary file for {prefix}")
-}
-
-fn strip_header_crlf(s: &str) -> String {
-    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
-}
-
-fn create_private_curl_config_in(
-    dir: &Path,
-    headers: &[(String, String)],
-) -> Result<Option<(TempFileGuard, String)>> {
-    if headers.is_empty() {
-        return Ok(None);
-    }
-    let (guard, name, mut file) = create_unique_private_file_in(dir, "agy-cortext-curl", "cfg")?;
-    for (k, v) in headers {
-        let clean_k = strip_header_crlf(k).trim().to_string();
-        if clean_k.is_empty() {
-            continue;
-        }
-        let clean_v = strip_header_crlf(v);
-        let escaped = clean_v.replace('\\', "\\\\").replace('"', "\\\"");
-        writeln!(file, "header = \"{clean_k}: {escaped}\"")?;
-    }
-    file.flush()?;
-    Ok(Some((guard, name)))
-}
-
-fn create_private_request_body_file_in(dir: &Path, bytes: &[u8]) -> Result<(TempFileGuard, String)> {
-    let (guard, name, mut file) = create_unique_private_file_in(dir, "agy-cortext-body", "json")?;
-    file.write_all(bytes)
-        .with_context(|| format!("write request body temp file {}", guard.0.display()))?;
-    file.flush()
-        .with_context(|| format!("flush request body temp file {}", guard.0.display()))?;
-    Ok((guard, name))
-}
-
 fn is_retryable_http_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
-}
-
-fn is_retryable_curl_exit(code: Option<i32>) -> bool {
-    matches!(code, Some(28 | 52 | 56))
-}
-
-fn parse_retry_after_secs(headers_raw: &str) -> Option<u64> {
-    let mut found = None;
-    for line in headers_raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("retry-after")
-            && let Ok(secs) = val.trim().parse::<u64>()
-        {
-            found = Some(secs.min(MAX_RETRY_AFTER_SECS));
-        }
-    }
-    found
 }
 
 fn compute_retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
@@ -2666,7 +2500,7 @@ fn compute_retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duratio
     Duration::from_millis((base_ms.saturating_add(jitter_ms)).min(MAX_RETRY_AFTER_SECS * 1000))
 }
 
-fn curl_http_with_retry(
+fn gateway_http_with_retry(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -2675,7 +2509,7 @@ fn curl_http_with_retry(
     bypass_proxy: bool,
 ) -> Result<(u16, String)> {
     for attempt in 0..=MAX_GATEWAY_RETRIES {
-        match curl_http_once(method, url, headers, body, timeout_secs, bypass_proxy) {
+        match gateway_http_once(method, url, headers, body, timeout_secs, bypass_proxy) {
             Ok((code, resp_body, retry_after)) => {
                 if is_retryable_http_status(code) && attempt < MAX_GATEWAY_RETRIES {
                     std::thread::sleep(compute_retry_delay(attempt, retry_after));
@@ -2683,8 +2517,8 @@ fn curl_http_with_retry(
                 }
                 return Ok((code, resp_body));
             }
-            Err((exit_code, err)) => {
-                if is_retryable_curl_exit(exit_code) && attempt < MAX_GATEWAY_RETRIES {
+            Err((retryable, err)) => {
+                if retryable && attempt < MAX_GATEWAY_RETRIES {
                     std::thread::sleep(compute_retry_delay(attempt, None));
                     continue;
                 }
@@ -2695,7 +2529,7 @@ fn curl_http_with_retry(
     unreachable!("retry loop always returns on attempt == MAX_GATEWAY_RETRIES")
 }
 
-fn curl_http(
+fn gateway_http(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -2703,119 +2537,44 @@ fn curl_http(
     timeout_secs: u64,
     bypass_proxy: bool,
 ) -> Result<(u16, String)> {
-    curl_http_once(method, url, headers, body, timeout_secs, bypass_proxy)
+    gateway_http_once(method, url, headers, body, timeout_secs, bypass_proxy)
         .map(|(code, body, _)| (code, body))
         .map_err(|(_, err)| err)
 }
 
-type CurlOnceResult = std::result::Result<(u16, String, Option<u64>), (Option<i32>, anyhow::Error)>;
+type HttpOnceResult = std::result::Result<(u16, String, Option<u64>), (bool, anyhow::Error)>;
 
-fn curl_http_once(
+fn gateway_http_once(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
     timeout_secs: u64,
     bypass_proxy: bool,
-) -> CurlOnceResult {
-    let priv_dir = private_gateway_temp_dir().map_err(|e| (None, e))?;
-    let header_cfg = create_private_curl_config_in(&priv_dir, headers).map_err(|e| (None, e))?;
-    let body_guard = match body {
-        Some(bytes) => Some(create_private_request_body_file_in(&priv_dir, bytes).map_err(|e| (None, e))?),
-        None => None,
+) -> HttpOnceResult {
+    let opts = HttpRequestOptions {
+        method,
+        url,
+        headers,
+        body,
+        user_agent: GATEWAY_USER_AGENT,
+        connect_timeout: Duration::from_secs(GATEWAY_CONNECT_TIMEOUT_SECS),
+        total_timeout: Duration::from_secs(timeout_secs.max(1)),
+        max_body_bytes: MAX_GATEWAY_RESPONSE_BYTES,
+        https_only: false,
+        bypass_proxy,
+        follow_redirects: true,
+        max_redirects: DEFAULT_MAX_REDIRECTS,
+        initial_ip_policy: gateway_initial_ip_policy(url),
+        redirect_ip_policy: IpPolicy::PublicOnly,
     };
-    let (dump_guard, dump_name, dump_file) =
-        create_unique_private_file_in(&priv_dir, "agy-cortext-hdr", "txt").map_err(|e| (None, e))?;
-    drop(dump_file);
-
-    let mut cmd = Command::new("curl");
-    crate::config::apply_no_window_flag(&mut cmd);
-    cmd.current_dir(&priv_dir);
-    cmd.args([
-        "-sS",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "-g",
-        "--connect-timeout",
-        "5",
-        "--max-time",
-        &timeout_secs.to_string(),
-    ]);
-    cmd.arg("-D").arg(&dump_name);
-    cmd.args(["-X", method, "-w", "\n%{http_code}"]);
-    if bypass_proxy {
-        cmd.args(["--noproxy", "*"]);
-    }
-    if let Some((_, ref cfg_name)) = header_cfg {
-        cmd.arg("-K").arg(cfg_name);
-    }
-    if let Some((_, ref body_name)) = body_guard {
-        cmd.arg("--data-binary").arg(format!("@{body_name}"));
-    }
-    cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().context("spawn curl").map_err(|e| (None, e))?;
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let cap = (MAX_GATEWAY_RESPONSE_BYTES as u64).saturating_add(1);
-            let _ = out.take(cap).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if stdout_bytes.len() > MAX_GATEWAY_RESPONSE_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
+    match send_request(&opts) {
+        Ok(resp) => {
+            let retry_after = parse_retry_after_header(&resp.headers, MAX_RETRY_AFTER_SECS);
+            Ok((resp.status, resp.body_string_lossy(), retry_after))
         }
-        return Err((
-            None,
-            anyhow!(
-                "gateway response exceeded {} MiB safety limit",
-                MAX_GATEWAY_RESPONSE_BYTES / (1024 * 1024)
-            ),
-        ));
+        Err(err) => Err((err.retryable, anyhow!("{}", err.message))),
     }
-
-    let status = child.wait().context("wait for curl").map_err(|e| (None, e))?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if !status.success() {
-        let exit_code = status.code();
-        let stderr = redact_text(String::from_utf8_lossy(&stderr_bytes).trim());
-        return Err((exit_code, anyhow!("curl failed (exit {status}): {stderr}")));
-    }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let (resp_body, status_str) = stdout
-        .rsplit_once('\n')
-        .ok_or_else(|| (None, anyhow!("unexpected curl output format")))?;
-    let code: u16 = status_str
-        .trim()
-        .parse()
-        .with_context(|| format!("parse HTTP status code {status_str:?}"))
-        .map_err(|e| (None, e))?;
-    let retry_after = fs::read_to_string(&dump_guard.0)
-        .ok()
-        .and_then(|raw| parse_retry_after_secs(&raw));
-    Ok((code, resp_body.to_string(), retry_after))
 }
 
 #[cfg(test)]
@@ -2922,28 +2681,22 @@ mod tests {
         let resp_sse_trunc = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
         assert!(parse_openai_responses_body(resp_sse_trunc).unwrap_err().to_string().contains("incomplete"));
 
-        assert_eq!(parse_retry_after_secs("HTTP/1.1 429 Too Many\r\nRetry-After: 4\r\n\r\n"), Some(4));
-        assert_eq!(parse_retry_after_secs("retry-after: 999\r\n"), Some(MAX_RETRY_AFTER_SECS));
-        assert_eq!(parse_retry_after_secs("HTTP/1.1 500 Err\r\n\r\n"), None);
+        let mut h1 = HashMap::new();
+        h1.insert("retry-after".to_string(), "4".to_string());
+        assert_eq!(parse_retry_after_header(&h1, MAX_RETRY_AFTER_SECS), Some(4));
+
+        let mut h2 = HashMap::new();
+        h2.insert("retry-after".to_string(), "999".to_string());
+        assert_eq!(parse_retry_after_header(&h2, MAX_RETRY_AFTER_SECS), Some(MAX_RETRY_AFTER_SECS));
+
+        assert_eq!(parse_retry_after_header(&HashMap::new(), MAX_RETRY_AFTER_SECS), None);
 
         assert!(is_retryable_http_status(429));
         assert!(is_retryable_http_status(503));
         assert!(!is_retryable_http_status(400));
-        assert!(is_retryable_curl_exit(Some(28)));
-        assert!(is_retryable_curl_exit(Some(52)));
-        assert!(is_retryable_curl_exit(Some(56)));
-        assert!(!is_retryable_curl_exit(Some(7)));
-
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let (cfg, _name) = create_private_curl_config_in(
-            tmp_dir.path(),
-            &[("X-Test\r\nInjected".into(), "a\r\nb\"c".into())],
-        )
-        .unwrap()
-        .unwrap();
-        let content = fs::read_to_string(&cfg.0).unwrap();
-        assert_eq!(content.lines().count(), 1);
-        assert!(content.contains("X-TestInjected: ab\\\"c"), "{content}");
+        assert_eq!(gateway_initial_ip_policy("http://127.0.0.1:8241"), IpPolicy::GatewayLoopback);
+        assert_eq!(gateway_initial_ip_policy("http://192.168.1.50:8241"), IpPolicy::GatewaySavedPrivate);
+        assert_eq!(gateway_initial_ip_policy("https://api.example.com"), IpPolicy::PublicOnly);
     }
 
     #[test]
@@ -3426,25 +3179,27 @@ mod tests {
     }
 
     #[test]
-    fn request_body_temp_file_handles_large_payloads_and_cleans_up_on_drop() {
-        // >128 KB payload (exceeds 64 KB Linux pipe buffer)
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let large_payload = vec![b'x'; 140 * 1024];
-        let path = {
-            let (guard, _name) = create_private_request_body_file_in(tmp_dir.path(), &large_payload).unwrap();
-            let p = guard.0.clone();
-            assert!(p.exists());
-            let written = fs::read(&p).unwrap();
-            assert_eq!(written.len(), large_payload.len());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
+    fn gateway_probe_blocks_metadata_redirect_ssrf() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
-            p
-        };
-        assert!(!path.exists(), "TempFileGuard must delete body temp file on drop");
+        });
+        let probe = probe_gateway(&format!("http://{addr}"), None);
+        srv.join().unwrap();
+        assert!(!probe.ok, "metadata redirect must fail probe_gateway");
+        let err = probe.error.unwrap_or_default().to_ascii_lowercase();
+        assert!(err.contains("blocked") || err.contains("ssrf") || err.contains("metadata"), "{err}");
     }
 
     #[test]
@@ -3464,7 +3219,7 @@ mod tests {
     where
         F: Fn(&str, &str, &[u8]) -> Option<(u16, &'static str, String)> + Send + 'static,
     {
-        use std::io::Read;
+        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
@@ -3532,7 +3287,7 @@ mod tests {
     #[test]
     fn loopback_roundtrip_large_payload_cache_and_all_three_tool_protocols() {
         use std::sync::Arc;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // 1. Large (>128 KB) body roundtrip via temp file without pipe deadlock / broken-pipe masking
         let seen_len = Arc::new(AtomicUsize::new(0));
@@ -3542,7 +3297,7 @@ mod tests {
             Some((200, "application/json", r#"{"ok":true}"#.to_string()))
         });
         let big_body = vec![b'a'; 150 * 1024];
-        let (code, resp) = curl_http_with_retry(
+        let (code, resp) = gateway_http_with_retry(
             "POST",
             &format!("{large_url}/large"),
             &[("Content-Type".into(), "application/octet-stream".into())],

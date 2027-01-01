@@ -6316,9 +6316,12 @@ mod tests {
         assert!(fs::read_to_string(ctx.global_dir().join("memory_summary.md")).unwrap().contains("Always run offline"));
         assert!(fs::read_to_string(ctx.project_dir(&repo.repo_id).join("memory_summary.md")).unwrap().contains("cargo --offline"));
 
-        let _ = std::process::Command::new("curl")
-            .args(["-sS", "--noproxy", "*", &format!("{gw_url}/__stop")])
-            .output();
+        if let Some(addr) = gw_url.strip_prefix("http://")
+            && let Ok(mut s) = std::net::TcpStream::connect(addr)
+        {
+            use std::io::Write;
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        }
         let _ = handle.join();
     }
 
@@ -6564,9 +6567,12 @@ mod tests {
         assert_eq!(efforts[0], (Some(32_768), Some("medium".to_string())));
         assert_eq!(efforts[1], (Some(65_536), Some("low".to_string())));
 
-        let _ = std::process::Command::new("curl")
-            .args(["-sS", "--noproxy", "*", &format!("{gw_url}/__stop")])
-            .output();
+        if let Some(addr) = gw_url.strip_prefix("http://")
+            && let Ok(mut s) = std::net::TcpStream::connect(addr)
+        {
+            use std::io::Write;
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        }
         let _ = handle.join();
     }
 

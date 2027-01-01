@@ -1239,9 +1239,11 @@ where
 }
 
 fn shutdown_mock_gateway(url: &str, handle: std::thread::JoinHandle<()>) {
-    let _ = Command::new("curl")
-        .args(["-sS", "--noproxy", "*", &format!("{url}/__shutdown")])
-        .output();
+    if let Some(addr) = url.strip_prefix("http://")
+        && let Ok(mut s) = std::net::TcpStream::connect(addr)
+    {
+        let _ = s.write_all(b"GET /__shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    }
     let _ = handle.join();
 }
 
