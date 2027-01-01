@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 use anyhow::Result;
 use codex_memory_core::local_backend::{
