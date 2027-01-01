@@ -464,9 +464,6 @@ fn extract_explicit_scope_prefix(summary_md: &str, match_start: usize) -> Option
     if normalized.is_empty() || normalized == "." {
         return None;
     }
-    if normalized == "global" || normalized.ends_with("/global") {
-        return Some("global".to_string());
-    }
     if let Some(rest) = normalized.strip_prefix("projects/")
         && !rest.is_empty()
         && !rest.contains('/')
@@ -478,6 +475,9 @@ fn extract_explicit_scope_prefix(summary_md: &str, match_start: usize) -> Option
         && !rest.contains('/')
     {
         return Some(format!("projects/{rest}"));
+    }
+    if normalized == "global" || normalized.ends_with("/global") {
+        return Some("global".to_string());
     }
     Some(normalized.to_string())
 }
@@ -1192,6 +1192,35 @@ Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summar
             "windows backslash project citation missed: {proj_cited:?}"
         );
         assert!(!proj_cited.contains("missing_bold.md"));
+    }
+
+    #[test]
+    fn citation_parser_distinguishes_projects_global_from_global() {
+        let md = "\
+- See projects/global/rollout_summaries/proj_global_only.md
+- See /home/alice/.agy-cortext/projects/global/rollout_summaries/abs_proj_global.md
+- See global/rollout_summaries/root_global_only.md
+- See /home/alice/.agy-cortext/global/rollout_summaries/abs_root_global.md
+";
+        let proj_global_cited = extract_local_cited_rollout_filenames(md, "projects/global");
+        assert_eq!(
+            proj_global_cited,
+            HashSet::from([
+                "proj_global_only.md".to_string(),
+                "abs_proj_global.md".to_string(),
+            ]),
+            "projects/global citations must not be misclassified as global"
+        );
+
+        let root_global_cited = extract_local_cited_rollout_filenames(md, "global");
+        assert_eq!(
+            root_global_cited,
+            HashSet::from([
+                "root_global_only.md".to_string(),
+                "abs_root_global.md".to_string(),
+            ]),
+            "global citations must ignore cross-scope projects/global citations"
+        );
     }
 
     #[test]

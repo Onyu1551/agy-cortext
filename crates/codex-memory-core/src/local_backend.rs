@@ -288,7 +288,7 @@ impl LocalMemoriesBackend {
     }
 
     fn is_blocked_runtime_top_level(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
+        let lower = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
         if lower == "config.json"
             || lower.starts_with("config.json.")
             || lower.starts_with("state.db")
@@ -375,7 +375,11 @@ impl LocalMemoriesBackend {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name.contains(':') || crate::is_windows_reserved_name(name) {
+                if name.contains(':')
+                    || name.ends_with(' ')
+                    || name.ends_with('.')
+                    || crate::is_windows_reserved_name(name)
+                {
                     continue;
                 }
                 if at_root && self.is_blocked_runtime_top_level(name) {
@@ -658,6 +662,12 @@ impl LocalMemoriesBackend {
                     return Err(MemoriesBackendError::invalid_path(
                         relative_path,
                         "must not contain NTFS alternate data stream separators (`:`)",
+                    ));
+                }
+                if s.ends_with(' ') || s.ends_with('.') {
+                    return Err(MemoriesBackendError::invalid_path(
+                        relative_path,
+                        "must not end with a trailing space or dot",
                     ));
                 }
                 if crate::is_windows_reserved_name(&s) {
@@ -999,7 +1009,11 @@ fn search_entries(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.contains(':') || crate::is_windows_reserved_name(name) {
+            if name.contains(':')
+                || name.ends_with(' ')
+                || name.ends_with('.')
+                || crate::is_windows_reserved_name(name)
+            {
                 continue;
             }
             if at_root && backend.is_blocked_runtime_top_level(name) {
@@ -1818,7 +1832,7 @@ mod tests {
             );
         }
 
-        // NTFS ADS `:` and Windows reserved device names must be blocked.
+        // NTFS ADS `:`, Windows reserved device names, and trailing spaces/dots must be blocked.
         for bad in [
             "global/memory_summary.md:secret",
             "CON",
@@ -1828,6 +1842,14 @@ mod tests {
             "global/PRN",
             "global/COM1.md",
             "global/lpt9.md",
+            "config.json ",
+            "config.json.",
+            "update-state.json ",
+            "workspace.lock.",
+            "phase2_workspace_diff.md ",
+            "global /memory_summary.md",
+            "global./memory_summary.md",
+            "global/memory_summary.md ",
         ] {
             assert!(
                 matches!(
@@ -1839,7 +1861,17 @@ mod tests {
                     }),
                     Err(MemoriesBackendError::InvalidPath { .. })
                 ),
-                "expected InvalidPath for {bad:?}"
+                "expected InvalidPath on read for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    backend.list(ListMemoriesRequest {
+                        path: Some(bad.into()),
+                        ..Default::default()
+                    }),
+                    Err(MemoriesBackendError::InvalidPath { .. })
+                ),
+                "expected InvalidPath on list for {bad:?}"
             );
         }
     }

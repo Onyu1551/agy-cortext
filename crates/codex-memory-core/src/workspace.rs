@@ -2015,6 +2015,43 @@ mod tests {
             "expected projects/global missing summary error, got: {err}"
         );
 
+        // A missing local explicit citation `projects/global/rollout_summaries/missing.md`
+        // inside `projects/global/memory_summary.md` MUST be caught (not misclassified as `global`).
+        let proj_global_dangling = "v1\n\n## User Profile\nProjGlobal\n\n## User preferences\n- Brief\n\n## General Tips\n- Tip\n\n## What's in Memory\n- projects/global/rollout_summaries/missing_proj_global.md — missing\n";
+        fs::write(root.join("projects/global/memory_summary.md"), proj_global_dangling).unwrap();
+        let dangling_err = validate_consolidation_workspace_strict(
+            &root,
+            "demo__12345678",
+            TokenBudgets::default(),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dangling_err.contains(
+                "projects/global/memory_summary.md cites missing rollout summary: rollout_summaries/missing_proj_global.md"
+            ),
+            "expected projects/global dangling citation error, got: {dangling_err}"
+        );
+
+        // Fixing `projects/global/memory_summary.md` and adding a valid cross-scope citation
+        // from `global/memory_summary.md` to `projects/global/rollout_summaries/2026-12-25_proj.md`
+        // MUST pass strict validation (must NOT falsely fail as a missing `global` rollout).
+        let proj_global_valid = "v1\n\n## User Profile\nProjGlobal\n\n## User preferences\n- Brief\n\n## General Tips\n- Tip\n\n## What's in Memory\n- projects/global/rollout_summaries/2026-12-25_proj.md — ok\n";
+        let global_with_cross_ref = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Cross-ref projects/global/rollout_summaries/2026-12-25_proj.md\n\n## What's in Memory\n- Item\n";
+        fs::write(root.join("projects/global/memory_summary.md"), proj_global_valid).unwrap();
+        fs::write(root.join("global/memory_summary.md"), global_with_cross_ref).unwrap();
+        assert!(
+            validate_consolidation_workspace_strict(
+                &root,
+                "demo__12345678",
+                TokenBudgets::default(),
+                &[],
+            )
+            .is_ok(),
+            "valid cross-scope citation to projects/global from global/memory_summary.md must pass"
+        );
+
         // Dynamic fence length prevents embedded triple backticks from closing diff fence.
         let diff = WorkspaceDiff {
             changes: vec![WorkspaceChange {
