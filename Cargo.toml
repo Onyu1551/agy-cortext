@@ -30,3 +30,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 codex-memory-core = { path = "crates/codex-memory-core" }
 agy-cortext-cli = { path = "crates/agy-cortext-cli" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

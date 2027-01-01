@@ -158,20 +158,92 @@ pub fn run_hook_on_input(kind: HookKind, raw: &str, ctx: &Ctx) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Fast predicate matching payloads that `usage_events` could possibly track.
+/// Returning `false` lets `PostToolUse` short-circuit to `{}` before constructing `Ctx`.
+pub(crate) fn is_post_tool_use_candidate(input: &Value) -> bool {
+    if is_subagent_session(input) {
+        return false;
+    }
+    if input
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(tool_call) = input.get("toolCall") else {
+        return false;
+    };
+    let name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "read_file"
+        | "view_file"
+        | "view_file_outline"
+        | "view_code_item"
+        | "read_resource"
+        | "run_command" => true,
+        "call_mcp_tool" => {
+            if engram_read_tool_of(tool_call).is_some() {
+                return true;
+            }
+            let args = tool_args(tool_call);
+            let mcp_tool = arg_str(args.as_ref(), &["ToolName", "toolName", "tool_name", "tool"])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            mcp_tool.ends_with("fast_read_slices") || mcp_tool.ends_with("fast_batch_search")
+        }
+        n if n.ends_with("fast_read_slices") || n.ends_with("fast_batch_search") => true,
+        _ => engram_read_tool_of(tool_call).is_some(),
+    }
+}
+
+/// Run `PostToolUse` on raw stdin, lazily invoking `make_ctx` only for tracked candidate tools.
+pub(crate) fn run_post_tool_use_with_ctx<F>(raw: &str, make_ctx: F) -> String
+where
+    F: FnOnce() -> Ctx,
+{
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value> {
+        let Some(input) = parse_lean_hook_input(raw)? else {
+            return Ok(json!({}));
+        };
+        if !is_post_tool_use_candidate(&input) {
+            return Ok(json!({}));
+        }
+        let ctx = make_ctx();
+        post_tool_use(&input, &ctx)
+    }));
+    match result {
+        Ok(Ok(v)) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
+        Ok(Err(err)) => {
+            eprintln!("agy-cortext hook: {err:#}");
+            "{}".to_string()
+        }
+        Err(_) => {
+            eprintln!("agy-cortext hook: internal panic; returning {{}}");
+            "{}".to_string()
+        }
+    }
+}
+
 /// Entry point used by `main`: read stdin, run, print exactly one JSON line.
 pub fn run_hook_stdio(kind: HookKind) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(MAX_STDIN_BYTES).read_to_string(&mut raw);
-    // PreToolUse never needs config.json or environment context; skip Ctx::from_env() on hot path.
-    let out = if kind == HookKind::PreToolUse {
-        catch_unwind(|| match parse_lean_hook_input(&raw) {
+    let out = match kind {
+        // PreToolUse never needs config.json or environment context; skip Ctx::from_env() on hot path.
+        HookKind::PreToolUse => catch_unwind(|| match parse_lean_hook_input(&raw) {
             Ok(Some(input)) => serde_json::to_string(&pre_tool_use(&input)).unwrap_or_else(|_| "{}".into()),
             _ => "{}".to_string(),
         })
-        .unwrap_or_else(|_| "{}".to_string())
-    } else {
-        catch_unwind(|| run_hook_on_input(kind, &raw, &Ctx::from_env()))
-            .unwrap_or_else(|_| "{}".to_string())
+        .unwrap_or_else(|_| "{}".to_string()),
+        // PostToolUse never reads config.json; short-circuit non-candidates before building env-only Ctx.
+        HookKind::PostToolUse => run_post_tool_use_with_ctx(&raw, Ctx::from_env_without_config),
+        HookKind::SessionStart => catch_unwind(|| run_hook_on_input(kind, &raw, &Ctx::from_env()))
+            .unwrap_or_else(|_| "{}".to_string()),
     };
     println!("{out}");
 }
@@ -2204,5 +2276,66 @@ mod tests {
         for tc in spoofed {
             assert_eq!(pre_tool_use(&json!({"toolCall": tc})), json!({}), "must reject spoofed prefix: {tc}");
         }
+    }
+
+    #[test]
+    fn post_tool_use_fast_path_short_circuits_non_candidates_before_ctx() {
+        let tmp = TempDir::new().unwrap();
+        let mem_file = tmp.path().join(".agy-cortext/global/memory_summary.md");
+        let non_candidates = [
+            "".to_string(),
+            "not json".to_string(),
+            "{}".to_string(),
+            json!({"toolCall": {"name": "write_file", "args": {"Path": mem_file}}}).to_string(),
+            json!({"toolCall": {"name": "edit_file", "args": {"Path": mem_file}}}).to_string(),
+            json!({"toolCall": {"name": "mem_save", "args": {"title": "x"}}}).to_string(),
+            json!({"toolCall": {"name": "mcp_agy-cortext_agy-cortext-ui_memory_read", "args": {"path": "global/memory_summary.md"}}}).to_string(),
+            json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "github", "ToolName": "create_issue"}}}).to_string(),
+            json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "engram", "ToolName": "mem_save"}}}).to_string(),
+            json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "agy-cortext_agy-cortext-ui", "ToolName": "memory_read"}}}).to_string(),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": mem_file}}, "conversationId": "sub-1", "rootConversationId": "root-1"}).to_string(),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": mem_file}}, "error": "permission denied"}).to_string(),
+        ];
+        for raw in &non_candidates {
+            let mut ctx_calls = 0usize;
+            let out = run_post_tool_use_with_ctx(raw, || {
+                ctx_calls += 1;
+                ctx(&tmp)
+            });
+            assert_eq!(out, "{}", "{raw}");
+            assert_eq!(ctx_calls, 0, "must short-circuit before constructing Ctx for {raw}");
+        }
+
+        // Unrelated candidate tools (read_file / run_command outside memory_root) still never create state.db.
+        let c = ctx(&tmp);
+        for raw in [
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "/etc/passwd"}}}).to_string(),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls -la"}}}).to_string(),
+        ] {
+            let out = run_post_tool_use_with_ctx(&raw, || c.clone());
+            assert_eq!(out, "{}");
+        }
+        assert!(!c.state_db_path().exists(), "unrelated candidates must not open or create state.db");
+
+        // Real tracked memory & Engram events invoke make_ctx and persist usage cleanly.
+        let tracked = [
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-cortext/global/memory_summary.md"}}}).to_string(),
+            json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "agy-fast", "ToolName": "fast_read_slices", "Arguments": {"outlines": ["~/.agy-cortext/projects/p__12345678/memory_summary.md"]}}}}).to_string(),
+            json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "engram", "ToolName": "mem_search", "Arguments": {"project": "p__12345678"}}}}).to_string(),
+        ];
+        for raw in &tracked {
+            let mut ctx_calls = 0usize;
+            let out = run_post_tool_use_with_ctx(raw, || {
+                ctx_calls += 1;
+                c.clone()
+            });
+            assert_eq!(out, "{}");
+            assert_eq!(ctx_calls, 1, "tracked candidate must construct Ctx once: {raw}");
+        }
+        let db = StateDb::open_readonly(&c.state_db_path()).unwrap().unwrap();
+        let usage = db.all_usage().unwrap();
+        assert_eq!(usage["file:global/memory_summary.md"].usage_count, 1);
+        assert_eq!(usage["file:projects/p__12345678/memory_summary.md"].usage_count, 1);
+        assert_eq!(usage["engram:mem_search:p__12345678"].usage_count, 1);
     }
 }

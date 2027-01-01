@@ -3084,3 +3084,82 @@ fn hook_skips_windows_old_binary_disk_sweep() {
         "non-hook invocation should sweep stale .old.* binaries"
     );
 }
+
+#[test]
+fn post_tool_use_skips_config_json_io_and_honors_env_overrides() {
+    let env = Env::new();
+    let custom_mem = env.home.join("custom-cortext-root");
+    fs::create_dir_all(env.memory_root()).unwrap();
+    fs::create_dir_all(&custom_mem).unwrap();
+    // Corrupt config.json in BOTH default and custom AGY_CORTEXT_HOME; any config.json read
+    // logs a warning to stderr, proving zero config I/O when stderr remains empty.
+    fs::write(env.memory_root().join("config.json"), "{corrupt default config!!!").unwrap();
+    fs::write(custom_mem.join("config.json"), "{corrupt custom config!!!").unwrap();
+
+    // Seed Engram observation in custom ENGRAM_DATA_DIR to verify topic heat attribution.
+    let econn = Connection::open(env.engram_dir.join("engram.db")).unwrap();
+    econn
+        .execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY, content TEXT, topic_key TEXT, deleted_at TEXT);
+             INSERT INTO observations VALUES (7, 'consolidated note', 'consolidated/p__12345678/2026-12-25_demo', NULL);",
+        )
+        .unwrap();
+    drop(econn);
+
+    let extra = [("AGY_CORTEXT_HOME", custom_mem.to_str().unwrap())];
+
+    // 1) Unrelated / subagent / error / non-tracked payloads must emit empty stderr & never touch state.db.
+    let mem_file = custom_mem.join("projects/p__12345678/memory_summary.md");
+    let ignored_payloads = [
+        json!({"toolCall": {"name": "read_file", "args": {"Path": "/etc/passwd"}}}),
+        json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls -la"}}}),
+        json!({"toolCall": {"name": "write_file", "args": {"Path": mem_file.to_str().unwrap()}}}),
+        json!({"toolCall": {"name": "read_file", "args": {"Path": mem_file.to_str().unwrap()}}, "conversationId": "sub-1", "rootConversationId": "root-1"}),
+        json!({"toolCall": {"name": "read_file", "args": {"Path": mem_file.to_str().unwrap()}}, "error": "boom"}),
+    ];
+    for payload in &ignored_payloads {
+        let out = env.run_with_env(&["hook", "post-tool-use"], Some(&payload.to_string()), &extra);
+        assert!(out.status.success(), "{payload}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "{payload}");
+        assert!(
+            out.stderr.is_empty(),
+            "PostToolUse must never read config.json (stderr was {:?}) for {payload}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        !custom_mem.join("state.db").exists() && !env.memory_root().join("state.db").exists(),
+        "unrelated/ignored PostToolUse must not create state.db"
+    );
+
+    // 2) Real memory file read under custom AGY_CORTEXT_HOME & Engram recall under custom ENGRAM_DATA_DIR
+    //    must record usage without reading config.json.
+    let tracked_payloads = [
+        json!({"toolCall": {"name": "read_file", "args": {"Path": mem_file.to_str().unwrap()}}}),
+        json!({"toolCall": {"name": "mcp_engram_mem_get_observation", "args": {"id": 7}}}),
+    ];
+    for payload in &tracked_payloads {
+        let out = env.run_with_env(&["hook", "post-tool-use"], Some(&payload.to_string()), &extra);
+        assert!(out.status.success(), "{payload}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "{payload}");
+        assert!(
+            out.stderr.is_empty(),
+            "PostToolUse active path must not read config.json (stderr was {:?}) for {payload}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!env.memory_root().join("state.db").exists(), "must write to custom AGY_CORTEXT_HOME, not default");
+    let conn = Connection::open(custom_mem.join("state.db")).unwrap();
+    let f_cnt: i64 = conn
+        .query_row("SELECT usage_count FROM memory_usage WHERE item_key = 'file:projects/p__12345678/memory_summary.md'", [], |r| r.get(0))
+        .unwrap();
+    let e_cnt: i64 = conn
+        .query_row("SELECT usage_count FROM memory_usage WHERE item_key = 'engram:7'", [], |r| r.get(0))
+        .unwrap();
+    let t_cnt: i64 = conn
+        .query_row("SELECT usage_count FROM memory_usage WHERE item_key = 'topic:consolidated/p__12345678/2026-12-25_demo'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(f_cnt, 1);
+    assert_eq!(e_cnt, 1);
+    assert_eq!(t_cnt, 1);
+}

@@ -27,10 +27,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -44,6 +44,110 @@ jobs:
 
       - name: Verify embedded UI bundle is up-to-date
         run: git diff --exit-code ui/dist/index.html
+
+      - name: Lint and test Unix installer script
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh
+          if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
+            shellcheck -S warning scripts/install.sh
+          fi
+          bash scripts/install.sh --help | grep -q -- '--from-source'
+          AGY_CORTEXT_INSTALL_SOURCE_ONLY=1 source scripts/install.sh
+          TMP_TEST="$(mktemp -d "${TMPDIR:-/tmp}/agy-install-ci.XXXXXX")"
+          trap 'rm -rf "$TMP_TEST"' EXIT
+          mkdir -p "$TMP_TEST/src/bin" "$TMP_TEST/src/plugin/assets"
+          printf '#!/bin/sh\necho ok\n' > "$TMP_TEST/src/bin/agy-cortext"
+          printf '{"name":"agy-cortext"}\n' > "$TMP_TEST/src/plugin/plugin.json"
+          printf '<svg/>\n' > "$TMP_TEST/src/plugin/assets/logo.svg"
+          tar -czf "$TMP_TEST/ok.tar.gz" -C "$TMP_TEST/src" bin plugin
+          extract_tar_gz_safe "$TMP_TEST/ok.tar.gz" "$TMP_TEST/out_ok"
+          test -f "$TMP_TEST/out_ok/bin/agy-cortext"
+          test -f "$TMP_TEST/out_ok/plugin/assets/logo.svg"
+          h="$(compute_sha256 "$TMP_TEST/ok.tar.gz")"
+          printf '%s  ok.tar.gz\n' "$h" > "$TMP_TEST/SHA256SUMS.txt"
+          assert_sha256_match "$TMP_TEST/ok.tar.gz" "$TMP_TEST/SHA256SUMS.txt" "ok.tar.gz"
+          python3 - "$TMP_TEST" <<'PYEOF'
+          import io, os, sys, tarfile
+          base = sys.argv[1]
+          def make_tar(path, entries):
+              with tarfile.open(path, "w:gz") as tf:
+                  for name, kind, data in entries:
+                      ti = tarfile.TarInfo(name=name)
+                      if kind == "file":
+                          ti.size = len(data)
+                          tf.addfile(ti, io.BytesIO(data))
+                      elif kind == "symlink":
+                          ti.type = tarfile.SYMTYPE
+                          ti.linkname = data
+                          tf.addfile(ti)
+                      elif kind == "hardlink":
+                          ti.type = tarfile.LNKTYPE
+                          ti.linkname = data
+                          tf.addfile(ti)
+          make_tar(os.path.join(base, "traversal.tar.gz"), [("../escape.txt", "file", b"evil")])
+          make_tar(os.path.join(base, "abs.tar.gz"), [("/tmp/escape.txt", "file", b"evil")])
+          make_tar(os.path.join(base, "symlink.tar.gz"), [("plugin/link", "symlink", "/etc/passwd")])
+          make_tar(os.path.join(base, "hardlink.tar.gz"), [("a.txt", "file", b"x"), ("b.txt", "hardlink", "a.txt")])
+          PYEOF
+          for evil in traversal.tar.gz abs.tar.gz symlink.tar.gz hardlink.tar.gz; do
+            if (extract_tar_gz_safe "$TMP_TEST/$evil" "$TMP_TEST/out_$evil") 2>/dev/null; then
+              echo "::error::extract_tar_gz_safe failed to reject $evil"
+              exit 1
+            fi
+          done
+
+      - name: Lint and test Windows installer script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPath = (Resolve-Path 'scripts/install.ps1').Path
+          $tokens = $null; $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Ensure-Directory','Expand-ZipSafe') }, $true)
+          if ($funcs.Count -ne 2) { throw "Expected Ensure-Directory and Expand-ZipSafe, found $($funcs.Count)" }
+          foreach ($fn in $funcs) { Invoke-Expression $fn.Extent.Text }
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          $tmp = Join-Path ([IO.Path]::GetTempPath()) ("install-ps1-ci-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            $goodZip = Join-Path $tmp "good.zip"
+            $za = [IO.Compression.ZipFile]::Open($goodZip, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+              $e = $za.CreateEntry("plugin/plugin.json")
+              $sw = New-Object IO.StreamWriter($e.Open())
+              $sw.Write('{"name":"agy-cortext"}')
+              $sw.Dispose()
+            } finally { $za.Dispose() }
+            $goodOut = Join-Path $tmp "good-out"
+            Expand-ZipSafe -ZipPath $goodZip -DestDir $goodOut
+            if (-not (Test-Path (Join-Path $goodOut "plugin\plugin.json"))) { throw "good.zip extraction failed" }
+
+            $badZip = Join-Path $tmp "slip.zip"
+            $za2 = [IO.Compression.ZipFile]::Open($badZip, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+              $e2 = $za2.CreateEntry("../escape.txt")
+              $sw2 = New-Object IO.StreamWriter($e2.Open())
+              $sw2.Write('evil')
+              $sw2.Dispose()
+            } finally { $za2.Dispose() }
+            $rejected = $false
+            try {
+              Expand-ZipSafe -ZipPath $badZip -DestDir (Join-Path $tmp "bad-out")
+            } catch {
+              if ($_.Exception.Message -like "*outside destination directory*") { $rejected = $true } else { throw }
+            }
+            if (-not $rejected) { throw "Expand-ZipSafe failed to reject Zip Slip entry" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

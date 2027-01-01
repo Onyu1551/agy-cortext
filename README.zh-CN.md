@@ -32,64 +32,29 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 
 ### Linux（`x86_64`）与 macOS（`arm64`）
 
-#### 方式一：预编译 Release 脚本
+#### 方式一：一键安装脚本（推荐）
+
+通过 TLS 1.2+ 自动从 GitHub Release 下载 `agy-cortext`（`linux-x86_64` / `darwin-arm64`）与 `engram`，校验 SHA-256 并安全解包，原子安装至 `~/.local/bin`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
 
 ```bash
-set -euo pipefail
-OS="$(uname -s)"; ARCH="$(uname -m)"
-case "${OS}/${ARCH}" in
-  Linux/x86_64) AGY_TARGET="linux-x86_64"; ENGRAM_SUFFIX="linux_amd64.tar.gz" ;;
-  Darwin/arm64) AGY_TARGET="darwin-arm64"; ENGRAM_SUFFIX="darwin_arm64.tar.gz" ;;
-  *) echo "暂不支持该预编译平台: ${OS}/${ARCH}"; exit 1 ;;
-esac
-
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-BIN_DIR="${HOME}/.local/bin"
-mkdir -p "${BIN_DIR}"
-
-sha256_check() {
-  local actual
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$1" | awk '{print $1}')"
-  else
-    actual="$(shasum -a 256 "$1" | awk '{print $1}')"
-  fi
-  [ "$actual" = "$2" ] || { echo "SHA-256 校验失败: $1"; exit 1; }
-}
-
-fetch_asset() {
-  local repo="$1" match="$2" out="$3" name url
-  read -r name url <<<"$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" | python3 -c '
-import json, sys
-m = sys.argv[1].lower()
-for a in json.load(sys.stdin).get("assets", []):
-    if a["name"].lower().endswith(m) or a["name"].lower() == m:
-        print(a["name"], a["browser_download_url"]); break
-' "$match")"
-  [ -n "$name" ] || { echo "未在 $repo 找到匹配 $match 的资源"; exit 1; }
-  curl -fsSL -o "${out}/${name}" "$url"
-  echo "$name"
-}
-
-ENGRAM_TAR="$(fetch_asset Gentleman-Programming/engram "$ENGRAM_SUFFIX" "$TMP")"
-ENGRAM_SUMS="$(fetch_asset Gentleman-Programming/engram "checksums.txt" "$TMP")"
-sha256_check "${TMP}/${ENGRAM_TAR}" "$(awk -v f="$ENGRAM_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${ENGRAM_SUMS}")"
-mkdir -p "${TMP}/engram" && tar -xzf "${TMP}/${ENGRAM_TAR}" -C "${TMP}/engram"
-install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" "${BIN_DIR}/engram"
-
-AGY_TAR="$(fetch_asset Onyu1551/agy-cortext "agy-cortext-${AGY_TARGET}.tar.gz" "$TMP")"
-AGY_SUMS="$(fetch_asset Onyu1551/agy-cortext "SHA256SUMS.txt" "$TMP")"
-sha256_check "${TMP}/${AGY_TAR}" "$(awk -v f="$AGY_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${AGY_SUMS}")"
-mkdir -p "${TMP}/agy" && tar -xzf "${TMP}/${AGY_TAR}" -C "${TMP}/agy"
-install -m 0755 "${TMP}/agy/bin/agy-cortext" "${BIN_DIR}/agy-cortext"
-
-export PATH="${BIN_DIR}:${PATH}"
-agy plugin validate --strict "${TMP}/agy/plugin"
-agy plugin install "${TMP}/agy/plugin"
-engram version && agy-cortext --version && agy plugin list
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-#### 方式二：从源码构建（全平台）
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.1.0`、`--bin-dir ~/.local/bin`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.0
+```
+
+或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
+
+```bash
+git clone https://github.com/Onyu1551/agy-cortext.git
+cd agy-cortext
+./scripts/install.sh --from-source
+```
+
+#### 方式二：手动从源码构建（全平台）
 
 需要 Node.js（`22+`）、Rust stable 与 `engram`（`v3.9.0+`）。
 

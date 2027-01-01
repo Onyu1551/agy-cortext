@@ -1386,58 +1386,17 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Build the context from the process environment and `~/.agy-cortext/config.json`.
-    pub fn from_env() -> Ctx {
-        let home = resolve_home_dir();
-        let mut ctx = Ctx::for_home(&home);
-        // Enable live wall-clock progression in real CLI/server runtime (tests using `for_home` keep deterministic `now`).
-        ctx.live_clock_started = Some(std::time::Instant::now());
-        ctx.use_external_env = true;
-        // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
-        ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
-        if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
-            ctx.memory_root = expand_tilde(&root, &home);
-        }
-        if let Some(dirs) = env::var_os(ENV_BRAIN_DIRS).filter(|v| !v.is_empty()) {
-            ctx.brain_dirs = parse_brain_dirs(&dirs, &home);
-        }
-        if let Some(dir) = non_empty_env(ENV_ENGRAM_DATA_DIR) {
-            ctx.engram_data_dir = expand_tilde(&dir, &home);
-        }
-        if let Some(bin) = non_empty_env(ENV_ENGRAM_BIN).or_else(|| non_empty_env(ENV_ENGRAM_BIN_FALLBACK)) {
-            ctx.engram_bin_override = Some(expand_tilde(&bin, &home));
-        }
-        if let Some(repo) = non_empty_env(ENV_UPDATE_REPO)
-            && is_valid_update_repo_slug(&repo)
-        {
-            ctx.update_repo = repo.trim().to_string();
-        }
-        if let Some(raw) = non_empty_env(ENV_PHASE1_MAX_CHARS)
-            && let Ok(val) = raw.trim().parse::<usize>()
-            && val >= 2_000
-        {
-            ctx.phase1_max_chars = val;
-            ctx.phase1_max_chars_explicit = true;
-        }
-        let cfg_state = load_config_state(&ctx.config_path());
-        ctx.apply_config_state(&cfg_state);
-        ctx
-    }
-
-    /// Context rooted at an explicit home directory (used by tests; reads `config.json` if present, no env vars).
-    pub fn for_home(home: &Path) -> Ctx {
+    /// Construct a default context rooted at `home` with zero filesystem I/O.
+    fn new_defaults(home: PathBuf) -> Ctx {
         let memory_root = home.join(".agy-cortext");
-        let cfg_path = memory_root.join(CONFIG_FILENAME);
-        let cfg_exists = cfg_path.is_file();
-        let cfg_state = load_config_state_with_env(&cfg_path, |_| None);
-        let mut ctx = Ctx {
-            home: home.to_path_buf(),
-            memory_root,
+        Ctx {
             brain_dirs: vec![
                 home.join(".gemini").join("antigravity").join("brain"),
                 home.join(".gemini").join("antigravity-cli").join("brain"),
             ],
             engram_data_dir: home.join(".engram"),
+            home,
+            memory_root,
             engram_bin_override: None,
             auto_consolidate: AutoConsolidateConfig::default(),
             manual_model: DEFAULT_MANUAL_MODEL.to_string(),
@@ -1455,7 +1414,74 @@ impl Ctx {
             phase1_max_chars_explicit: false,
             now: Utc::now(),
             live_clock_started: None,
+        }
+    }
+
+    /// Build a lightweight context purely from process environment variables with zero `config.json` I/O.
+    /// Used on latency-critical hot paths (such as `PostToolUse`) that only need path overrides and wall clock.
+    pub fn from_env_without_config() -> Ctx {
+        Self::from_env_without_config_with(|k| env::var_os(k))
+    }
+
+    pub(crate) fn from_env_without_config_with<F>(env_get: F) -> Ctx
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        let home = resolve_home_dir_with(&env_get);
+        let mut ctx = Ctx::new_defaults(home);
+        // Enable live wall-clock progression in real CLI/server runtime (tests using `for_home` keep deterministic `now`).
+        ctx.live_clock_started = Some(std::time::Instant::now());
+        ctx.use_external_env = true;
+        // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
+        ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
+
+        let non_empty_str = |key: &str| -> Option<String> {
+            env_get(key)
+                .and_then(|v| v.into_string().ok())
+                .filter(|v| !v.trim().is_empty())
         };
+
+        if let Some(root) = non_empty_str(ENV_MEMORY_HOME) {
+            ctx.memory_root = expand_tilde(&root, &ctx.home);
+        }
+        if let Some(dirs) = env_get(ENV_BRAIN_DIRS).filter(|v| !v.is_empty()) {
+            ctx.brain_dirs = parse_brain_dirs(&dirs, &ctx.home);
+        }
+        if let Some(dir) = non_empty_str(ENV_ENGRAM_DATA_DIR) {
+            ctx.engram_data_dir = expand_tilde(&dir, &ctx.home);
+        }
+        if let Some(bin) = non_empty_str(ENV_ENGRAM_BIN).or_else(|| non_empty_str(ENV_ENGRAM_BIN_FALLBACK)) {
+            ctx.engram_bin_override = Some(expand_tilde(&bin, &ctx.home));
+        }
+        if let Some(repo) = non_empty_str(ENV_UPDATE_REPO)
+            && is_valid_update_repo_slug(&repo)
+        {
+            ctx.update_repo = repo.trim().to_string();
+        }
+        if let Some(raw) = non_empty_str(ENV_PHASE1_MAX_CHARS)
+            && let Ok(val) = raw.trim().parse::<usize>()
+            && val >= 2_000
+        {
+            ctx.phase1_max_chars = val;
+            ctx.phase1_max_chars_explicit = true;
+        }
+        ctx
+    }
+
+    /// Build the context from the process environment and `~/.agy-cortext/config.json`.
+    pub fn from_env() -> Ctx {
+        let mut ctx = Ctx::from_env_without_config();
+        let cfg_state = load_config_state(&ctx.config_path());
+        ctx.apply_config_state(&cfg_state);
+        ctx
+    }
+
+    /// Context rooted at an explicit home directory (used by tests; reads `config.json` if present, no env vars).
+    pub fn for_home(home: &Path) -> Ctx {
+        let mut ctx = Ctx::new_defaults(home.to_path_buf());
+        let cfg_path = ctx.config_path();
+        let cfg_exists = cfg_path.is_file();
+        let cfg_state = load_config_state_with_env(&cfg_path, |_| None);
         ctx.apply_config_state(&cfg_state);
         if !cfg_exists {
             ctx.auto_update.auto_enabled = false;
@@ -2300,5 +2326,51 @@ mod tests {
             validate_config_data(&with_token_only).is_err(),
             "embedded user@ in gateway_url must be rejected"
         );
+    }
+
+    #[test]
+    fn from_env_without_config_honors_path_envs_without_reading_config_json() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_mem = home.join("custom-cortext");
+        let custom_engram = tmp.path().join("custom-engram");
+        fs::create_dir_all(home.join(".agy-cortext")).unwrap();
+        fs::create_dir_all(&custom_mem).unwrap();
+        fs::create_dir_all(&custom_engram).unwrap();
+
+        // Put a valid non-default config in custom_mem and corrupt JSON in default ~/.agy-cortext:
+        // from_env_without_config_with must read NEITHER file.
+        let mut non_default = ConfigData::default();
+        non_default.auto_consolidate.model = "SHOULD_NOT_BE_READ".into();
+        non_default.auto_consolidate.min_sessions = 99;
+        non_default.phase1.backend = BACKEND_GATEWAY.into();
+        save_config_data(&custom_mem, &non_default).unwrap();
+        fs::write(home.join(".agy-cortext/config.json"), "{corrupt json!!!").unwrap();
+
+        let env_map: HashMap<&str, std::ffi::OsString> = HashMap::from([
+            ("HOME", home.as_os_str().to_os_string()),
+            (ENV_MEMORY_HOME, std::ffi::OsString::from("~/custom-cortext")),
+            (ENV_ENGRAM_DATA_DIR, custom_engram.as_os_str().to_os_string()),
+        ]);
+        let ctx = Ctx::from_env_without_config_with(|k| env_map.get(k).cloned());
+
+        assert_eq!(ctx.home, home);
+        assert_eq!(ctx.memory_root, custom_mem);
+        assert_eq!(ctx.engram_data_dir, custom_engram);
+        assert_eq!(ctx.auto_consolidate.model, DEFAULT_AUTO_MODEL);
+        assert_eq!(ctx.auto_consolidate.min_sessions, DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS);
+        assert_eq!(ctx.phase1.backend, BACKEND_NATIVE);
+
+        // Live clock is enabled on env-built Ctx.
+        let t0 = ctx.current_time();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(ctx.current_time() > t0);
+
+        // Without overrides, resolves default ~/.agy-cortext and ~/.engram purely from home.
+        let default_ctx = Ctx::from_env_without_config_with(|k| {
+            (k == "HOME").then(|| home.as_os_str().to_os_string())
+        });
+        assert_eq!(default_ctx.memory_root, home.join(".agy-cortext"));
+        assert_eq!(default_ctx.engram_data_dir, home.join(".engram"));
     }
 }

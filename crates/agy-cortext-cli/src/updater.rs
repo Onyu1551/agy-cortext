@@ -44,6 +44,7 @@ const PLUGIN_SYNC_FILES: &[&str] = &[
     "plugin.json",
     "hooks.json",
     "mcp_config.json",
+    "assets/logo.svg",
     "rules/AGENTS.md",
     "skills/cortext-consolidate/SKILL.md",
     "agents/agy-cortext-phase1-extractor.md",
@@ -2831,11 +2832,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let src_root = tmp.path().join("src");
         fs::create_dir_all(src_root.join("bin")).unwrap();
+        fs::create_dir_all(src_root.join("plugin/assets")).unwrap();
         fs::create_dir_all(src_root.join("plugin/rules")).unwrap();
         let new_bin = src_root.join("bin/agy-cortext");
         fs::write(&new_bin, "#!/bin/sh\necho 'agy-cortext 9.9.9'\n").unwrap();
         fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-cortext","version":"9.9.9"}"#).unwrap();
+        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-cortext","version":"9.9.9","logo":"assets/logo.svg"}"#).unwrap();
+        fs::write(src_root.join("plugin/assets/logo.svg"), "<svg viewBox=\"0 0 128 128\"></svg>\n").unwrap();
         fs::write(src_root.join("plugin/rules/AGENTS.md"), "new rules\n").unwrap();
 
         let tarball = tmp.path().join("agy-cortext-linux-x86_64.tar.gz");
@@ -2866,6 +2869,7 @@ mod tests {
         // Successful install updates binary + plugin manifest and preserves AGENTS.local.md.
         let out = install_agy_cortext_from_tarball(&tarball, &sha, &target_bin, Some(&plugin_dir), &["--version"]).unwrap();
         assert_eq!(out, "agy-cortext 9.9.9");
+        assert!(fs::read_to_string(plugin_dir.join("assets/logo.svg")).unwrap().contains("<svg"));
         assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
         assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.local.md")).unwrap().contains("keep local"));
 
@@ -3330,11 +3334,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let src_root = tmp.path().join("src");
         fs::create_dir_all(src_root.join("bin")).unwrap();
+        fs::create_dir_all(src_root.join("plugin/assets")).unwrap();
         fs::create_dir_all(src_root.join("plugin/rules")).unwrap();
         let new_bin = src_root.join("bin/agy-cortext");
         fs::write(&new_bin, "#!/bin/sh\necho 'agy-cortext 9.9.9'\n").unwrap();
         fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-cortext","version":"9.9.9"}"#).unwrap();
+        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-cortext","version":"9.9.9","logo":"assets/logo.svg"}"#).unwrap();
+        fs::write(src_root.join("plugin/assets/logo.svg"), "<svg viewBox=\"0 0 128 128\"></svg>\n").unwrap();
         fs::write(src_root.join("plugin/rules/AGENTS.md"), "new rules\n").unwrap();
 
         let tarball = tmp.path().join("agy-cortext.tar.gz");
@@ -3772,5 +3778,32 @@ mod tests {
         assert!(!args.contains(&"-L".to_string()), "must never combine -L with bearer token: {args:?}");
         assert_eq!(args[args.len() - 2], "--", "must place -- immediately before URL: {args:?}");
         assert_eq!(args[args.len() - 1], req.url);
+    }
+
+    #[test]
+    fn plugin_manifest_logo_asset_exists_and_is_synced_by_updater() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest_raw = fs::read_to_string(repo_root.join("plugin.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(
+            manifest.get("logo").and_then(Value::as_str),
+            Some("assets/logo.svg"),
+            "plugin.json must declare logo = assets/logo.svg"
+        );
+        assert!(
+            PLUGIN_SYNC_FILES.contains(&"assets/logo.svg"),
+            "updater PLUGIN_SYNC_FILES must sync assets/logo.svg on self-update"
+        );
+        let svg_path = repo_root.join("assets/logo.svg");
+        let svg = fs::read_to_string(&svg_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", svg_path.display()));
+        let trimmed = svg.trim();
+        assert!(trimmed.starts_with("<svg"), "logo.svg must start with <svg");
+        assert!(trimmed.contains("viewBox=\"0 0 128 128\""), "logo.svg must use square 128x128 viewBox");
+        assert!(trimmed.ends_with("</svg>"), "logo.svg must end with </svg>");
+        let low = trimmed.to_ascii_lowercase();
+        assert!(!low.contains("<script"), "logo.svg must not contain <script");
+        assert!(!low.contains("@import"), "logo.svg must not import external fonts/styles");
+        assert!(!low.contains("foreignobject"), "logo.svg must stay pure vector SVG");
     }
 }
