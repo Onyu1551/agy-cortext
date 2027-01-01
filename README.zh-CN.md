@@ -29,7 +29,7 @@
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.1.1`）：
+或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.2.0`）：
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.1.1`、`--bin-dir ~/.local/bin`）：
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.2.0`、`--bin-dir ~/.local/bin`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.0
 ```
 
 或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
@@ -76,6 +76,13 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 安装完成后，`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+
+## `v0.2.0` 核心改进
+
+- **6 大架构全平台预编译发布与安装器**：GitHub Releases、自更新器（`updater.rs`）、`scripts/install.sh` 与 `scripts/install.ps1` 从 3 平台扩展至全部 6 架构——**Windows（`x86_64`、`arm64`）**、**Linux（`x86_64`、`arm64`）** 与 **macOS（`arm64`、`x86_64`）**。
+- **纯 Rust HTTP 客户端与解析后 SSRF 防护**：以 `ureq 3`（`rustls` + `ring` + 系统根证书 `platform-verifier`）彻底替代运行时 `curl` 子进程，内置 `ValidatingResolver` 解析后 IP 固定、DNS 重绑定拦截、手动重定向/降级检查与跨源凭据头剥离。
+- **严格只读一键体检（`agy-cortext doctor`）**：新增 `agy-cortext doctor [--cwd <path>] [--json] [--probe-gateway]`，一站式检查 `engram`、Git 仓库完整性、`state.db` 完整性与租约、脱敏 `config.json`/环境变量、双层手册预算及可选 SSRF 防护网关连通性。
+- **核心模块化、前端 Vitest 单测与双语指南**：将核心 CLI 拆分为 `gateway/`、`ui_backend/`、`consolidate/` 子模块；新增 22 项 Vitest + `happy-dom` 前端安全与交互单测（接入 CI 与 Release）；新增人类使用指南与 AI 直接执行手册（`docs/USER_GUIDE*.md`、`docs/AI_GUIDE.md`）。
 
 ## `v0.1.1` 核心改进
 
@@ -117,6 +124,7 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 
 ```bash
 agy-cortext status --cwd .                                         # 查看 Repo ID、预算、租约、笔记与积压
+agy-cortext doctor --cwd . --probe-gateway                         # 严格只读体检（可选探测网关连通性）
 agy-cortext import scan --all-repos --days 30                      # 零费用快扫 Claude Code / DSH / Codex 会话
 agy-cortext import run --source claude --days 30 --limit 20 --dry-run
 agy-cortext consolidate auto --cwd .                               # 端到端无头网关整理

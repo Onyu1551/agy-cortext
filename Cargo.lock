@@ -16,7 +16,7 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "agy-cortext-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -246,7 +246,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codex-memory-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
@@ -658,7 +658,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memory-bench"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agy-cortext-cli",
  "anyhow",

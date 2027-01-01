@@ -29,7 +29,7 @@ Automatically detects `x86_64` (`AMD64`) or `arm64` (`ARM64`), downloads the mat
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.1.1`):
+Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.2.0`):
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ Downloads the latest `agy-cortext` (`linux-x86_64`, `linux-arm64`, `darwin-arm64
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-Pass installer flags (such as `--skip-engram`, `--version v0.1.1`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
+Pass installer flags (such as `--skip-engram`, `--version v0.2.0`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.0
 ```
 
 Or run the local script from a cloned checkout (supports `--from-source`, `--skip-engram`, `--version`, `--bin-dir`):
@@ -76,6 +76,13 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 After installation, `agy plugin list` should show `agy-cortext` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+## What's New in `v0.2.0`
+
+- **6-architecture prebuilt releases & installers**: Expanded GitHub Releases, self-updater (`updater.rs`), `scripts/install.sh`, and `scripts/install.ps1` from 3 to 6 platforms — **Windows (`x86_64`, `arm64`)**, **Linux (`x86_64`, `arm64`)**, and **macOS (`arm64`, `x86_64`)**.
+- **Pure-Rust HTTP client & post-DNS SSRF hardening**: Replaced runtime `curl` subprocesses with `ureq 3` (`rustls` + `ring` + OS `platform-verifier`) featuring `ValidatingResolver` post-DNS IP pinning, DNS rebinding guards, manual redirect/downgrade inspection, and cross-origin credential header stripping.
+- **Strictly read-only self-diagnosis (`agy-cortext doctor`)**: Added `agy-cortext doctor [--cwd <path>] [--json] [--probe-gateway]` to inspect `engram`, Git repository integrity, `state.db` health & leases, redacted `config.json`/env overrides, dual-layer summary budgets, and optional SSRF-guarded gateway connectivity.
+- **Modularized core, frontend Vitest suite & bilingual guides**: Split monolithic CLI modules into `gateway/`, `ui_backend/`, and `consolidate/` submodules; added 22 Vitest + `happy-dom` UI unit tests (security, XSS, origin pinning, Save-Before-Probe, UI guards) wired into CI and Release; added `docs/USER_GUIDE.md`, `docs/USER_GUIDE.zh-CN.md`, and `docs/AI_GUIDE.md`.
 
 ## What's New in `v0.1.1`
 
@@ -134,6 +141,7 @@ export ENGRAM_DATA_DIR=/custom/path                     # Optional isolated Engr
 
 ```bash
 agy-cortext status --cwd .                                         # Repo ID, budgets, lease, notes & backlog
+agy-cortext doctor --cwd . --probe-gateway                         # Read-only health check (+ optional gateway probe)
 agy-cortext import scan --all-repos --days 30                      # Fast-scan Claude Code / DSH / Codex sessions
 agy-cortext import run --source claude --days 30 --limit 20 --dry-run
 agy-cortext consolidate auto --cwd .                               # Run headless gateway consolidation end-to-end

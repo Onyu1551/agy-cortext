@@ -1,7 +1,7 @@
 {
   "name": "agy-cortext",
   "displayName": "agy-cortext",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "logo": "assets/logo.svg",
   "description": "Security-hardened, cross-platform zero-daemon dual-layer persistent memory plugin for Antigravity, fusing Engram SQLite FTS5 real-time recall with Codex V2 consolidated handbooks.",
   "author": "Onyu1551",
