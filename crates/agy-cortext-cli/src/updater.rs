@@ -11,8 +11,10 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Duration};
@@ -20,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Ctx, DEFAULT_ENGRAM_BIN, ensure_config_gitignored, normalize_update_channel};
+#[cfg(not(windows))]
+use crate::config::DEFAULT_ENGRAM_BIN;
+use crate::config::{Ctx, ensure_config_gitignored, normalize_update_channel};
 use crate::state_db::{now_rfc3339, parse_utc_timestamp};
 
 pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
@@ -241,49 +245,271 @@ fn set_executable_mode(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
+static UNIQUE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = UNIQUE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+fn is_windows_reserved_basename(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_archive_rel_path(raw: &Path) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => {
+                let s = os
+                    .to_str()
+                    .ok_or_else(|| anyhow!("archive entry contains non-UTF-8 path component"))?;
+                if s.is_empty()
+                    || s.contains('\0')
+                    || s.contains(':')
+                    || s.ends_with(' ')
+                    || s.ends_with('.')
+                    || is_windows_reserved_basename(s)
+                {
+                    bail!("unsafe archive entry component: {s:?}");
+                }
+                clean.push(s);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe archive path traversal or absolute path: {}", raw.display());
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("empty archive entry path");
+    }
+    Ok(clean)
+}
+
+fn ensure_no_symlink_under(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing to write through symlink inside extraction directory: {}", cur.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_bounded_stream<R: Read>(
+    reader: &mut R,
+    writer: &mut File,
+    total_written: &mut u64,
+    entry_label: &str,
+) -> Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read archive entry `{entry_label}`"))?;
+        if n == 0 {
+            break;
+        }
+        *total_written = total_written
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow!("archive extracted size overflow"))?;
+        if *total_written > MAX_ARCHIVE_EXTRACTED_BYTES {
+            bail!(
+                "archive extracted size exceeds safety limit ({} MiB)",
+                MAX_ARCHIVE_EXTRACTED_BYTES / (1024 * 1024)
+            );
+        }
+        writer
+            .write_all(&buf[..n])
+            .with_context(|| format!("write extracted entry `{entry_label}`"))?;
+    }
+    Ok(())
+}
+
+fn extract_zip_safe(archive: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .with_context(|| format!("open zip archive {}", archive.display()))?;
+    let mut total_written: u64 = 0;
+
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .with_context(|| format!("read zip entry #{i} in {}", archive.display()))?;
+        let raw_name = entry.name().to_string();
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            bail!("refusing to extract symlink entry `{raw_name}` from zip archive");
+        }
+        let enclosed = entry
+            .enclosed_name()
+            .ok_or_else(|| anyhow!("unsafe zip path traversal entry `{raw_name}`"))?;
+        if enclosed.as_os_str().is_empty() {
+            continue;
+        }
+        let rel = validate_archive_rel_path(&enclosed)?;
+        let out_path = dest.join(&rel);
+        ensure_no_symlink_under(dest, &rel)?;
+
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .with_context(|| format!("create dir {}", out_path.display()))?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent {}", parent.display()))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink {}", out_path.display());
+            }
+            if meta.is_file() {
+                fs::remove_file(&out_path)?;
+            }
+        }
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .with_context(|| format!("create {}", out_path.display()))?;
+        copy_bounded_stream(&mut entry, &mut out_file, &mut total_written, &raw_name)?;
+        if entry.unix_mode().is_some_and(|m| (m & 0o111) != 0) {
+            let _ = set_executable_mode(&out_path);
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_safe(archive: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar_archive = tar::Archive::new(gz);
+    let mut total_written: u64 = 0;
+
+    for item in tar_archive
+        .entries()
+        .with_context(|| format!("read tar.gz archive {}", archive.display()))?
+    {
+        let mut entry = item.with_context(|| format!("read tar entry in {}", archive.display()))?;
+        let entry_type = entry.header().entry_type();
+        let entry_path = entry
+            .path()
+            .with_context(|| format!("read tar entry path in {}", archive.display()))?
+            .into_owned();
+        let label = entry_path.display().to_string();
+
+        if entry_type.is_symlink()
+            || entry_type.is_hard_link()
+            || entry_type.is_character_special()
+            || entry_type.is_block_special()
+            || entry_type.is_fifo()
+        {
+            bail!("refusing to extract unsafe tar entry `{label}` (type {entry_type:?})");
+        }
+        if entry_type.is_pax_global_extensions()
+            || entry_type.is_pax_local_extensions()
+            || entry_type.is_gnu_longname()
+            || entry_type.is_gnu_longlink()
+        {
+            continue;
+        }
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            bail!("refusing to extract unsupported tar entry `{label}` (type {entry_type:?})");
+        }
+
+        if entry_type.is_dir()
+            && entry_path
+                .components()
+                .all(|c| matches!(c, Component::CurDir))
+        {
+            continue;
+        }
+        let rel = validate_archive_rel_path(&entry_path)?;
+        let out_path = dest.join(&rel);
+        ensure_no_symlink_under(dest, &rel)?;
+
+        if entry_type.is_dir() {
+            fs::create_dir_all(&out_path)
+                .with_context(|| format!("create dir {}", out_path.display()))?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent {}", parent.display()))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink {}", out_path.display());
+            }
+            if meta.is_file() {
+                fs::remove_file(&out_path)?;
+            }
+        }
+        let mode = entry.header().mode().ok();
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .with_context(|| format!("create {}", out_path.display()))?;
+        copy_bounded_stream(&mut entry, &mut out_file, &mut total_written, &label)?;
+        if mode.is_some_and(|m| (m & 0o111) != 0) {
+            let _ = set_executable_mode(&out_path);
+        }
+    }
+    Ok(())
+}
+
 fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     let is_zip = archive
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    let status = if is_zip {
-        #[cfg(windows)]
-        {
-            Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
-                ])
-                .arg(archive)
-                .arg(dest)
-                .status()
-                .context("spawn powershell Expand-Archive")?
-        }
-        #[cfg(not(windows))]
-        {
-            Command::new("unzip")
-                .arg("-oq")
-                .arg(archive)
-                .arg("-d")
-                .arg(dest)
-                .status()
-                .context("spawn unzip")?
-        }
+    if is_zip {
+        extract_zip_safe(archive, dest)
     } else {
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(dest)
-            .status()
-            .context("spawn tar")?
-    };
-    if !status.success() {
-        bail!("archive extraction failed for {}", archive.display());
+        extract_tar_gz_safe(archive, dest)
     }
-    Ok(())
 }
 
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
@@ -353,6 +579,22 @@ pub fn verify_observed_tag(state: &mut UpdateStateFile, tag: &str, commitish: &s
     Ok(())
 }
 
+/// Pin the SHA-256 of a tag's `SHA256SUMS.txt` / `checksums.txt` manifest so re-tagging is
+/// still detected even on fallback paths that lack `target_commitish` (e.g. Atom/web redirect).
+pub fn verify_observed_tag_checksums(
+    state: &mut UpdateStateFile,
+    tag: &str,
+    checksums_sha256: &str,
+) -> Result<()> {
+    let tag = tag.trim();
+    let digest = checksums_sha256.trim().to_ascii_lowercase();
+    if tag.is_empty() || digest.is_empty() {
+        return Ok(());
+    }
+    let key = format!("checksums:{tag}");
+    verify_observed_tag(state, &key, &digest)
+}
+
 pub fn update_state_path(ctx: &Ctx) -> PathBuf {
     ctx.memory_root.join(UPDATE_STATE_FILENAME)
 }
@@ -369,15 +611,29 @@ pub fn save_update_state(ctx: &Ctx, state: &UpdateStateFile) -> Result<()> {
     fs::create_dir_all(&ctx.memory_root)?;
     let _ = ensure_config_gitignored(&ctx.memory_root);
     let target = update_state_path(ctx);
-    let tmp = ctx.memory_root.join(UPDATE_STATE_TMP_FILENAME);
+    let tmp = ctx
+        .memory_root
+        .join(format!("{UPDATE_STATE_TMP_FILENAME}.{}", next_unique_suffix()));
     let mut payload = serde_json::to_string_pretty(state)?;
     payload.push('\n');
-    {
-        let mut f = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(payload.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, &target).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
     Ok(())
 }
 
@@ -464,7 +720,9 @@ fn github_token_from_env() -> Option<String> {
 }
 
 fn read_token_from_command(program: &std::ffi::OsStr, args: &[&str], timeout: std::time::Duration) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    crate::config::apply_no_window_flag(&mut cmd);
+    let mut child = cmd
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
@@ -582,44 +840,76 @@ fn parse_last_http_header_block(raw: &str) -> Option<(u16, HashMap<String, Strin
     last_valid
 }
 
+fn curl_protocol_args(allow_http_for_test: bool) -> &'static [&'static str] {
+    if allow_http_for_test {
+        &["--proto", "=http,https", "--proto-redir", "=http,https"]
+    } else {
+        &["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]
+    }
+}
+
+fn build_curl_request_args(
+    req: &HttpRequest<'_>,
+    hdr_path: &Path,
+    allow_http_for_test: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-sS".into(),
+        "--retry".into(),
+        "0".into(),
+        "--connect-timeout".into(),
+        "8".into(),
+        "--max-time".into(),
+        req.max_time_secs.to_string().into(),
+    ];
+    for a in curl_protocol_args(allow_http_for_test) {
+        args.push((*a).into());
+    }
+    args.push("-D".into());
+    args.push(hdr_path.as_os_str().to_os_string());
+    args.push("-H".into());
+    args.push("User-Agent: agy-cortext-updater".into());
+
+    if let Some(acc) = req.accept {
+        args.push("-H".into());
+        args.push(format!("Accept: {acc}").into());
+    }
+    for (k, v) in req.extra_headers {
+        args.push("-H".into());
+        args.push(format!("{k}: {v}").into());
+    }
+    // Never combine `-L` with custom `Authorization` headers to prevent leaking bearer tokens across redirects.
+    if req.follow_redirects && req.token.is_none() {
+        args.push("-L".into());
+    }
+    if req.method.eq_ignore_ascii_case("HEAD") {
+        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        args.push("-I".into());
+        args.push("-o".into());
+        args.push(null_dev.into());
+    }
+    if req.token.is_some() {
+        args.push("-K".into());
+        args.push("-".into());
+    }
+    args.push("--".into());
+    args.push(req.url.into());
+    args
+}
+
 fn curl_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
     let scratch = ScratchDir::new("agy-cortext-http")?;
     let hdr_path = scratch.path().join("headers.txt");
 
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--retry",
-        "0",
-        "--connect-timeout",
-        "8",
-        "--max-time",
-        &req.max_time_secs.to_string(),
-        "-D",
-    ])
-    .arg(&hdr_path)
-    .args(["-H", "User-Agent: agy-cortext-updater"]);
-
-    if let Some(acc) = req.accept {
-        cmd.args(["-H", &format!("Accept: {acc}")]);
-    }
-    for (k, v) in req.extra_headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
-    }
-    if req.follow_redirects {
-        cmd.arg("-L");
-    }
-    if req.method.eq_ignore_ascii_case("HEAD") {
-        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        cmd.args(["-I", "-o", null_dev]);
-    }
+    crate::config::apply_no_window_flag(&mut cmd);
+    cmd.args(build_curl_request_args(req, &hdr_path, cfg!(test)));
     if req.token.is_some() {
-        cmd.args(["-K", "-"]);
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
     }
-    cmd.arg(req.url).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().context("spawn curl")?;
     if let Some(tok) = req.token
@@ -633,23 +923,51 @@ fn curl_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
         }
     }
 
-    let output = child.wait_with_output().context("wait for curl")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("HTTP fetch failed for {}: {stderr}", req.url);
-    }
-    if output.stdout.len() > req.max_body_bytes {
+    let max_body = req.max_body_bytes;
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let cap = (max_body as u64).saturating_add(1);
+            let _ = out.take(cap).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if stdout_bytes.len() > req.max_body_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
         bail!(
-            "HTTP response too large for {} ({} bytes > {} limit)",
+            "HTTP response too large for {} (> {} byte limit)",
             req.url,
-            output.stdout.len(),
             req.max_body_bytes
         );
     }
 
+    let exit_status = child.wait().context("wait for curl")?;
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !exit_status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        bail!("HTTP fetch failed for {}: {stderr}", req.url);
+    }
+
     let hdr_raw = fs::read_to_string(&hdr_path).unwrap_or_default();
     let Some((status, headers)) = parse_last_http_header_block(&hdr_raw) else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         if stderr.is_empty() {
             bail!("HTTP fetch failed for {}: missing HTTP response headers", req.url);
         }
@@ -658,7 +976,7 @@ fn curl_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
     let body = if req.method.eq_ignore_ascii_case("HEAD") {
         String::new()
     } else {
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        String::from_utf8_lossy(&stdout_bytes).into_owned()
     };
     Ok(HttpResponse { status, headers, body })
 }
@@ -719,8 +1037,74 @@ fn curl_download_with_opts(
     token: Option<&str>,
     disable_retry: bool,
 ) -> Result<()> {
+    // When a bearer token is attached, never pass `-L` to curl so `Authorization` cannot leak
+    // across a cross-host 302 redirect (e.g. GitHub API -> pre-signed objects.githubusercontent.com).
+    if let Some(tok) = token {
+        let scratch = ScratchDir::new("agy-cortext-dlhdr")?;
+        let hdr_path = scratch.path().join("headers.txt");
+        let mut cmd = Command::new("curl");
+        crate::config::apply_no_window_flag(&mut cmd);
+        cmd.args(["-sS", "--connect-timeout", "10", "--max-time", "120"]);
+        cmd.args(curl_protocol_args(cfg!(test)));
+        if disable_retry {
+            cmd.args(["--retry", "0"]);
+        }
+        cmd.arg("-D").arg(&hdr_path);
+        cmd.args(["-H", "User-Agent: agy-cortext-updater"]);
+        if let Some(acc) = accept {
+            cmd.args(["-H", &format!("Accept: {acc}")]);
+        }
+        cmd.args(["-K", "-"])
+            .arg("-o")
+            .arg(dest)
+            .arg("--")
+            .arg(url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().context("spawn curl")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg = format_curl_auth_config(tok);
+            if let Err(err) = stdin.write_all(cfg.as_bytes())
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err).context("write curl auth config");
+            }
+        }
+        let output = child.wait_with_output().context("wait for curl")?;
+        if !output.status.success() {
+            let _ = fs::remove_file(dest);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("download failed for {url}: {stderr}");
+        }
+        let hdr_raw = fs::read_to_string(&hdr_path).unwrap_or_default();
+        let Some((status, headers)) = parse_last_http_header_block(&hdr_raw) else {
+            let _ = fs::remove_file(dest);
+            bail!("download failed for {url}: missing HTTP headers");
+        };
+        if (200..=299).contains(&status) {
+            return Ok(());
+        }
+        if (300..=399).contains(&status)
+            && let Some(loc) = headers.get("location").map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            let _ = fs::remove_file(dest);
+            let allowed_scheme = loc.starts_with("https://")
+                || (cfg!(test) && loc.starts_with("http://"));
+            if !allowed_scheme {
+                bail!("refusing insecure redirect target `{loc}` during download of {url}");
+            }
+            return curl_download_with_opts(loc, dest, None, None, disable_retry);
+        }
+        let _ = fs::remove_file(dest);
+        bail!("download failed for {url}: HTTP {status}");
+    }
+
     let mut cmd = Command::new("curl");
+    crate::config::apply_no_window_flag(&mut cmd);
     cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "120"]);
+    cmd.args(curl_protocol_args(cfg!(test)));
     if disable_retry {
         cmd.args(["--retry", "0"]);
     }
@@ -728,30 +1112,15 @@ fn curl_download_with_opts(
     if let Some(acc) = accept {
         cmd.args(["-H", &format!("Accept: {acc}")]);
     }
-    if token.is_some() {
-        cmd.args(["-K", "-"]);
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.arg("-o")
+    cmd.stdin(Stdio::null())
+        .arg("-o")
         .arg(dest)
+        .arg("--")
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().context("spawn curl")?;
-    if let Some(tok) = token
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let cfg = format_curl_auth_config(tok);
-        if let Err(err) = stdin.write_all(cfg.as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(err).context("write curl auth config");
-        }
-    }
-    let output = child.wait_with_output().context("wait for curl")?;
+    let output = cmd.output().context("wait for curl")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         bail!("download failed for {url}: {stderr}");
@@ -1365,7 +1734,9 @@ fn fetch_latest_release_with_bases(
 
 fn local_engram_version(ctx: &Ctx) -> Option<String> {
     let bin = ctx.engram_bin()?;
-    let out = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    crate::config::apply_no_window_flag(&mut cmd);
+    let out = cmd
         .arg("version")
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
         .output()
@@ -1553,6 +1924,7 @@ fn target_self_bin_raw() -> Result<PathBuf> {
     })
 }
 
+#[cfg(not(windows))]
 fn shell_quote_path(path: &Path) -> String {
     let s = path.display().to_string();
     if !s.is_empty()
@@ -1619,19 +1991,29 @@ fn check_target_bin_writable(
     match probe_dir_writable(parent, Some(resolved_target)) {
         Ok(()) => Ok(()),
         Err(err) => {
-            let user_bin = ctx.home.join(".local/bin").join(binary_name);
-            let raw_quoted = shell_quote_path(raw_target);
-            let parent_quoted = shell_quote_path(parent);
-            let hint = if resolved_target == user_bin {
-                format!("请修复目录写权限后重试，例如：chmod u+w {parent_quoted}")
-            } else if resolved_target.is_file() {
+            #[cfg(windows)]
+            let hint = {
+                let _ = (ctx, raw_target, binary_name);
                 format!(
-                    "请先将 `{binary_name}` 迁移到用户可写目录 `~/.local/bin` 并在原路径保留软链，之后即可免密一键更新与后台自动更新：\nmkdir -p \"$HOME/.local/bin\" && cp {raw_quoted} \"$HOME/.local/bin/{binary_name}\" && chmod 0755 \"$HOME/.local/bin/{binary_name}\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
+                    "请检查目录写权限，或通过 `scripts\\install.ps1` 将 `{binary_name}` 安装到用户目录 `%LOCALAPPDATA%\\agy-cortext\\bin` 后重试。"
                 )
-            } else {
-                format!(
-                    "请先在用户可写目录 `~/.local/bin` 建立软链，之后即可免密一键更新：\nmkdir -p \"$HOME/.local/bin\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
-                )
+            };
+            #[cfg(not(windows))]
+            let hint = {
+                let user_bin = ctx.home.join(".local/bin").join(binary_name);
+                let raw_quoted = shell_quote_path(raw_target);
+                let parent_quoted = shell_quote_path(parent);
+                if resolved_target == user_bin {
+                    format!("请修复目录写权限后重试，例如：chmod u+w {parent_quoted}")
+                } else if resolved_target.is_file() {
+                    format!(
+                        "请先将 `{binary_name}` 迁移到用户可写目录 `~/.local/bin` 并在原路径保留软链，之后即可免密一键更新与后台自动更新：\nmkdir -p \"$HOME/.local/bin\" && cp {raw_quoted} \"$HOME/.local/bin/{binary_name}\" && chmod 0755 \"$HOME/.local/bin/{binary_name}\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
+                    )
+                } else {
+                    format!(
+                        "请先在用户可写目录 `~/.local/bin` 建立软链，之后即可免密一键更新：\nmkdir -p \"$HOME/.local/bin\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
+                    )
+                }
             };
             Err(format!(
                 "目标二进制 {} 所在目录 {} 无写权限（{err}）。{hint}",
@@ -1653,7 +2035,10 @@ fn target_plugin_dir(ctx: &Ctx) -> PathBuf {
 
 fn find_extracted_file(root: &Path, expected_rel: &str, fallback_name: &str) -> Option<PathBuf> {
     let direct = root.join(expected_rel);
-    if direct.is_file() {
+    if let Ok(meta) = fs::symlink_metadata(&direct)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
         return Some(direct);
     }
     let mut stack = vec![root.to_path_buf()];
@@ -1661,9 +2046,13 @@ fn find_extracted_file(root: &Path, expected_rel: &str, fallback_name: &str) -> 
         let Ok(entries) = fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(p);
-            } else if p.file_name().and_then(|n| n.to_str()) == Some(fallback_name) {
+            } else if meta.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(fallback_name) {
                 return Some(p);
             }
         }
@@ -1671,16 +2060,54 @@ fn find_extracted_file(root: &Path, expected_rel: &str, fallback_name: &str) -> 
     None
 }
 
+/// Remove stale `<exe>.old.*` remnants left behind by Windows move-aside self-updates.
+pub fn sweep_stale_old_binaries() {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = env::current_exe()
+            && let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+        {
+            let _ = sweep_stale_old_binaries_in(dir, name);
+        }
+        if let Some(lad) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let bin_dir = PathBuf::from(lad).join("agy-cortext").join("bin");
+            let _ = sweep_stale_old_binaries_in(&bin_dir, "agy-cortext.exe");
+            let _ = sweep_stale_old_binaries_in(&bin_dir, "engram.exe");
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sweep_stale_old_binaries_in(dir: &Path, exe_name: &str) -> usize {
+    let prefix = format!("{exe_name}.old.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(&prefix) {
+            let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn copy_file_atomic_exec(src: &Path, dst: &Path, executable: bool) -> Result<()> {
     let parent = dst
         .parent()
         .ok_or_else(|| anyhow!("target path {} has no parent directory", dst.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let suffix = next_unique_suffix();
+    let tmp = parent.join(format!(".{fname}.tmp-{suffix}"));
     fs::copy(src, &tmp).with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
     if executable
         && let Err(err) = set_executable_mode(&tmp)
@@ -1688,34 +2115,60 @@ fn copy_file_atomic_exec(src: &Path, dst: &Path, executable: bool) -> Result<()>
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    if let Err(err) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()));
+
+    #[cfg(windows)]
+    {
+        let moved_old = if dst.exists() {
+            let old = parent.join(format!("{fname}.old.{suffix}"));
+            if let Err(err) = fs::rename(dst, &old) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err).with_context(|| {
+                    format!("move aside {} -> {}", dst.display(), old.display())
+                });
+            }
+            Some(old)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            if let Some(old) = moved_old {
+                let _ = fs::rename(&old, dst);
+            }
+            return Err(err)
+                .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()));
+        }
+        if let Some(old) = moved_old {
+            // Best-effort cleanup; if `old` is the currently executing `.exe`, Windows holds it
+            // until exit and `sweep_stale_old_binaries` removes it on next startup.
+            let _ = fs::remove_file(&old);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()));
+        }
+        Ok(())
+    }
 }
 
-struct ScratchDir(PathBuf);
+struct ScratchDir(tempfile::TempDir);
 
 impl ScratchDir {
     fn new(prefix: &str) -> Result<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir()
+            .with_context(|| format!("create private temp dir `{prefix}`"))?;
         Ok(Self(dir))
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -1763,7 +2216,9 @@ fn install_agy_cortext_from_tarball_detailed(
     set_executable_mode(&staged_bin).map_err(|e| pre_err(e.into()))?;
 
     // Pre-install smoke check on staged binary.
-    let pre = Command::new(&staged_bin)
+    let mut pre_cmd = Command::new(&staged_bin);
+    crate::config::apply_no_window_flag(&mut pre_cmd);
+    let pre = pre_cmd
         .args(smoke_args)
         .output()
         .context("run staged binary smoke check")
@@ -1777,13 +2232,15 @@ fn install_agy_cortext_from_tarball_detailed(
 
     let resolved_bin = resolve_binary_target(target_bin);
     let backup_dir = ScratchDir::new("agy-cortext-backup").map_err(pre_err)?;
-    let bin_backup = resolved_bin
-        .is_file()
-        .then(|| {
-            let b = backup_dir.path().join("agy-cortext.bak");
-            fs::copy(&resolved_bin, &b).ok().map(|_| b)
-        })
-        .flatten();
+    let bin_backup = if resolved_bin.is_file() {
+        let b = backup_dir.path().join("agy-cortext.bak");
+        fs::copy(&resolved_bin, &b)
+            .with_context(|| format!("backup {} -> {}", resolved_bin.display(), b.display()))
+            .map_err(pre_err)?;
+        Some(b)
+    } else {
+        None
+    };
 
     let mut plugin_backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let plugin_src_root = stage.path().join("plugin");
@@ -1799,9 +2256,14 @@ fn install_agy_cortext_from_tarball_detailed(
             let bak = if dst.is_file() {
                 let b = backup_dir.path().join("plugin").join(rel);
                 if let Some(parent) = b.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create backup dir {}", parent.display()))
+                        .map_err(pre_err)?;
                 }
-                fs::copy(&dst, &b).ok().map(|_| b)
+                fs::copy(&dst, &b)
+                    .with_context(|| format!("backup {} -> {}", dst.display(), b.display()))
+                    .map_err(pre_err)?;
+                Some(b)
             } else {
                 None
             };
@@ -1827,7 +2289,9 @@ fn install_agy_cortext_from_tarball_detailed(
                 }
             }
         }
-        let post = Command::new(smoke_bin)
+        let mut post_cmd = Command::new(smoke_bin);
+        crate::config::apply_no_window_flag(&mut post_cmd);
+        let post = post_cmd
             .args(smoke_args)
             .output()
             .context("run post-install smoke check")?;
@@ -1989,6 +2453,8 @@ fn apply_agy_cortext_update_with_bases(
     download_release_asset(sums_asset, &sums_path, base, web_base, token)?;
     download_release_asset(tarball_asset, &tarball_path, base, web_base, token)?;
     let sums_text = fs::read_to_string(&sums_path)?;
+    let sums_sha256 = hex::encode(Sha256::digest(sums_text.as_bytes()));
+    verify_observed_tag_checksums(&mut state, &rel.tag, &sums_sha256)?;
     let sums = parse_sha256sums(&sums_text);
     let expected_sha = sums
         .get(asset_name)
@@ -2049,9 +2515,27 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
     apply_engram_update_with_bases(ctx, force, &base, web_base, token.as_deref())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn apply_engram_update_with_api_base(ctx: &Ctx, force: bool, base: &str) -> Result<UpdateApplyResult> {
     apply_engram_update_with_bases(ctx, force, base, None, None)
+}
+
+fn default_engram_install_path(ctx: &Ctx) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(lad) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(lad)
+                .join("agy-cortext")
+                .join("bin")
+                .join("engram.exe");
+        }
+        ctx.home.join(".local").join("bin").join("engram.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+        PathBuf::from(DEFAULT_ENGRAM_BIN)
+    }
 }
 
 fn apply_engram_update_with_bases(
@@ -2104,7 +2588,7 @@ fn apply_engram_update_with_bases(
 
     let raw_target_bin = ctx
         .engram_bin()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN));
+        .unwrap_or_else(|| default_engram_install_path(ctx));
     let target_bin = resolve_binary_target(&raw_target_bin);
     if let Err(msg) = check_target_bin_writable(ctx, &raw_target_bin, &target_bin, "engram") {
         let _ = save_update_state(ctx, &state);
@@ -2139,7 +2623,11 @@ fn apply_engram_update_with_bases(
     let tarball_path = dl.path().join(&tarball_asset.name);
     download_release_asset(sums_asset, &sums_path, base, web_base, token)?;
     download_release_asset(tarball_asset, &tarball_path, base, web_base, token)?;
-    let sums = parse_sha256sums(&fs::read_to_string(&sums_path)?);
+    let sums_text = fs::read_to_string(&sums_path)?;
+    let sums_sha256 = hex::encode(Sha256::digest(sums_text.as_bytes()));
+    let engram_tag_key = format!("engram:{}", rel.tag.trim());
+    verify_observed_tag_checksums(&mut state, &engram_tag_key, &sums_sha256)?;
+    let sums = parse_sha256sums(&sums_text);
     let expected = sums
         .get(&tarball_asset.name)
         .ok_or_else(|| anyhow!("checksums.txt missing entry for `{}`", tarball_asset.name))?;
@@ -2152,7 +2640,9 @@ fn apply_engram_update_with_bases(
         .ok_or_else(|| anyhow!("engram archive missing `{engram_file}` binary"))?;
     set_executable_mode(&staged_bin)?;
 
-    let pre = Command::new(&staged_bin)
+    let mut pre_cmd = Command::new(&staged_bin);
+    crate::config::apply_no_window_flag(&mut pre_cmd);
+    let pre = pre_cmd
         .arg("version")
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
         .output()
@@ -2162,13 +2652,14 @@ fn apply_engram_update_with_bases(
     }
 
     let backup_dir = ScratchDir::new("engram-backup")?;
-    let backup = target_bin
-        .is_file()
-        .then(|| {
-            let b = backup_dir.path().join("engram.bak");
-            fs::copy(&target_bin, &b).ok().map(|_| b)
-        })
-        .flatten();
+    let backup = if target_bin.is_file() {
+        let b = backup_dir.path().join("engram.bak");
+        fs::copy(&target_bin, &b)
+            .with_context(|| format!("backup {} -> {}", target_bin.display(), b.display()))?;
+        Some(b)
+    } else {
+        None
+    };
 
     if let Err(err) = copy_file_atomic_exec(&staged_bin, &target_bin, true) {
         let _ = save_update_state(ctx, &state);
@@ -2188,7 +2679,9 @@ fn apply_engram_update_with_bases(
     } else {
         &target_bin
     };
-    let post = Command::new(smoke_bin)
+    let mut post_cmd = Command::new(smoke_bin);
+    crate::config::apply_no_window_flag(&mut post_cmd);
+    let post = post_cmd
         .arg("version")
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
         .output();
@@ -3117,5 +3610,167 @@ mod tests {
             assert!(!fail_res.rolled_back);
             assert!(fail_res.message.contains("ln -sfn \"$HOME/.local/bin/engram\""), "{}", fail_res.message);
         }
+    }
+
+    #[test]
+    fn extract_archive_rejects_zip_slip_and_tar_traversal_and_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 1. Malicious ZIP with ../evil.txt (Zip Slip)
+        let bad_zip = tmp.path().join("slip.zip");
+        {
+            let f = File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../evil-zip.txt", opts).unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_archive(&bad_zip, &dest).is_err(),
+            "zip slip ../evil-zip.txt must be rejected"
+        );
+        assert!(!tmp.path().join("evil-zip.txt").exists());
+
+        // 2. Malicious tar.gz with ../evil-tar.txt
+        let bad_tar = tmp.path().join("slip.tar.gz");
+        {
+            let f = File::create(&bad_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tb = tar::Builder::new(gz);
+            let data = b"pwn";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            // Write raw ../ name directly into GNU header name bytes
+            let name = b"../evil-tar.txt";
+            header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            tb.append(&header, &data[..]).unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(
+            extract_archive(&bad_tar, &dest).is_err(),
+            "tar traversal ../evil-tar.txt must be rejected"
+        );
+        assert!(!tmp.path().join("evil-tar.txt").exists());
+
+        // 3. Malicious tar.gz with symlink entry
+        let sym_tar = tmp.path().join("symlink.tar.gz");
+        {
+            let f = File::create(&sym_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tb = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            tb.append_link(&mut header, "bin/agy-cortext", "/etc/passwd")
+                .unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(
+            extract_archive(&sym_tar, &dest).is_err(),
+            "tar symlink entry must be rejected"
+        );
+    }
+
+    #[test]
+    fn extract_archive_extracts_valid_zip_without_powershell() {
+        let tmp = TempDir::new().unwrap();
+        // Use a space in directory name to verify no shell/PowerShell argument splitting occurs.
+        let dir = tmp.path().join("dir with spaces");
+        let dest = dir.join("extracted");
+        fs::create_dir_all(&dest).unwrap();
+        let zip_path = dir.join("agy-cortext-windows-x86_64.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("bin/agy-cortext.exe", opts).unwrap();
+            zw.write_all(b"MZ-fake-exe").unwrap();
+            zw.start_file("plugin/plugin.json", opts).unwrap();
+            zw.write_all(br#"{"name":"agy-cortext"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        extract_archive(&zip_path, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("bin/agy-cortext.exe")).unwrap(), b"MZ-fake-exe");
+        assert_eq!(
+            fs::read_to_string(dest.join("plugin/plugin.json")).unwrap(),
+            r#"{"name":"agy-cortext"}"#
+        );
+    }
+
+    #[test]
+    fn copy_file_atomic_exec_replaces_existing_file_and_sweeps_old() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("agy-cortext.exe");
+        let src = tmp.path().join("new-bin.exe");
+        fs::write(&dst, b"old-binary-v1").unwrap();
+        fs::write(&src, b"new-binary-v2").unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut held = OpenOptions::new()
+                .read(true)
+                .share_mode(0x0000_0001 | 0x0000_0004)
+                .open(&dst)
+                .unwrap();
+            copy_file_atomic_exec(&src, &dst, true).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");
+            let mut old_bytes = Vec::new();
+            held.read_to_end(&mut old_bytes).unwrap();
+            assert_eq!(old_bytes, b"old-binary-v1", "old handle must still see moved-aside v1 image");
+            drop(held);
+            fs::write(tmp.path().join("agy-cortext.exe.old.99999"), b"stale-image").unwrap();
+            let swept = sweep_stale_old_binaries_in(tmp.path(), "agy-cortext.exe");
+            assert_eq!(swept, 1, "sweep_stale_old_binaries_in should clean stale .old.* remnants");
+            assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");
+        }
+        #[cfg(not(windows))]
+        {
+            copy_file_atomic_exec(&src, &dst, true).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");
+            fs::write(tmp.path().join("agy-cortext.exe.old.12345"), b"stale").unwrap();
+            assert_eq!(sweep_stale_old_binaries_in(tmp.path(), "agy-cortext.exe"), 1);
+        }
+    }
+
+    #[test]
+    fn verify_observed_tag_pins_checksums_sha256_even_without_commitish() {
+        let mut state = UpdateStateFile::default();
+        assert!(verify_observed_tag(&mut state, "v0.1.0", "").is_ok());
+        assert!(verify_observed_tag_checksums(&mut state, "v0.1.0", &"a".repeat(64)).is_ok());
+        assert!(verify_observed_tag_checksums(&mut state, "v0.1.0", &"a".repeat(64)).is_ok());
+        let err = verify_observed_tag_checksums(&mut state, "v0.1.0", &"b".repeat(64)).unwrap_err();
+        assert!(err.to_string().contains("moved from"), "{err:#}");
+    }
+
+    #[test]
+    fn curl_args_enforce_https_and_double_dash() {
+        let req = HttpRequest {
+            method: "GET",
+            url: "https://api.github.com/repos/Onyu1551/agy-cortext/releases/latest",
+            accept: Some("application/vnd.github+json"),
+            extra_headers: &[],
+            token: Some("ghp_test"),
+            follow_redirects: true,
+            max_time_secs: 15,
+            max_body_bytes: 1024,
+        };
+        let args: Vec<String> = build_curl_request_args(&req, Path::new("headers.txt"), false)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]), "{args:?}");
+        assert!(args.contains(&"--tlsv1.2".to_string()), "{args:?}");
+        assert!(!args.contains(&"-L".to_string()), "must never combine -L with bearer token: {args:?}");
+        assert_eq!(args[args.len() - 2], "--", "must place -- immediately before URL: {args:?}");
+        assert_eq!(args[args.len() - 1], req.url);
     }
 }

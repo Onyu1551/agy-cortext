@@ -333,6 +333,7 @@ fn cwd_or_current(cwd: Option<PathBuf>) -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    updater::sweep_stale_old_binaries();
     // Hooks bypass clap entirely so that no argument problem can ever produce
     // non-JSON output or a non-zero exit on the hook protocol channel.
     let args: Vec<String> = std::env::args().collect();
