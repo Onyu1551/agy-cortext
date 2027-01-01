@@ -19,10 +19,11 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use codex_memory_core::local_backend::{
@@ -57,21 +58,26 @@ pub enum PostResponseAction {
     ExecRestart,
 }
 
-/// `(dev, ino)` of the executable image captured at process startup so macOS
-/// (where `current_exe()` does not append ` (deleted)`) detects atomic in-place replacements.
-static STARTUP_EXE_ID: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+/// Platform-specific fingerprint of the executable image captured at process startup:
+/// `(dev, ino)` on Unix, `(len, modified)` on Windows/non-Unix.
+#[cfg(unix)]
+type StartupExeId = (u64, u64);
+#[cfg(not(unix))]
+type StartupExeId = (u64, Option<SystemTime>);
 
-fn capture_startup_exe_id() -> Option<(u64, u64)> {
+static STARTUP_EXE_ID: OnceLock<Option<StartupExeId>> = OnceLock::new();
+
+fn capture_startup_exe_id() -> Option<StartupExeId> {
     *STARTUP_EXE_ID.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let meta = fs::metadata(exe).ok()?;
         #[cfg(unix)]
         {
-            let exe = std::env::current_exe().ok()?;
-            let meta = fs::metadata(exe).ok()?;
             Some((meta.dev(), meta.ino()))
         }
         #[cfg(not(unix))]
         {
-            None
+            Some((meta.len(), meta.modified().ok()))
         }
     })
 }
@@ -89,7 +95,7 @@ pub fn resolve_restart_binary() -> Result<PathBuf> {
 }
 
 fn compute_binary_stale(
-    startup_id: Option<(u64, u64)>,
+    startup_id: Option<StartupExeId>,
     exe: Option<&Path>,
     target: Option<&Path>,
 ) -> (bool, Option<&'static str>) {
@@ -102,11 +108,11 @@ fn compute_binary_stale(
     let Some(disk_path) = target else {
         return (false, None);
     };
+    let Ok(d_meta) = fs::metadata(disk_path) else {
+        return (false, None);
+    };
     #[cfg(unix)]
     {
-        let Ok(d_meta) = fs::metadata(disk_path) else {
-            return (false, None);
-        };
         let disk_id = (d_meta.dev(), d_meta.ino());
         if let Some(s_id) = startup_id
             && s_id != disk_id
@@ -121,7 +127,14 @@ fn compute_binary_stale(
         }
     }
     #[cfg(not(unix))]
-    let _ = (startup_id, disk_path);
+    {
+        let disk_id = (d_meta.len(), d_meta.modified().ok());
+        if let Some(s_id) = startup_id
+            && s_id != disk_id
+        {
+            return (true, Some("replaced"));
+        }
+    }
     (false, None)
 }
 
@@ -1258,26 +1271,42 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
         }
-        "ui_restart_server" => match resolve_restart_binary() {
-            Ok(target) if target.is_file() => {
+        "ui_restart_server" => {
+            #[cfg(not(unix))]
+            {
+                let target = resolve_restart_binary().ok();
+                let msg = "Windows 不支持原地 exec 热重启，请在 Antigravity 中重新连接 MCP 服务";
                 let payload = json!({
-                    "ok": true,
-                    "restarting": true,
-                    "binary_path": target.display().to_string(),
+                    "ok": false,
+                    "restarting": false,
+                    "binary_path": target.as_ref().map(|p| p.display().to_string()),
                     "running_version": SERVER_VERSION,
-                    "message": "正在原地热重启 agy-cortext mcp-ui 后端服务…"
+                    "message": msg
                 });
-                return (
-                    Ok(tool_ok("正在原地热重启 agy-cortext mcp-ui 后端服务…", payload)),
-                    PostResponseAction::ExecRestart,
-                );
+                return (Ok(tool_ok(msg, payload)), PostResponseAction::None);
             }
-            Ok(target) => Ok(tool_err(format!(
-                "找不到可重启的二进制文件：{}",
-                target.display()
-            ))),
-            Err(err) => Ok(tool_err(format!("解析二进制路径失败：{err:#}"))),
-        },
+            #[cfg(unix)]
+            match resolve_restart_binary() {
+                Ok(target) if target.is_file() => {
+                    let payload = json!({
+                        "ok": true,
+                        "restarting": true,
+                        "binary_path": target.display().to_string(),
+                        "running_version": SERVER_VERSION,
+                        "message": "正在原地热重启 agy-cortext mcp-ui 后端服务…"
+                    });
+                    return (
+                        Ok(tool_ok("正在原地热重启 agy-cortext mcp-ui 后端服务…", payload)),
+                        PostResponseAction::ExecRestart,
+                    );
+                }
+                Ok(target) => Ok(tool_err(format!(
+                    "找不到可重启的二进制文件：{}",
+                    target.display()
+                ))),
+                Err(err) => Ok(tool_err(format!("解析二进制路径失败：{err:#}"))),
+            }
+        }
         "ui_get_ops_status" => match ui_backend::get_ops_status(&live_ctx) {
             Ok(status) => {
                 let text = format!(
@@ -1565,36 +1594,118 @@ enum Framing {
     ContentLength,
 }
 
-fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, String)>> {
-    let mut line = String::new();
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 32;
+
+/// Read a single `\n`-terminated line up to `max_bytes`, failing with `InvalidData`
+/// before allocating unbounded memory if a peer sends an oversized line.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
         }
-        let trimmed = line.trim();
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MCP frame line exceeds limit ({max_bytes} bytes)"),
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let chunk_len = avail.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("MCP frame line exceeds limit ({max_bytes} bytes)"),
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(chunk_len);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, String)>> {
+    loop {
+        let Some(first) = read_bounded_line(reader, MAX_FRAME_BYTES)? else {
+            return Ok(None);
+        };
+        let trimmed = first.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-            let len_str = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
-            let content_len: usize = len_str.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Length: {len_str:?}"))
-            })?;
-            // Consume remaining headers until blank line.
-            loop {
-                line.clear();
-                let h = reader.read_line(&mut line)?;
-                if h == 0 || line.trim().is_empty() {
-                    break;
+        // Standard MCP stdio newline-delimited JSON starts with `{` or `[`.
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Ok(Some((Framing::NewlineJson, trimmed.to_string())));
+        }
+        // Otherwise check whether this is a Content-Length / header-framed LSP/MCP message
+        // (accepting arbitrary header order such as `Content-Type` before `Content-Length`).
+        if let Some((hdr_name, hdr_val)) = trimmed.split_once(':') {
+            let name_ok = !hdr_name.is_empty()
+                && hdr_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if name_ok {
+                let mut content_len: Option<usize> = None;
+                if hdr_name.eq_ignore_ascii_case("content-length") {
+                    let parsed: usize = hdr_val.trim().parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length: {:?}", hdr_val.trim()),
+                        )
+                    })?;
+                    content_len = Some(parsed);
                 }
+                for _ in 0..MAX_HEADER_COUNT {
+                    let Some(hdr_line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? else {
+                        break;
+                    };
+                    let h = hdr_line.trim();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        let parsed: usize = v.trim().parse().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid Content-Length: {:?}", v.trim()),
+                            )
+                        })?;
+                        content_len = Some(parsed);
+                    }
+                }
+                let len = content_len.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "header-framed MCP message missing Content-Length",
+                    )
+                })?;
+                if len > MAX_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Content-Length {len} exceeds maximum allowed frame size ({MAX_FRAME_BYTES} bytes)"),
+                    ));
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf)?;
+                let body = String::from_utf8(buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(Some((Framing::ContentLength, body)));
             }
-            let mut buf = vec![0u8; content_len];
-            reader.read_exact(&mut buf)?;
-            let body = String::from_utf8(buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((Framing::ContentLength, body)));
         }
         return Ok(Some((Framing::NewlineJson, trimmed.to_string())));
     }
@@ -1724,8 +1835,8 @@ fn try_write_ui_resource_direct<W: Write>(
     Ok(true)
 }
 
-/// Slow network-bound read-only tools that must run off the stdin/stdout loop so they
-/// can never head-of-line block `resources/read`, `ping`, or `open_cortext_dashboard`.
+/// Slow network-bound or heavy I/O UI tools that must run off the stdin/stdout loop so
+/// they never head-of-line block `resources/read`, `ping`, or `open_cortext_dashboard`.
 fn is_offthread_network_tool(msg: &Value) -> bool {
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return false;
@@ -1734,11 +1845,55 @@ fn is_offthread_network_tool(msg: &Value) -> bool {
         msg.get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str),
-        Some("ui_check_update" | "ui_fetch_gateway_models")
+        Some(
+            "ui_check_update"
+                | "ui_fetch_gateway_models"
+                | "ui_apply_update"
+                | "ui_scan_external_sessions"
+                | "ui_get_handbooks"
+                | "ui_mutate_memory"
+        )
     )
 }
 
 const MAX_OFFTHREAD_WORKERS: usize = 4;
+
+struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+fn run_offthread_worker<W, F>(
+    tracker: Arc<(Mutex<usize>, Condvar)>,
+    writer: Arc<Mutex<W>>,
+    framing: Framing,
+    req_id: Value,
+    work: F,
+) where
+    W: Write,
+    F: FnOnce() -> Option<Value>,
+{
+    let _guard = InFlightGuard(tracker);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    let resp = match outcome {
+        Ok(maybe_resp) => maybe_resp,
+        Err(_) => Some(err_response(
+            req_id,
+            -32603,
+            "Internal server error (worker panicked)",
+        )),
+    };
+    if let Some(resp) = resp {
+        let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write_frame(&mut *out, framing, &resp);
+    }
+}
 
 fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
     ctx: &Ctx,
@@ -1776,7 +1931,9 @@ fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
                 continue;
             }
         }
-        if is_offthread_network_tool(&parsed) && parsed.get("id").is_some() {
+        if is_offthread_network_tool(&parsed)
+            && let Some(req_id) = parsed.get("id").cloned()
+        {
             let (lock, cvar) = &*in_flight;
             let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
             while *count >= MAX_OFFTHREAD_WORKERS {
@@ -1789,17 +1946,28 @@ fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
             let worker_writer = Arc::clone(&writer);
             let worker_tracker = Arc::clone(&in_flight);
             let worker_msg = parsed;
-            std::thread::spawn(move || {
-                let (resp, _) = handle_jsonrpc_message_with_action(&worker_ctx, &worker_msg);
-                if let Some(resp) = resp {
-                    let mut out = worker_writer.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = write_frame(&mut *out, framing, &resp);
-                }
-                let (lock, cvar) = &*worker_tracker;
-                let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *count = count.saturating_sub(1);
-                cvar.notify_all();
-            });
+            let spawn_err_id = req_id.clone();
+            if let Err(spawn_err) = std::thread::Builder::new()
+                .name("agy-cortext-mcp-worker".to_string())
+                .spawn(move || {
+                    run_offthread_worker(
+                        worker_tracker,
+                        worker_writer,
+                        framing,
+                        req_id,
+                        move || handle_jsonrpc_message_with_action(&worker_ctx, &worker_msg).0,
+                    );
+                })
+            {
+                let _guard = InFlightGuard(Arc::clone(&in_flight));
+                let resp = err_response(
+                    spawn_err_id,
+                    -32603,
+                    format!("Failed to spawn worker thread: {spawn_err}"),
+                );
+                let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+                write_frame(&mut *out, framing, &resp)?;
+            }
             continue;
         }
 
@@ -2073,15 +2241,24 @@ mod tests {
         assert_eq!(runtime["running_version"], SERVER_VERSION);
         assert!(runtime["binary_stale"].is_boolean());
 
-        // ui_restart_server requests an in-place exec restart after replying.
+        // ui_restart_server requests an in-place exec restart on Unix, and honestly reports unsupported on Windows.
         let (restart_resp, action) = handle_jsonrpc_message_with_action(
             &ctx,
             &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "ui_restart_server", "arguments": {}}}),
         );
         let restart_val = restart_resp.unwrap();
-        assert_eq!(action, PostResponseAction::ExecRestart);
-        assert_eq!(restart_val["result"]["structuredContent"]["ok"], true);
-        assert_eq!(restart_val["result"]["structuredContent"]["restarting"], true);
+        #[cfg(unix)]
+        {
+            assert_eq!(action, PostResponseAction::ExecRestart);
+            assert_eq!(restart_val["result"]["structuredContent"]["ok"], true);
+            assert_eq!(restart_val["result"]["structuredContent"]["restarting"], true);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(action, PostResponseAction::None);
+            assert_eq!(restart_val["result"]["structuredContent"]["ok"], false);
+            assert_eq!(restart_val["result"]["structuredContent"]["restarting"], false);
+        }
         assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
     }
 
@@ -2355,5 +2532,69 @@ mod tests {
             compute_binary_stale(startup_id, Some(Path::new("/tmp/agy-cortext (deleted)")), Some(&resolved)),
             (true, Some("deleted"))
         );
+    }
+
+    #[test]
+    fn read_next_frame_rejects_oversized_content_length_and_handles_content_type_first() {
+        // Content-Type header BEFORE Content-Length must still parse as Content-Length framing.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let wire = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut reader = BufReader::new(wire.as_bytes());
+        let (framing, parsed_body) = read_next_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(framing, Framing::ContentLength);
+        assert_eq!(parsed_body, body);
+
+        // Oversized Content-Length (> 16 MiB) must be rejected immediately with InvalidData.
+        let huge = b"Content-Length: 16777217\r\n\r\n{}";
+        let mut huge_reader = BufReader::new(&huge[..]);
+        let err = read_next_frame(&mut huge_reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn ui_restart_server_reports_unsupported_on_non_unix() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let (resp, action) = handle_jsonrpc_message_with_action(
+            &ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": "ui_restart_server", "arguments": {} }
+            }),
+        );
+        assert_eq!(action, PostResponseAction::None);
+        let resp = resp.unwrap();
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["ok"], json!(false), "{resp}");
+        assert_eq!(sc["restarting"], json!(false), "{resp}");
+        assert!(sc["message"].as_str().unwrap_or("").contains("Windows"), "{resp}");
+    }
+
+    #[test]
+    fn worker_panic_releases_in_flight_guard_without_deadlock() {
+        let tracker = Arc::new((Mutex::new(1usize), Condvar::new()));
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let t_clone = Arc::clone(&tracker);
+        let o_clone = Arc::clone(&out);
+        std::thread::spawn(move || {
+            run_offthread_worker(t_clone, o_clone, Framing::NewlineJson, json!(42), || {
+                panic!("simulated worker panic");
+            });
+        })
+        .join()
+        .unwrap();
+
+        let (lock, _cvar) = &*tracker;
+        assert_eq!(*lock.lock().unwrap(), 0, "InFlightGuard must decrement count on panic");
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let parsed: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["id"], json!(42));
+        assert_eq!(parsed["error"]["code"], json!(-32603));
     }
 }

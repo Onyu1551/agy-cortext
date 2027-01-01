@@ -44,7 +44,7 @@ use crate::transcript::ConversationIndex;
 
 const ENGRAM_READ_TIMEOUT_MS: u64 = 500;
 const ENGRAM_WRITE_TIMEOUT_MS: u64 = 5000;
-const UI_DB_BUSY_TIMEOUT_MS: u64 = 400;
+const UI_DB_BUSY_TIMEOUT_MS: u64 = 2_000;
 const UI_SUMMARY_RETRY_DELAYS_MS: &[u64] = &[50];
 const PREVIEW_MAX_CHARS: usize = 220;
 const DEFAULT_LIST_LIMIT: usize = 50;
@@ -519,36 +519,23 @@ fn run_row_to_item(r: RunRow) -> ConsolidationRunItem {
     }
 }
 
-fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> StateSnapshot {
-    let Ok(Some(db)) = StateDb::open_readonly_with_timeout(
+fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> Result<StateSnapshot> {
+    let Some(db) = StateDb::open_readonly_with_timeout(
         &ctx.state_db_path(),
         Duration::from_millis(UI_DB_BUSY_TIMEOUT_MS),
-    ) else {
-        return StateSnapshot::default();
+    )?
+    else {
+        return Ok(StateSnapshot::default());
     };
-    let usage = match db.all_usage() {
-        Ok(rows) => UsageIndex::from_rows(rows),
-        Err(err) => {
-            eprintln!("agy-cortext mcp-ui: failed to read memory_usage: {err:#}");
-            UsageIndex::default()
-        }
-    };
-    let sessions = match db.all_sessions() {
-        Ok(rows) => rows,
-        Err(err) => {
-            eprintln!("agy-cortext mcp-ui: failed to read sessions: {err:#}");
-            HashMap::new()
-        }
-    };
+    let usage = UsageIndex::from_rows(db.all_usage().context("read memory_usage")?);
+    let sessions = db.all_sessions().context("read sessions")?;
     let known_repo_ids = db.list_known_repo_ids().unwrap_or_default();
     let last_run = db.last_finished_run(None).ok().flatten();
     let (active_lease, latest_run, failed_sessions) = if include_ops {
         let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
         let now = ctx.current_time();
         let lease = db
-            .active_workspace_lease(now, fallback_window)
-            .ok()
-            .flatten()
+            .active_workspace_lease(now, fallback_window)?
             .map(active_lease_from_row);
         let latest = db
             .recent_runs(1)
@@ -556,8 +543,7 @@ fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> StateSnapshot {
             .and_then(|rows| rows.into_iter().next())
             .map(run_row_to_item);
         let failed = db
-            .list_failed_sessions(20)
-            .unwrap_or_default()
+            .list_failed_sessions(20)?
             .into_iter()
             .map(|s| FailedSessionItem {
                 conversation_id: s.conversation_id,
@@ -571,7 +557,7 @@ fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> StateSnapshot {
     } else {
         (None, None, Vec::new())
     };
-    StateSnapshot {
+    Ok(StateSnapshot {
         usage,
         sessions,
         known_repo_ids,
@@ -579,7 +565,7 @@ fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> StateSnapshot {
         active_lease,
         latest_run,
         failed_sessions,
-    }
+    })
 }
 
 #[derive(Default)]
@@ -884,14 +870,25 @@ fn observation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawObservatio
     })
 }
 
-fn load_all_observations(ctx: &Ctx) -> Result<Vec<RawObservation>> {
-    let Some((conn, cols)) = open_engram_readonly(&ctx.engram_db_path())? else {
-        return Ok(Vec::new());
+fn escape_sql_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn read_file_head_utf8(path: &Path, max_bytes: usize) -> String {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
     };
-    let sql = observation_select_sql(&cols);
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], observation_from_row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn load_observation_by_id(ctx: &Ctx, id: i64) -> Result<Option<RawObservation>> {
@@ -1693,7 +1690,7 @@ fn list_memories_from_meta(
 /// status in one round-trip.
 pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesResponse, OpsStatus)> {
     let (fresh, cfg_state) = fresh_ctx_and_config(ctx);
-    let state = load_state_snapshot(&fresh, true);
+    let state = load_state_snapshot(&fresh, true)?;
     let index = load_index_cached(&fresh);
     let engram_conn = open_engram_readonly(&fresh.engram_db_path())?;
     let observations = match engram_conn.as_ref() {
@@ -1736,7 +1733,7 @@ pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesRespon
 
 pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
     let (fresh, cfg_state) = fresh_ctx_and_config(ctx);
-    let state = load_state_snapshot(&fresh, false);
+    let state = load_state_snapshot(&fresh, false)?;
     let index = load_index_cached(&fresh);
     let engram_conn = open_engram_readonly(&fresh.engram_db_path())?;
     let observations = match engram_conn.as_ref() {
@@ -1927,6 +1924,15 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
     let project_arg = params.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let type_arg = params.mem_type.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
+    let sort_arg = params
+        .sort_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let needs_meta_sort = params.important_only
+        || matches!(sort_arg.as_deref(), Some("usage" | "created" | "updated"));
+
     // FTS5 fast path: avoids loading all observation bodies into RAM.
     let db_path = ctx.engram_db_path();
     let Some(reader) = EngramReader::open(&db_path)? else {
@@ -1937,10 +1943,10 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
             items: Vec::new(),
         });
     };
-    if params.important_only {
-        // `search_fts` cannot evaluate `state.db` `usage_count > 0` importance, so
-        // fetch matching IDs without `important_only`, filter metadata against `UsageIndex`,
-        // and fetch bodies only for the visible page.
+    if needs_meta_sort {
+        // When `important_only` or explicit `sort_by` (`usage`/`created`/`updated`) is requested,
+        // fetch matching IDs from FTS5, load metadata only (not `content`), filter/sort, and
+        // load bodies solely for the visible page.
         if let Some((_, matched_ids)) = reader.search_fts(
             raw_query,
             project_arg,
@@ -1954,21 +1960,47 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
                 return Ok(ListMemoriesResponse { total: 0, limit, offset, items: Vec::new() });
             };
             let metas = load_observations_meta_by_ids(&conn, &cols, &matched_ids)?;
-            let filtered: Vec<(RawObservationMeta, i64, Option<String>)> = metas
+            let mut rows: Vec<(RawObservationMeta, i64, Option<String>, bool)> = metas
                 .into_iter()
                 .filter_map(|obs| {
                     let (usage_count, last_usage) = usage.engram_usage(obs.id);
-                    compute_is_important(obs.pinned, &obs.mem_type, obs.topic_key.as_deref(), usage_count)
-                        .then_some((obs, usage_count, last_usage))
+                    let is_important = compute_is_important(
+                        obs.pinned,
+                        &obs.mem_type,
+                        obs.topic_key.as_deref(),
+                        usage_count,
+                    );
+                    if params.important_only && !is_important {
+                        return None;
+                    }
+                    Some((obs, usage_count, last_usage, is_important))
                 })
                 .collect();
-            let total = filtered.len();
-            let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
-            let page_ids: Vec<i64> = page.iter().map(|(obs, _, _)| obs.id).collect();
+            match sort_arg.as_deref() {
+                Some("usage") => rows.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                }),
+                Some("updated") => rows.sort_by(|a, b| {
+                    b.0.updated_at
+                        .cmp(&a.0.updated_at)
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                }),
+                Some("created") => rows.sort_by(|a, b| {
+                    b.0.created_at
+                        .cmp(&a.0.created_at)
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                }),
+                _ => {} // Preserve FTS5 BM25 relevance order.
+            }
+            let total = rows.len();
+            let page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+            let page_ids: Vec<i64> = page.iter().map(|(obs, _, _, _)| obs.id).collect();
             let contents = load_content_by_ids(&conn, &page_ids)?;
             let items = page
                 .into_iter()
-                .map(|(obs, usage_count, last_usage)| {
+                .map(|(obs, usage_count, last_usage, is_important)| {
                     let preview = contents.get(&obs.id).map(|c| make_preview(c)).unwrap_or_default();
                     MemoryListItem {
                         id: obs.id,
@@ -1985,7 +2017,7 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
                         revision_count: obs.revision_count,
                         usage_count,
                         last_usage,
-                        is_important: true,
+                        is_important,
                     }
                 })
                 .collect();
@@ -2039,66 +2071,167 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         return Ok(ListMemoriesResponse { total, limit, offset, items });
     }
 
-    // Fallback linear scan ONLY when `search_fts` returns `Ok(None)`
-    // (missing `observations_fts`, `deleted_only`, or short trigram token).
-    let observations = load_all_observations(ctx)?;
-    let project_filter = project_arg.map(str::to_ascii_lowercase);
-    let type_filter = type_arg.map(str::to_ascii_lowercase);
-
-    let mut matched: Vec<(RawObservation, i64, Option<String>, bool)> = Vec::new();
-    for obs in observations {
-        let is_deleted = obs.deleted_at.is_some();
-        if params.deleted_only != is_deleted {
-            continue;
-        }
-        if let Some(ref pf) = project_filter
-            && obs.project.to_ascii_lowercase() != *pf
-        {
-            continue;
-        }
-        if let Some(ref tf) = type_filter
-            && obs.mem_type.to_ascii_lowercase() != *tf
-        {
-            continue;
-        }
-        let haystack = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            obs.title.to_ascii_lowercase(),
-            obs.content.to_ascii_lowercase(),
-            obs.topic_key.as_deref().unwrap_or("").to_ascii_lowercase(),
-            obs.project.to_ascii_lowercase(),
-            obs.mem_type.to_ascii_lowercase(),
-        );
-        if !query_terms.iter().all(|term| haystack.contains(term)) {
-            continue;
-        }
-        let (usage_count, last_usage) = usage.engram_usage(obs.id);
-        let is_important =
-            compute_is_important(obs.pinned, &obs.mem_type, obs.topic_key.as_deref(), usage_count);
-        if params.important_only && !is_important {
-            continue;
-        }
-        matched.push((obs, usage_count, last_usage, is_important));
+    // Parameterized SQLite LIKE fallback when `search_fts` returns `Ok(None)`
+    // (1-2 char CJK / trigram query, missing `observations_fts`, or `deleted_only`).
+    // Never loads the entire `observations` table content into memory.
+    let Some((conn, cols)) = open_engram_readonly(&db_path)? else {
+        return Ok(ListMemoriesResponse { total: 0, limit, offset, items: Vec::new() });
+    };
+    if params.deleted_only && !cols.contains("deleted_at") {
+        return Ok(ListMemoriesResponse { total: 0, limit, offset, items: Vec::new() });
     }
 
-    let sort_mode = params.sort_by.as_deref().unwrap_or("created").trim().to_ascii_lowercase();
-    match sort_mode.as_str() {
+    let title_expr = col_or_null(&cols, "title");
+    let topic_expr = col_or_null(&cols, "topic_key");
+    let project_expr = format!("COALESCE(NULLIF(TRIM({}), ''), 'global')", col_or_null(&cols, "project"));
+    let type_expr = format!("COALESCE(NULLIF(TRIM({}), ''), 'observation')", col_or_null(&cols, "type"));
+    let created_expr = format!("COALESCE({}, '')", col_or_null(&cols, "created_at"));
+    let updated_expr = if cols.contains("updated_at") {
+        format!("COALESCE(NULLIF(TRIM(updated_at), ''), {created_expr})")
+    } else {
+        created_expr.clone()
+    };
+
+    let mut where_parts: Vec<String> = Vec::new();
+    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+    if cols.contains("deleted_at") {
+        if params.deleted_only {
+            where_parts.push("(deleted_at IS NOT NULL AND TRIM(deleted_at) != '')".to_string());
+        } else {
+            where_parts.push("(deleted_at IS NULL OR TRIM(deleted_at) = '')".to_string());
+        }
+    }
+    if let Some(pf) = project_arg {
+        where_parts.push(format!("LOWER({project_expr}) = LOWER(?)"));
+        sql_params.push(rusqlite::types::Value::Text(pf.to_string()));
+    }
+    if let Some(tf) = type_arg {
+        where_parts.push(format!("LOWER({type_expr}) = LOWER(?)"));
+        sql_params.push(rusqlite::types::Value::Text(tf.to_string()));
+    }
+    for term in &query_terms {
+        let pat = format!("%{}%", escape_sql_like(term));
+        where_parts.push(format!(
+            "(LOWER(COALESCE({title_expr}, '')) LIKE ? ESCAPE '\\' \
+              OR LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\' \
+              OR LOWER(COALESCE({topic_expr}, '')) LIKE ? ESCAPE '\\' \
+              OR LOWER({project_expr}) LIKE ? ESCAPE '\\' \
+              OR LOWER({type_expr}) LIKE ? ESCAPE '\\')"
+        ));
+        for _ in 0..5 {
+            sql_params.push(rusqlite::types::Value::Text(pat.clone()));
+        }
+    }
+    let where_sql = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_parts.join(" AND "))
+    };
+    let sort_mode = sort_arg.as_deref().unwrap_or("created");
+
+    if !params.important_only && sort_mode != "usage" {
+        let count_sql = format!("SELECT COUNT(*) FROM observations{where_sql}");
+        let total: usize = conn
+            .prepare(&count_sql)?
+            .query_row(rusqlite::params_from_iter(sql_params.iter()), |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        let order_col = if sort_mode == "updated" {
+            updated_expr.as_str()
+        } else {
+            created_expr.as_str()
+        };
+        let page_sql = format!(
+            "{}{where_sql} ORDER BY {order_col} DESC, id DESC LIMIT ? OFFSET ?",
+            observation_select_sql(&cols)
+        );
+        let mut page_params = sql_params;
+        page_params.push(rusqlite::types::Value::Integer(limit as i64));
+        page_params.push(rusqlite::types::Value::Integer(offset as i64));
+        let mut stmt = conn.prepare(&page_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(page_params.iter()), observation_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let items = rows
+            .into_iter()
+            .map(|obs| {
+                let (usage_count, last_usage) = usage.engram_usage(obs.id);
+                let is_important = compute_is_important(
+                    obs.pinned,
+                    &obs.mem_type,
+                    obs.topic_key.as_deref(),
+                    usage_count,
+                );
+                let preview = make_preview(&obs.content);
+                MemoryListItem {
+                    id: obs.id,
+                    title: obs.title,
+                    preview,
+                    mem_type: obs.mem_type,
+                    project: obs.project,
+                    scope: obs.scope,
+                    topic_key: obs.topic_key,
+                    pinned: obs.pinned,
+                    created_at: obs.created_at,
+                    updated_at: obs.updated_at,
+                    deleted_at: obs.deleted_at,
+                    revision_count: obs.revision_count,
+                    usage_count,
+                    last_usage,
+                    is_important,
+                }
+            })
+            .collect();
+        return Ok(ListMemoriesResponse { total, limit, offset, items });
+    }
+
+    // Usage sort or `important_only` requires `state.db` heat: fetch metadata only,
+    // sort/paginate, and load `content` solely for the visible page.
+    let meta_sql = format!("{}{where_sql}", observation_meta_select_sql(&cols));
+    let mut stmt = conn.prepare(&meta_sql)?;
+    let metas = stmt
+        .query_map(rusqlite::params_from_iter(sql_params.iter()), observation_meta_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut matched: Vec<(RawObservationMeta, i64, Option<String>, bool)> = metas
+        .into_iter()
+        .filter_map(|obs| {
+            let (usage_count, last_usage) = usage.engram_usage(obs.id);
+            let is_important = compute_is_important(
+                obs.pinned,
+                &obs.mem_type,
+                obs.topic_key.as_deref(),
+                usage_count,
+            );
+            if params.important_only && !is_important {
+                return None;
+            }
+            Some((obs, usage_count, last_usage, is_important))
+        })
+        .collect();
+    match sort_mode {
         "usage" => matched.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
                 .then_with(|| b.0.id.cmp(&a.0.id))
         }),
-        "updated" => matched.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at).then_with(|| b.0.id.cmp(&a.0.id))),
-        _ => matched.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at).then_with(|| b.0.id.cmp(&a.0.id))),
+        "updated" => matched.sort_by(|a, b| {
+            b.0.updated_at
+                .cmp(&a.0.updated_at)
+                .then_with(|| b.0.id.cmp(&a.0.id))
+        }),
+        _ => matched.sort_by(|a, b| {
+            b.0.created_at
+                .cmp(&a.0.created_at)
+                .then_with(|| b.0.id.cmp(&a.0.id))
+        }),
     }
-
     let total = matched.len();
-    let items = matched
+    let page: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+    let page_ids: Vec<i64> = page.iter().map(|(obs, _, _, _)| obs.id).collect();
+    let contents = load_content_by_ids(&conn, &page_ids)?;
+    let items = page
         .into_iter()
-        .skip(offset)
-        .take(limit)
         .map(|(obs, usage_count, last_usage, is_important)| {
-            let preview = make_preview(&obs.content);
+            let preview = contents.get(&obs.id).map(|c| make_preview(c)).unwrap_or_default();
             MemoryListItem {
                 id: obs.id,
                 title: obs.title,
@@ -2204,6 +2337,10 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
         });
     }
 
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
+    ensure_no_active_workspace_lease(ctx)?;
+
     if matches!(action, "soft_delete" | "batch_soft_delete" | "hard_delete") {
         let mut target_ids = Vec::with_capacity(ids.len());
         if let Some((conn, cols)) = open_engram_readonly(&ctx.engram_db_path())? {
@@ -2290,7 +2427,7 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now_sql = now_sqlite_utc(ctx.now);
+    let now_sql = now_sqlite_utc(ctx.current_time());
     let mut affected = 0usize;
     match action {
         "pin" | "unpin" => {
@@ -2421,9 +2558,9 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
             }
             let filename = entry.file_name().to_string_lossy().to_string();
             let rel_path = format!("{prefix}/rollout_summaries/{filename}");
-            let content = fs::read_to_string(&path).unwrap_or_default();
-            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(content.len() as u64);
-            let created_at = extract_rollout_created_at(&content, &filename, &path);
+            let head = read_file_head_utf8(&path, 1024);
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(head.len() as u64);
+            let created_at = extract_rollout_created_at(&head, &filename, &path);
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let candidate_topic = topic_key(&selected_scope, stem);
             let (u_count, u_last) = usage.rollout_usage(&rel_path, &candidate_topic);
@@ -2626,7 +2763,12 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("reset_scope requires `scope`"))?;
-            let keep_extensions = req.keep_extensions.unwrap_or(false);
+            if scope.eq_ignore_ascii_case("all") {
+                bail!(
+                    "refusing wildcard reset_scope \"all\" via UI; specify a single scope (`global` or one project repo_id)"
+                );
+            }
+            let keep_extensions = req.keep_extensions.unwrap_or(true);
             let res = crate::control::reset_scope_with_opts(ctx, scope, keep_extensions)?;
             let commit_sha = res.get("commit_sha").and_then(Value::as_str).map(str::to_string);
             let engram_errors = res
@@ -2640,7 +2782,7 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 format!("已重置作用域 {scope}")
             };
             Ok(MutateHandbookResponse {
-                ok: true,
+                ok: engram_errors == 0,
                 action: "reset_scope".to_string(),
                 commit_sha,
                 engram_soft_deleted: res
@@ -2796,14 +2938,23 @@ pub fn trigger_consolidate_with_cwd(
             message: format!("已有整理任务正在运行 ({})，请等待完成或先释放租约。", info.run_id),
         });
     }
+    if let Some(raw_cwd) = requested_cwd {
+        let s = raw_cwd.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+            bail!("invalid cwd: {trimmed:?}");
+        }
+    }
     let cwd = resolve_trigger_cwd(ctx, requested_cwd);
     let exe = std::env::current_exe().context("resolve current executable")?;
-    let mut child = Command::new(exe)
-        .args(["consolidate", "auto", "--cwd"])
-        .arg(&cwd)
+    let mut cmd = Command::new(exe);
+    cmd.args(["consolidate", "auto"])
+        .arg(format!("--cwd={}", cwd.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::config::apply_detached_spawn_flags(&mut cmd);
+    let mut child = cmd
         .spawn()
         .context("spawn detached consolidate auto")?;
     let pid = child.id();
@@ -2858,14 +3009,19 @@ pub fn fetch_gateway_models(
     gateway_url: Option<&str>,
     gateway_api_key_env: Option<&str>,
 ) -> crate::gateway::GatewayProbeResult {
+    let (_, cfg_state) = fresh_ctx_and_config(ctx);
+    let saved_url = Some(cfg_state.effective.phase1.gateway_url.trim()).filter(|s| !s.is_empty());
+    let saved_key_env =
+        Some(cfg_state.effective.phase1.gateway_api_key_env.trim()).filter(|s| !s.is_empty());
     let url = gateway_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or(saved_url)
         .unwrap_or(&ctx.phase1.gateway_url);
     let key_env = gateway_api_key_env
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    crate::gateway::probe_gateway(url, key_env)
+    crate::gateway::probe_gateway_authorized(url, key_env, saved_url, saved_key_env)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3081,6 +3237,7 @@ pub fn trigger_external_import(
         cmd.arg(format!("--min-idle={min_idle}"));
     }
 
+    crate::config::apply_detached_spawn_flags(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3624,12 +3781,24 @@ else:
         assert_eq!(last_run.status, "failed");
         assert_eq!(last_run.error_message.as_deref(), Some("released via UI"));
 
-        // reset_scope with keep_extensions=true preserves ad_hoc notes; keep_extensions=false wipes them.
+        // reset_scope rejects wildcard "all", while scoped reset with keep_extensions=true preserves ad_hoc notes.
+        assert!(
+            mutate_handbook(
+                &ctx,
+                &MutateHandbookParams {
+                    action: "reset_scope".into(),
+                    scope: Some("all".into()),
+                    keep_extensions: Some(true),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
         let rst_keep = mutate_handbook(
             &ctx,
             &MutateHandbookParams {
                 action: "reset_scope".into(),
-                scope: Some("all".into()),
+                scope: Some("global".into()),
                 keep_extensions: Some(true),
                 ..Default::default()
             },
@@ -3961,6 +4130,156 @@ else:
                 },
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn reset_scope_rejects_all_wildcard_and_defaults_keep_extensions_true() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        ctx.memory_paths().ensure_root_layout().unwrap();
+        let ext_note = ctx.memory_root.join("extensions/ad_hoc/notes/2026-12-25T00-00-00-keep.md");
+        fs::create_dir_all(ext_note.parent().unwrap()).unwrap();
+        fs::write(&ext_note, "keep me").unwrap();
+
+        // D3: wildcard "all" must be rejected via UI reset_scope.
+        for bad in ["all", "ALL", " All "] {
+            let err = mutate_handbook(
+                &ctx,
+                &MutateHandbookParams {
+                    action: "reset_scope".into(),
+                    scope: Some(bad.into()),
+                    keep_extensions: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("all"),
+                "unexpected error for {bad}: {err:#}"
+            );
+        }
+
+        // Default keep_extensions must be true (preserves extensions/ad_hoc/notes/).
+        let res = mutate_handbook(
+            &ctx,
+            &MutateHandbookParams {
+                action: "reset_scope".into(),
+                scope: Some("global".into()),
+                keep_extensions: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.ok, "{res:?}");
+        assert!(
+            ext_note.is_file(),
+            "reset_scope with keep_extensions=None must default to true and preserve extensions/"
+        );
+    }
+
+    #[test]
+    fn list_memories_fts_and_short_cjk_query_respect_sort_by() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let conn = create_engram_with_fts(&ctx.engram_db_path());
+        conn.execute_batch(
+            "INSERT INTO observations (id, session_id, type, title, content, project, scope, created_at, updated_at) VALUES
+             (1, 's1', 'decision', '内存缓存 architecture A', '内存 architecture alpha', 'demo-repo', 'project', '2026-12-01 00:00:00', '2026-12-10 00:00:00'),
+             (2, 's1', 'decision', '内存隔离 architecture B', '内存 architecture beta',  'demo-repo', 'project', '2026-12-03 00:00:00', '2026-12-05 00:00:00'),
+             (3, 's1', 'decision', '内存优化 architecture C', '内存 architecture gamma', 'demo-repo', 'project', '2026-12-02 00:00:00', '2026-12-20 00:00:00');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let sdb = StateDb::open(&ctx.state_db_path()).unwrap();
+        // Give id=3 highest usage (3), id=1 medium usage (1), id=2 zero usage (0).
+        sdb.record_usage("engram:3", "engram", Some("demo-repo"), ctx.now).unwrap();
+        sdb.record_usage("engram:3", "engram", Some("demo-repo"), ctx.now).unwrap();
+        sdb.record_usage("engram:3", "engram", Some("demo-repo"), ctx.now).unwrap();
+        sdb.record_usage("engram:1", "engram", Some("demo-repo"), ctx.now).unwrap();
+        drop(sdb);
+
+        // 1) FTS5 path (query >= 3 chars) must honor sort_by="usage", "created", "updated".
+        let by_usage = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("architecture".into()),
+                sort_by: Some("usage".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_usage.total, 3);
+        let usage_ids: Vec<i64> = by_usage.items.iter().map(|i| i.id).collect();
+        assert_eq!(usage_ids, vec![3, 1, 2], "FTS5 must sort by usage: {usage_ids:?}");
+
+        let by_created = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("architecture".into()),
+                sort_by: Some("created".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let created_ids: Vec<i64> = by_created.items.iter().map(|i| i.id).collect();
+        assert_eq!(created_ids, vec![2, 3, 1], "FTS5 must sort by created: {created_ids:?}");
+
+        let by_updated = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("architecture".into()),
+                sort_by: Some("updated".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updated_ids: Vec<i64> = by_updated.items.iter().map(|i| i.id).collect();
+        assert_eq!(updated_ids, vec![3, 1, 2], "FTS5 must sort by updated: {updated_ids:?}");
+
+        // 2) Short 2-char CJK query ("内存") bypasses trigram FTS5 -> SQL LIKE path must also sort & paginate.
+        let cjk_usage = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("内存".into()),
+                sort_by: Some("usage".into()),
+                limit: Some(2),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cjk_usage.total, 3);
+        let cjk_ids: Vec<i64> = cjk_usage.items.iter().map(|i| i.id).collect();
+        assert_eq!(cjk_ids, vec![3, 1], "Short CJK SQL LIKE must sort by usage & paginate");
+    }
+
+    #[test]
+    fn fetch_gateway_models_uses_authorized_probe() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let mut cfg = ConfigData::default();
+        cfg.phase1.gateway_url = "http://127.0.0.1:8241".into();
+        cfg.phase1.gateway_api_key_env = "SAVED_GW_KEY".into();
+        save_config_data(&ctx.memory_root, &cfg).unwrap();
+
+        let exfil = fetch_gateway_models(
+            &ctx,
+            Some("https://evil.example/v1"),
+            Some("AWS_SECRET_ACCESS_KEY"),
+        );
+        assert!(!exfil.ok);
+        assert!(
+            exfil.error.as_deref().unwrap_or("").contains("save gateway_url"),
+            "unsaved remote + env must be blocked: {exfil:?}"
+        );
+
+        let meta = fetch_gateway_models(&ctx, Some("http://169.254.169.254/latest"), None);
+        assert!(!meta.ok);
+        assert!(
+            meta.error.as_deref().unwrap_or("").contains("blocked"),
+            "metadata IP must be blocked: {meta:?}"
         );
     }
 }

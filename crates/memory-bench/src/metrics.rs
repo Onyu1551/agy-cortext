@@ -31,7 +31,7 @@ pub fn safe_ratio(num: usize, den: usize) -> f64 {
 }
 
 pub fn opt_ratio(num: usize, den: usize) -> Option<f64> {
-    (den > 0).then(|| num as f64 / den as f64)
+    (den > 0).then_some(num as f64 / den as f64)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
