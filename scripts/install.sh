@@ -101,6 +101,7 @@ parse_args() {
         ;;
     esac
   done
+  [[ -n "$BIN_DIR" ]] || die "--bin-dir cannot be empty"
 }
 
 validate_repo_slug() {
@@ -320,10 +321,11 @@ extract_tar_gz_safe() {
   local archive="$1"
   local dest_dir="$2"
   local entry_count=0
-  local entry line first_char
+  local list_out verbose_out entry line first_char
 
   require_cmd tar
 
+  list_out="$(tar -tzf "$archive")" || die "Failed to list tar archive: ${archive}"
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     entry_count=$((entry_count + 1))
@@ -333,12 +335,13 @@ extract_tar_gz_safe() {
     if [[ "$entry" == ".." || "$entry" == ../* || "$entry" == */.. || "$entry" == */../* ]]; then
       die "Refusing path-traversal archive entry: ${entry}"
     fi
-  done < <(tar -tzf "$archive")
+  done <<< "$list_out"
 
   if [[ "$entry_count" -eq 0 ]]; then
     die "Refusing empty archive: ${archive}"
   fi
 
+  verbose_out="$(tar -tvzf "$archive")" || die "Failed to inspect tar archive: ${archive}"
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     first_char="${line:0:1}"
@@ -348,7 +351,7 @@ extract_tar_gz_safe() {
     if [[ "$line" == *" -> "* || "$line" == *" link to "* ]]; then
       die "Refusing link archive entry: ${line}"
     fi
-  done < <(tar -tvzf "$archive")
+  done <<< "$verbose_out"
 
   rm -rf "$dest_dir"
   mkdir -p "$dest_dir"
@@ -436,7 +439,12 @@ main() {
     assert_sha256_match "${TMP_DIR}/${engram_name}" "${TMP_DIR}/${sums_name}" "$engram_name"
 
     extract_tar_gz_safe "${TMP_DIR}/${engram_name}" "${TMP_DIR}/engram"
-    engram_bin="$(find "${TMP_DIR}/engram" -type f -name engram | head -n 1)"
+    engram_bin=""
+    local cand
+    while IFS= read -r cand; do
+      engram_bin="$cand"
+      break
+    done < <(find "${TMP_DIR}/engram" -type f -name engram)
     if [[ -z "$engram_bin" || ! -f "$engram_bin" || -L "$engram_bin" ]]; then
       die "engram binary not found inside ${engram_name}"
     fi
