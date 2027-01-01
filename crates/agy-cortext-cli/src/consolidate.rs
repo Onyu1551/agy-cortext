@@ -58,9 +58,9 @@ use codex_memory_core::storage::{
 };
 use codex_memory_core::workspace::{
     ChangeStatus, SummarySnapshots, WORKSPACE_DIFF_FILENAME, WorkspaceDiff, compute_workspace_diff,
-    current_head_sha, ensure_git_repo, generate_workspace_diff, remove_workspace_diff,
-    reset_git_repository, restore_summary_snapshots, snapshot_summary_files,
-    validate_consolidation_workspace_strict,
+    current_head_sha, ensure_git_repo, generate_workspace_diff,
+    has_actionable_git_status_readonly, remove_workspace_diff, reset_git_repository,
+    restore_summary_snapshots, snapshot_summary_files, validate_consolidation_workspace_strict,
 };
 use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use serde::{Deserialize, Serialize};
@@ -423,14 +423,37 @@ struct SummaryRollbackGuard<'a> {
     root: &'a Path,
     snapshots: &'a SummarySnapshots,
     armed: bool,
+    acquire_lock_on_drop: bool,
+    lease_lost: Option<&'a AtomicBool>,
 }
 
 impl<'a> SummaryRollbackGuard<'a> {
+    /// Guard for sections where the caller ALREADY holds `MemoryWorkspaceLock`
+    /// (declared AFTER the lock so Rust's drop order runs rollback before unlocking).
     fn new(root: &'a Path, snapshots: &'a SummarySnapshots) -> Self {
         Self {
             root,
             snapshots,
             armed: true,
+            acquire_lock_on_drop: false,
+            lease_lost: None,
+        }
+    }
+
+    /// Guard for unlocked sections (e.g. concurrent Phase 2 LLM execution). On unwind,
+    /// skips rollback if `lease_lost` is set and otherwise acquires a short workspace lock
+    /// before restoring pre-Phase-2 snapshots.
+    fn new_unlocked(
+        root: &'a Path,
+        snapshots: &'a SummarySnapshots,
+        lease_lost: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            root,
+            snapshots,
+            armed: true,
+            acquire_lock_on_drop: true,
+            lease_lost,
         }
     }
 
@@ -441,7 +464,26 @@ impl<'a> SummaryRollbackGuard<'a> {
 
 impl Drop for SummaryRollbackGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        if self
+            .lease_lost
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if self.acquire_lock_on_drop {
+            match MemoryWorkspaceLock::acquire_with_timeout(
+                self.root,
+                Duration::from_secs(5),
+            ) {
+                Ok(_guard) => restore_summary_snapshots_logged(self.root, self.snapshots),
+                Err(err) => eprintln!(
+                    "agy-cortext: skipping unlocked rollback after failing to acquire workspace lock: {err:#}"
+                ),
+            }
+        } else {
             restore_summary_snapshots_logged(self.root, self.snapshots);
         }
     }
@@ -570,14 +612,19 @@ fn is_actionable_extension_path(path: &str) -> bool {
 }
 
 fn has_actionable_workspace_changes(root: &Path) -> bool {
-    let Ok(diff) = compute_workspace_diff(root) else {
+    let Ok(entries) = has_actionable_git_status_readonly(root) else {
         return false;
     };
-    diff.changes.iter().any(|c| {
-        !is_obsolete_v1_cleanup(&c.path, c.status)
-            && (c.path.starts_with("global/")
-                || c.path.starts_with("projects/")
-                || is_actionable_extension_path(&c.path))
+    entries.iter().any(|(code, path)| {
+        let status = if code.contains('D') {
+            ChangeStatus::Deleted
+        } else {
+            ChangeStatus::Modified
+        };
+        !is_obsolete_v1_cleanup(path, status)
+            && (path.starts_with("global/")
+                || path.starts_with("projects/")
+                || is_actionable_extension_path(path))
     })
 }
 
@@ -4522,9 +4569,10 @@ fn run_phase2_inner(
     let outcome_slots: Mutex<Vec<Option<ScopePhase2Outcome>>> =
         Mutex::new(std::iter::repeat_with(|| None).take(scope_tasks.len()).collect());
 
-    // RAII rollback guard guarantees pre-Phase-2 snapshots are restored on any error or unwind
-    // unless explicitly disarmed after strict validation succeeds.
-    let mut rollback_guard = SummaryRollbackGuard::new(paths.root(), &snapshots);
+    // RAII unwind guard for the unlocked Phase 2 LLM section: acquires a short workspace
+    // lock before rolling back on unwind and refuses rollback if `lease_lost` is set.
+    let mut unwind_guard =
+        SummaryRollbackGuard::new_unlocked(paths.root(), &snapshots, Some(&lease_lost));
 
     let started = Instant::now();
     std::thread::scope(|thread_scope| {
@@ -4573,13 +4621,9 @@ fn run_phase2_inner(
         .flatten()
         .collect();
 
-    // Short lock #2: validate final workspace state, persist `applied.json`, or roll back.
-    let _commit_lock =
-        MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
-            .context("acquire memory workspace lock")?;
-
     if lease_lost.load(Ordering::Relaxed) {
-        drop(rollback_guard);
+        // Never restore stale pre-Phase-2 snapshots over a newer lease owner's writes.
+        unwind_guard.disarm();
         let msg = outcomes
             .iter()
             .find_map(|o| o.lease_lost.then(|| o.error.clone()).flatten())
@@ -4587,8 +4631,21 @@ fn run_phase2_inner(
         bail!("{msg}");
     }
 
+    // Short lock #2: validate final workspace state, persist `applied.json`, or roll back.
+    let _commit_lock =
+        MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+            .context("acquire memory workspace lock")?;
+    // Transfer rollback ownership to a guard declared AFTER `_commit_lock` so any early `?`
+    // return drops `rollback_guard` BEFORE releasing `_commit_lock`.
+    unwind_guard.disarm();
+    let mut rollback_guard = SummaryRollbackGuard::new(paths.root(), &snapshots);
+
     let db = db_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
-    assert_lease_owner(&db, run_id, &owner, ctx.current_time())?;
+    if let Err(err) = assert_lease_owner(&db, run_id, &owner, ctx.current_time()) {
+        // Lease ownership was lost after LLM calls returned: do NOT clobber newer writes.
+        rollback_guard.disarm();
+        return Err(err);
+    }
 
     let mut total_usage = GatewayTokenUsage::default();
     let mut total_turns = 0usize;
@@ -5173,13 +5230,57 @@ pub fn fail(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
     fail_locked(ctx, run_id, reason)
 }
 
+/// Explicitly release an active workspace lease on user request (e.g. from the UI Ops console),
+/// even when `.staging/<run_id>/manifest.json` is missing or unreadable.
+///
+/// Never modifies `memory_summary.md` when snapshots are unavailable, and refuses to modify
+/// already-finished/failed/expired runs.
+pub fn force_release_lease(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
+    fail_locked_inner(ctx, run_id, reason, true)
+}
+
 fn fail_locked(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
+    fail_locked_inner(ctx, run_id, reason, false)
+}
+
+fn fail_locked_inner(
+    ctx: &Ctx,
+    run_id: &str,
+    reason: &str,
+    force_user_release: bool,
+) -> Result<Value> {
     validate_run_id(run_id)?;
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
     let now = ctx.current_time();
-    let owner = load_manifest(ctx, run_id)
-        .map(|m| effective_owner_token(&m).to_string())
-        .unwrap_or_else(|_| run_id.to_string());
+    let manifest_opt = load_manifest(ctx, run_id).ok();
+    let run_row = db.get_run(run_id)?;
+    let owner = match manifest_opt.as_ref() {
+        Some(m) if !force_user_release => effective_owner_token(m).to_string(),
+        Some(m) => {
+            let manifest_owner = effective_owner_token(m).to_string();
+            if db.verify_run_owner(run_id, &manifest_owner, now)? {
+                manifest_owner
+            } else {
+                run_row
+                    .as_ref()
+                    .and_then(|r| r.owner_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| run_id.to_string())
+            }
+        }
+        None => {
+            // When `manifest.json` is absent, look up the active run's stored `owner_token`
+            // from `consolidation_runs` so stuck opaque-token leases can still be released
+            // cleanly without touching summary files (snapshots are unavailable).
+            run_row
+                .as_ref()
+                .and_then(|r| r.owner_token.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| run_id.to_string())
+        }
+    };
     if !db.verify_run_owner(run_id, &owner, now)? {
         bail!(
             "consolidation run {run_id} is no longer active or lost lease ownership; refusing to modify workspace"
@@ -5187,13 +5288,14 @@ fn fail_locked(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
     }
 
     let staging = staging_dir(ctx, run_id)?;
-    let duration_ms = db
-        .get_run(run_id)?
+    let duration_ms = run_row
         .and_then(|r| r.started_at)
         .and_then(|s| parse_utc_timestamp(&s))
         .map(|start| now.signed_duration_since(start).num_milliseconds().max(0));
     let paths = ctx.memory_paths();
-    let summaries_restored = if let Some(snapshots) = load_summary_snapshots(&staging) {
+    let summaries_restored = if manifest_opt.is_some()
+        && let Some(snapshots) = load_summary_snapshots(&staging)
+    {
         restore_summary_snapshots_logged(paths.root(), &snapshots);
         true
     } else {
@@ -6842,5 +6944,245 @@ mod tests {
         assert_ne!(tok1, "run-abc");
         assert_ne!(tok1, tok2);
         assert_eq!(tok1.len(), 64);
+    }
+
+    #[test]
+    fn validate_and_actionable_check_preserve_phase2_workspace_diff() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let repo = resolve_repo(&repo_dir);
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Tip\n\n## What's in Memory\n- Item\n";
+        fs::write(paths.global_dir().join("memory_summary.md"), valid_summary).unwrap();
+        fs::create_dir_all(paths.project_dir(&repo.repo_id).join("rollout_summaries")).unwrap();
+        fs::write(
+            paths.project_dir(&repo.repo_id).join("memory_summary.md"),
+            valid_summary,
+        )
+        .unwrap();
+        reset_git_repository(paths.root(), "seed").unwrap();
+
+        // Create an active run + manifest + dirty rollout + phase2_workspace_diff.md
+        let run_id = "run-val-preserve";
+        let owner = new_owner_token(run_id);
+        let staging = staging_dir(&ctx, run_id).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let manifest = Manifest {
+            run_id: run_id.into(),
+            owner_token: owner.clone(),
+            repo_id: repo.repo_id.clone(),
+            engram_project: repo.engram_project.clone(),
+            cwd: repo_dir.clone(),
+            created_at: now_rfc3339(ctx.now),
+            memory_root: ctx.memory_root.clone(),
+            staging_dir: staging.clone(),
+            days: 7,
+            limit: 64,
+            units: Vec::new(),
+            phase1_batches: Vec::new(),
+            orphan_scopes: Vec::new(),
+            engram_observations_count: 0,
+            engram_batch_topics: Vec::new(),
+            prev_engram_watermark: EngramWatermark::default(),
+            engram_watermark: EngramWatermark::default(),
+            engram_has_more: false,
+            engram_unit_watermarks: Vec::new(),
+            phase1_system_path: staging.join("p1_sys.md"),
+            phase1_prompt_path: staging.join("p1_prompt.md"),
+            phase1_results_path: staging.join("p1_results.json"),
+        };
+        write_json(&staging.join("manifest.json"), &manifest).unwrap();
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        let exp = now_rfc3339(ctx.current_time() + chrono::Duration::minutes(30));
+        db.start_run_with_lease(run_id, &repo.repo_id, &staging, &owner, &exp, ctx.current_time())
+            .unwrap();
+        drop(db);
+
+        fs::write(
+            paths.global_dir().join("rollout_summaries/2026-12-25_new-abc12.md"),
+            "thread_id: c1\nupdated_at: 2026-12-25T00:00:00Z\n\nBody\n",
+        )
+        .unwrap();
+        let diff_path = paths.root().join(WORKSPACE_DIFF_FILENAME);
+        fs::write(&diff_path, "# active phase2 diff sentinel\n").unwrap();
+
+        assert!(has_actionable_workspace_changes(paths.root()));
+        assert!(
+            diff_path.is_file(),
+            "has_actionable_workspace_changes must not delete phase2_workspace_diff.md"
+        );
+
+        let v = validate(&ctx, run_id).unwrap();
+        assert_eq!(v["valid"], json!(true), "{v}");
+        assert!(
+            diff_path.is_file(),
+            "consolidate::validate must not delete active phase2_workspace_diff.md"
+        );
+    }
+
+    #[test]
+    fn run_phase2_does_not_clobber_newer_owner_summary_after_lease_loss() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let mut ctx = Ctx::for_home(tmp.path());
+        let repo = resolve_repo(&repo_dir);
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+
+        let original_summary = "v1\n\n## User Profile\nOriginal stale snapshot\n\n## User preferences\n- Old\n\n## General Tips\n- Old\n\n## What's in Memory\n- Old\n";
+        let newer_owner_summary = "v1\n\n## User Profile\nNewer lease owner update\n\n## User preferences\n- New\n\n## General Tips\n- New\n\n## What's in Memory\n- New\n";
+        let global_summary_path = paths.global_dir().join("memory_summary.md");
+        fs::write(&global_summary_path, original_summary).unwrap();
+        fs::create_dir_all(paths.project_dir(&repo.repo_id).join("rollout_summaries")).unwrap();
+        fs::write(
+            paths.project_dir(&repo.repo_id).join("memory_summary.md"),
+            original_summary,
+        )
+        .unwrap();
+        reset_git_repository(paths.root(), "seed").unwrap();
+
+        // Add a dirty rollout so `global` enters Phase 2.
+        fs::write(
+            paths.global_dir().join("rollout_summaries/2026-12-25_dirty-ab12c.md"),
+            "thread_id: c-dirty\nupdated_at: 2026-12-25T00:00:00Z\n\nDirty rollout\n",
+        )
+        .unwrap();
+
+        let run_id = "run-stale-owner";
+        let owner = new_owner_token(run_id);
+        let staging = staging_dir(&ctx, run_id).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let manifest = Manifest {
+            run_id: run_id.into(),
+            owner_token: owner.clone(),
+            repo_id: repo.repo_id.clone(),
+            engram_project: repo.engram_project.clone(),
+            cwd: repo_dir.clone(),
+            created_at: now_rfc3339(ctx.now),
+            memory_root: ctx.memory_root.clone(),
+            staging_dir: staging.clone(),
+            days: 7,
+            limit: 64,
+            units: Vec::new(),
+            phase1_batches: Vec::new(),
+            orphan_scopes: Vec::new(),
+            engram_observations_count: 0,
+            engram_batch_topics: Vec::new(),
+            prev_engram_watermark: EngramWatermark::default(),
+            engram_watermark: EngramWatermark::default(),
+            engram_has_more: false,
+            engram_unit_watermarks: Vec::new(),
+            phase1_system_path: staging.join("p1_sys.md"),
+            phase1_prompt_path: staging.join("p1_prompt.md"),
+            phase1_results_path: staging.join("p1_results.json"),
+        };
+        write_json(&staging.join("manifest.json"), &manifest).unwrap();
+        write_json(
+            &staging.join("applied.json"),
+            &Applied {
+                scopes: vec!["global".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        let exp = now_rfc3339(ctx.current_time() + chrono::Duration::minutes(30));
+        db.start_run_with_lease(run_id, &repo.repo_id, &staging, &owner, &exp, ctx.current_time())
+            .unwrap();
+        drop(db);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        ctx.phase1.backend = crate::config::BACKEND_GATEWAY.into();
+        ctx.phase1.gateway_url = format!("http://127.0.0.1:{port}");
+        ctx.phase1.gateway_model = "resp-model".into();
+        ctx.phase2.gateway_model = "resp-model".into();
+        ctx.phase2.gateway_protocol = "openai_responses".into();
+
+        let state_db_srv = ctx.state_db_path();
+        let summary_srv = global_summary_path.clone();
+        let newer_srv = newer_owner_summary.to_string();
+        let repo_id_srv = repo.repo_id.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let (method, path, _body) = read_mock_http(&mut s);
+                if path == "/__stop" {
+                    send_mock_http(&mut s, 200, "{}");
+                    break;
+                }
+                if method == "GET" && path == "/healthz" {
+                    send_mock_http(&mut s, 200, "{}");
+                    continue;
+                }
+                if method == "GET" && path == "/v1/models" {
+                    send_mock_http(
+                        &mut s,
+                        200,
+                        r#"{"data":[{"id":"resp-model","protocol":"openai_responses","context_window":128000}]}"#,
+                    );
+                    continue;
+                }
+                if method == "POST" && path == "/v1/responses" {
+                    // Simulate another process taking over the lease AND writing a newer summary
+                    // while THIS stale Phase 2 run is in flight!
+                    let db = StateDb::open(&state_db_srv).unwrap();
+                    let now = Utc::now();
+                    db.fail_run("run-stale-owner", "expired by newer run", None, now)
+                        .unwrap();
+                    let exp2 = now_rfc3339(now + chrono::Duration::minutes(30));
+                    db.start_run_with_lease(
+                        "run-newer-owner",
+                        &repo_id_srv,
+                        Path::new("/tmp/newer"),
+                        "newer-tok",
+                        &exp2,
+                        now,
+                    )
+                    .unwrap();
+                    fs::write(&summary_srv, &newer_srv).unwrap();
+
+                    send_mock_http(
+                        &mut s,
+                        200,
+                        &json!({
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "fc_fin",
+                                "name": "finish_consolidation",
+                                "arguments": json!({
+                                    "summary": "Stale finish",
+                                    "no_changes_scopes": ["global"]
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 5}
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        });
+
+        let err = run_phase2_inner(&ctx, run_id, false)
+            .expect_err("stale Phase 2 run must fail after losing lease");
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port)).map(|mut s| {
+            let _ = std::io::Write::write_all(&mut s, b"GET /__stop HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        });
+        let _ = handle.join();
+
+        assert!(
+            err.to_string().contains("lease"),
+            "expected lease loss error, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&global_summary_path).unwrap(),
+            newer_owner_summary,
+            "stale Phase 2 run MUST NOT roll back its pre-Phase-2 snapshot over a newer lease owner's summary!"
+        );
     }
 }

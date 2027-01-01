@@ -30,10 +30,10 @@ function reorderSingleFileTags(): Plugin {
           return '';
         });
         if (styles.length > 0) {
-          html = html.replace('</head>', `${styles.join('')}</head>`);
+          html = html.replace('</head>', () => `${styles.join('')}</head>`);
         }
         if (scripts.length > 0) {
-          html = html.replace('</body>', `${scripts.join('')}</body>`);
+          html = html.replace('</body>', () => `${scripts.join('')}</body>`);
         }
         item.source = html;
       }

@@ -331,6 +331,23 @@ impl StateDb {
         .with_context(|| format!("open read-only {}", path.display()))?;
         conn.busy_timeout(busy)?;
         let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        // Guard against reading a brand-new `state.db` whose creator has not yet
+        // committed its transactional schema migration. Legacy v3 databases with
+        // `user_version = 0` still have `consolidation_runs` present and remain readable.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            let has_runs: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'consolidation_runs' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !has_runs {
+                return Ok(None);
+            }
+        }
         Ok(Some(StateDb { conn, path: path.to_path_buf() }))
     }
 
@@ -373,8 +390,17 @@ impl StateDb {
         if version >= SCHEMA_VERSION {
             return Ok(());
         }
+        // Run the entire schema migration atomically under an IMMEDIATE write lock so
+        // concurrent `StateDb::open` callers serialize cleanly and concurrent
+        // `StateDb::open_readonly` callers never observe half-migrated tables.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let version_locked: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version_locked >= SCHEMA_VERSION {
+            tx.commit()?;
+            return Ok(());
+        }
         for (_, ddl) in TABLES {
-            self.conn.execute_batch(ddl).context("create table")?;
+            tx.execute_batch(ddl).context("create table")?;
         }
         let mut table_col_cache: HashMap<&str, HashSet<String>> = HashMap::new();
         for &(table, column, decl) in COLUMNS {
@@ -387,22 +413,22 @@ impl StateDb {
                 }
             };
             if !cols.contains(&column.to_ascii_lowercase()) {
-                self.conn
-                    .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
                     .with_context(|| format!("add column {table}.{column}"))?;
                 if let Some(cached) = table_col_cache.get_mut(table) {
                     cached.insert(column.to_ascii_lowercase());
                 }
             }
         }
-        self.conn.execute_batch(
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo_id);
              CREATE INDEX IF NOT EXISTS idx_usage_repo ON memory_usage(repo_id);
              CREATE INDEX IF NOT EXISTS idx_stage1_scope ON stage1_outputs(scope);
              CREATE INDEX IF NOT EXISTS idx_runs_repo_started ON consolidation_runs(repo_id, started_at);
              CREATE INDEX IF NOT EXISTS idx_external_cache_kind ON external_session_cache(source_kind);",
         )?;
-        self.conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+        tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2606,5 +2632,75 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn open_readonly_returns_none_for_uninitialized_db_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("state.db");
+        // Simulate the window between `Connection::open` / `PRAGMA journal_mode=WAL`
+        // and `migrate()` completing on a brand-new database file.
+        {
+            let conn = Connection::open(&path).unwrap();
+            let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        }
+        assert!(path.is_file());
+        assert!(
+            StateDb::open_readonly(&path).unwrap().is_none(),
+            "open_readonly must return Ok(None) for an uninitialized state.db without tables"
+        );
+    }
+
+    #[test]
+    fn concurrent_open_and_open_readonly_never_see_missing_tables() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        for round in 0..25 {
+            let path = Arc::new(tmp.path().join(format!("race-{round}.db")));
+            let barrier = Arc::new(Barrier::new(6));
+            let mut handles = Vec::new();
+
+            // 2 concurrent writers calling `StateDb::open` on a fresh path.
+            for _ in 0..2 {
+                let p = Arc::clone(&path);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let db = StateDb::open(&p)?;
+                    db.recent_runs(1)?;
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+
+            // 4 concurrent readers polling `StateDb::open_readonly` and querying core tables.
+            for _ in 0..4 {
+                let p = Arc::clone(&path);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..10 {
+                        if let Some(ro) = StateDb::open_readonly(&p)? {
+                            let _ = ro.active_workspace_lease(
+                                Utc::now(),
+                                chrono::Duration::minutes(30),
+                            )?;
+                            let _ = ro.recent_runs(1)?;
+                            let _ = ro.list_failed_sessions(5)?;
+                            let _ = ro.all_sessions()?;
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+
+            for h in handles {
+                h.join()
+                    .expect("worker thread must not panic")
+                    .unwrap_or_else(|e| panic!("round {round} failed: {e:#}"));
+            }
+        }
     }
 }

@@ -220,16 +220,9 @@ pub fn make_external_conversation_id(kind: ExternalSourceKind, source_id: &str) 
     }
 }
 
-/// Expand leading `~` or `~/` against `home`.
+/// Expand leading `~`, `~/`, `~\`, `$HOME`, or `${HOME}` against `home`.
 pub fn expand_root_path(raw: &str, home: &Path) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home.join(rest);
-    }
-    PathBuf::from(trimmed)
+    crate::config::expand_tilde(raw.trim(), home)
 }
 
 /// Resolve root directories to scan for `kind`.
@@ -1025,5 +1018,19 @@ mod tests {
             ws.is_none() && repo.is_none(),
             "ignored dir containing a git repo must not bypass ignore rules: ws={ws:?} repo={repo:?}"
         );
+    }
+
+    #[test]
+    fn expand_root_path_supports_windows_tilde_and_home_vars() {
+        let home = Path::new("/home/tester");
+        assert_eq!(expand_root_path("~", home), home);
+        assert_eq!(expand_root_path("~/.claude/projects", home), home.join(".claude/projects"));
+        assert_eq!(
+            expand_root_path(r"~\.claude\projects", home),
+            home.join(r".claude\projects")
+        );
+        assert_eq!(expand_root_path("$HOME/.codex/sessions", home), home.join(".codex/sessions"));
+        assert_eq!(expand_root_path(r"$HOME\.codex\sessions", home), home.join(r".codex\sessions"));
+        assert_eq!(expand_root_path("${HOME}/dsh", home), home.join("dsh"));
     }
 }

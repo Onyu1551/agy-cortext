@@ -278,6 +278,54 @@ fn extract_url_host(url: &str) -> Option<String> {
     Some(authority.split(':').next().unwrap_or(authority).to_string())
 }
 
+/// Parse a POSIX `inet_aton` IPv4 literal (1–4 dot-separated decimal, `0`-prefixed octal,
+/// or `0x`/`0X`-prefixed hexadecimal parts, e.g. `0251.0376.0251.0376`, `0xa9fea9fe`,
+/// `169.254.43518`, `0x0`). Returns `None` for non-numeric hostnames or out-of-range parts.
+fn parse_inet_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex_digits) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex_digits, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return None;
+            }
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        vals.push(val);
+    }
+    let addr: u32 = match vals.as_slice() {
+        [a] if *a <= 0xffff_ffff => *a as u32,
+        [a, b] if *a <= 0xff && *b <= 0xff_ffff => ((*a << 24) | *b) as u32,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            ((*a << 24) | (*b << 16) | *c) as u32
+        }
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            ((*a << 24) | (*b << 16) | (*c << 8) | *d) as u32
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
 /// Returns `true` if `url` targets cloud metadata endpoints or link-local ranges
 /// (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`, etc.) while allowing
 /// loopback (`127.0.0.1`, `localhost`, `[::1]`) and user-configured RFC1918 LAN gateways.
@@ -314,10 +362,7 @@ pub fn is_blocked_metadata_or_link_local(url: &str) -> bool {
             }
         };
     }
-    if host.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(num) = host.parse::<u32>()
-    {
-        let v4 = std::net::Ipv4Addr::from(num);
+    if let Some(v4) = parse_inet_aton_ipv4(ip_candidate) {
         return v4.is_link_local() || v4.is_unspecified();
     }
     false
@@ -3742,6 +3787,47 @@ mod tests {
 
         // Embedded userinfo is blocked.
         assert!(normalize_gateway_base("https://user:pass@gateway.example.com").is_err());
+    }
+
+    #[test]
+    fn is_blocked_metadata_or_link_local_blocks_octal_hex_and_shorthand_ipv4() {
+        for blocked in [
+            "http://0251.0376.0251.0376/latest/meta-data",
+            "http://0251.254.169.254/latest",
+            "http://0xa9fea9fe/latest",
+            "http://0xA9FEA9FE/latest",
+            "http://0xa9.0xfe.0xa9.0xfe/latest",
+            "http://0x0/latest",
+            "http://0.0/latest",
+            "http://00/latest",
+            "http://169.254.43518/latest",
+            "http://169.16689662/latest",
+            "http://0251.0376.43518/latest",
+            "http://0xa9.0376.43518/latest",
+        ] {
+            assert!(
+                is_blocked_metadata_or_link_local(blocked),
+                "expected SSRF literal to be blocked: {blocked}"
+            );
+            assert!(
+                normalize_gateway_base(blocked).is_err(),
+                "normalize_gateway_base must reject SSRF literal: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "http://127.0.0.1:8241",
+            "http://localhost:8241",
+            "http://[::1]:8241",
+            "http://192.168.1.50:8241",
+            "http://10.0.0.5:8241",
+            "https://gateway.example.com/v1",
+        ] {
+            assert!(
+                !is_blocked_metadata_or_link_local(allowed),
+                "expected legitimate gateway URL to be allowed: {allowed}"
+            );
+        }
     }
 
     #[test]

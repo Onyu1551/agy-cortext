@@ -216,13 +216,14 @@ fn ensure_child_dir_non_symlink(path: &Path) -> Result<(), CoreError> {
 /// Computes a deterministic, filesystem-safe rollout summary filename stem (without `.md`).
 ///
 /// Format:
-/// - `<YYYY-MM-DD>_<slug>-<hash4>` when `rollout_slug` produces a non-empty sanitized slug
-/// - `<YYYY-MM-DD>_<hash4>` otherwise
+/// - `<YYYY-MM-DD>_<slug>-<hash5>` when `rollout_slug` produces a non-empty sanitized slug
+/// - `<YYYY-MM-DD>_<hash5>` otherwise
 ///
 /// Uses `record.first_seen_at.unwrap_or(record.source_updated_at)` for the UTC date prefix
 /// so resumed UUIDv4 sessions spanning UTC midnight keep stable filenames.
-/// The 4-char base62 hash derived from `thread_id` prevents same-day slug collisions while
-/// keeping names readable and matching the `<YYYY-MM-DD>_<slug>.md` layout in the design spec.
+/// The 5-char lowercase Base36 hash derived from `thread_id` prevents same-day slug
+/// collisions while remaining safe on case-insensitive filesystems (Windows/macOS) and
+/// matching the `<YYYY-MM-DD>_<slug>.md` layout in the design spec.
 pub fn rollout_summary_file_stem(record: &Stage1Record) -> String {
     let date_prefix = record
         .first_seen_at

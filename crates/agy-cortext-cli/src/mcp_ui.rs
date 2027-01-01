@@ -1837,8 +1837,9 @@ fn try_write_ui_resource_direct<W: Write>(
     Ok(true)
 }
 
-/// Slow network-bound or heavy I/O UI tools that must run off the stdin/stdout loop so
+/// Slow network-bound or heavy scan UI tools that run off the stdin/stdout loop so
 /// they never head-of-line block `resources/read`, `ping`, or `open_cortext_dashboard`.
+/// Mutating tools and fast local reads stay on the main loop to preserve causal ordering.
 fn is_offthread_network_tool(msg: &Value) -> bool {
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return false;
@@ -1852,8 +1853,28 @@ fn is_offthread_network_tool(msg: &Value) -> bool {
                 | "ui_fetch_gateway_models"
                 | "ui_apply_update"
                 | "ui_scan_external_sessions"
-                | "ui_get_handbooks"
-                | "ui_mutate_memory"
+        )
+    )
+}
+
+/// Main-loop mutating tools that drain any in-flight off-thread workers before executing
+/// so config/state changes never race with earlier background scans or updates.
+fn is_mutating_tool(msg: &Value) -> bool {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    matches!(
+        msg.get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str),
+        Some(
+            "ui_mutate_memory"
+                | "ui_mutate_handbook"
+                | "ui_save_config"
+                | "ui_release_lease"
+                | "ui_trigger_consolidate"
+                | "ui_trigger_external_import"
+                | "memory_add_note"
         )
     )
 }
@@ -1973,6 +1994,9 @@ fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
             continue;
         }
 
+        if is_mutating_tool(&parsed) {
+            wait_in_flight_zero(&in_flight);
+        }
         let is_init = parsed.get("method").and_then(Value::as_str) == Some("initialize");
         let (resp, action) = handle_jsonrpc_message_with_action(ctx, &parsed);
         if allow_exec_restart && action == PostResponseAction::ExecRestart {
@@ -2598,5 +2622,146 @@ mod tests {
         let parsed: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(parsed["id"], json!(42));
         assert_eq!(parsed["error"]["code"], json!(-32603));
+    }
+
+    #[test]
+    fn offthread_dispatch_excludes_mutations_and_handbook_reads() {
+        for sync_tool in [
+            "ui_mutate_memory",
+            "ui_get_handbooks",
+            "ui_mutate_handbook",
+            "ui_save_config",
+            "ui_release_lease",
+            "ui_list_memories",
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": sync_tool, "arguments": {} }
+            });
+            assert!(
+                !is_offthread_network_tool(&msg),
+                "{sync_tool} must run synchronously on the main loop to preserve causal ordering"
+            );
+        }
+        for async_tool in [
+            "ui_check_update",
+            "ui_fetch_gateway_models",
+            "ui_apply_update",
+            "ui_scan_external_sessions",
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": async_tool, "arguments": {} }
+            });
+            assert!(
+                is_offthread_network_tool(&msg),
+                "{async_tool} should remain off-thread"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_io_concurrent_preserves_causal_order_for_handbooks_and_memory_mutations() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for iter in 0..8 {
+            let tmp = TempDir::new().unwrap();
+            let ctx = Ctx::for_home(tmp.path());
+            let global_rollouts = ctx.memory_root.join("global/rollout_summaries");
+            fs::create_dir_all(&global_rollouts).unwrap();
+            let rel = "global/rollout_summaries/2026-12-25_order_check-ab12c.md";
+            fs::write(
+                ctx.memory_root.join(rel),
+                "thread_id: conv-order\nupdated_at: 2026-12-25T00:00:00Z\n\nOrder test\n",
+            )
+            .unwrap();
+            codex_memory_core::workspace::reset_git_repository(&ctx.memory_root, "seed").unwrap();
+
+            // Seed Engram observation for pin -> unforced soft_delete (blocked) -> forced soft_delete -> list.
+            fs::create_dir_all(&ctx.engram_data_dir).unwrap();
+            let conn = rusqlite::Connection::open(ctx.engram_db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0,
+                    revision_count INTEGER DEFAULT 1, duplicate_count INTEGER DEFAULT 1,
+                    created_at TEXT DEFAULT '2026-12-25 00:00:00', updated_at TEXT DEFAULT '2026-12-25 00:00:00',
+                    deleted_at TEXT);
+                 INSERT INTO observations (type, title, content, project, scope, topic_key, pinned)
+                 VALUES ('decision', 'Order Test', 'Body', 'global', 'personal', 'order/test', 0);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let input = format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_get_handbooks","arguments":{"scope":"global"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"delete_rollout","rel_path":rel}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_get_handbooks","arguments":{"scope":"global"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"pin","ids":[1]}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"soft_delete","ids":[1]}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"unpin","ids":[1]}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ui_list_memories","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"pin","ids":[1]}}}),
+            );
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            serve_io_concurrent(&ctx, input.as_bytes(), SharedBuf(Arc::clone(&shared)), false, false)
+                .unwrap();
+
+            let text = String::from_utf8(shared.lock().unwrap().clone()).unwrap();
+            let by_id: HashMap<i64, Value> = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    let v: Value = serde_json::from_str(l).unwrap();
+                    (v["id"].as_i64().unwrap(), v)
+                })
+                .collect();
+            assert_eq!(by_id.len(), 8, "iter={iter}");
+            assert_eq!(
+                by_id[&1]["result"]["structuredContent"]["rollouts"].as_array().unwrap().len(),
+                1,
+                "iter={iter}: initial ui_get_handbooks must see rollout before delete_rollout"
+            );
+            assert_eq!(by_id[&2]["result"]["structuredContent"]["ok"], json!(true), "iter={iter}");
+            assert_eq!(
+                by_id[&3]["result"]["structuredContent"]["rollouts"].as_array().unwrap().len(),
+                0,
+                "iter={iter}: post-delete ui_get_handbooks must see rollout removed"
+            );
+            assert_eq!(by_id[&4]["result"]["structuredContent"]["ok"], json!(true), "iter={iter}");
+            assert_eq!(
+                by_id[&5]["result"]["structuredContent"]["ok"],
+                json!(false),
+                "iter={iter}: unforced soft_delete after pin must be blocked"
+            );
+            assert_eq!(
+                by_id[&5]["result"]["structuredContent"]["pinned_blocked_ids"],
+                json!([1]),
+                "iter={iter}"
+            );
+            assert_eq!(by_id[&6]["result"]["structuredContent"]["ok"], json!(true), "iter={iter}");
+            assert_eq!(
+                by_id[&7]["result"]["structuredContent"]["items"][0]["pinned"],
+                json!(false),
+                "iter={iter}: ui_list_memories must observe unpin before subsequent pin"
+            );
+            assert_eq!(by_id[&8]["result"]["structuredContent"]["ok"], json!(true), "iter={iter}");
+        }
     }
 }

@@ -193,7 +193,7 @@ function Expand-ZipSafe([string]$ZipPath, [string]$DestDir) {
             if (-not $targetPath.StartsWith($fullDest, [StringComparison]::OrdinalIgnoreCase)) {
                 throw "Refusing zip entry outside destination directory: $($entry.FullName)"
             }
-            if ($entry.FullName.EndsWith('/')) {
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
                 Ensure-Directory $targetPath
             } else {
                 Ensure-Directory (Split-Path -Parent $targetPath)
@@ -300,9 +300,20 @@ try {
             throw "agy plugin install failed"
         }
     } else {
+        $manualPluginDir = $pluginDir
+        if (-not $FromSource) {
+            $persistentPluginDir = Join-Path (Split-Path -Parent $BinDir) "plugin"
+            if (Test-Path -LiteralPath $persistentPluginDir) {
+                Remove-Item -LiteralPath $persistentPluginDir -Recurse -Force
+            }
+            Ensure-Directory (Split-Path -Parent $persistentPluginDir)
+            Copy-Item -LiteralPath $pluginDir -Destination $persistentPluginDir -Recurse -Force
+            $manualPluginDir = $persistentPluginDir
+            Write-Info "Copied plugin bundle to persistent directory: $manualPluginDir"
+        }
         Write-Warning "'agy' CLI not found on PATH. Run manually after adding 'agy' to PATH:"
-        Write-Warning "  agy plugin validate --strict `"$pluginDir`""
-        Write-Warning "  agy plugin install `"$pluginDir`""
+        Write-Warning "  agy plugin validate --strict `"$manualPluginDir`""
+        Write-Warning "  agy plugin install `"$manualPluginDir`""
     }
 
     # 5. Summary verification.

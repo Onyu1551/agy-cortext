@@ -4,6 +4,7 @@
 //! redaction pass aligned with `agy-cortext` privacy rules.
 
 use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
@@ -16,11 +17,9 @@ static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid PEM/PGP private key regex")
 });
 
-static TRUNCATED_PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\r?\n|\\n)[ \t]*){1,2}(?:(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):[ \t][^\r\n"']*|=?[A-Za-z0-9+/=_-]{4,}))*"#,
-    )
-    .expect("valid truncated PEM/PGP private key regex")
+static TRUNCATED_PEM_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+        .expect("valid truncated PEM/PGP private key header regex")
 });
 
 static ANTHROPIC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -68,8 +67,10 @@ static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static BASIC_AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b((?:Proxy-)?Authorization\s*[:=]\s*Basic\s+)([A-Za-z0-9+/=_-]{6,})")
-        .expect("valid Basic auth header regex")
+    Regex::new(
+        r#"(?i)\b((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?Basic\s+)([A-Za-z0-9+/=_-]{6,})"#,
+    )
+    .expect("valid Basic auth header regex")
 });
 
 static RAW_JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -343,6 +344,127 @@ fn is_safe_placeholder_value(raw_val: &str) -> bool {
     )
 }
 
+fn is_pem_armor_header_line(trimmed: &str) -> bool {
+    if trimmed.contains('"') || trimmed.contains('\'') {
+        return false;
+    }
+    const HEADERS: &[&str] = &[
+        "Proc-Type:",
+        "DEK-Info:",
+        "Version:",
+        "Comment:",
+        "MessageID:",
+        "Hash:",
+        "Charset:",
+    ];
+    HEADERS.iter().any(|prefix| {
+        trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
+    })
+}
+
+fn is_pem_base64_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+}
+
+/// Redacts truncated PEM/PGP private key blocks (missing `-----END ...-----`) line-by-line
+/// for both raw newlines and JSON-escaped `\n` strings. Consumes full base64/armor lines
+/// (including 1–3 char truncated base64 stubs) without eating the first word of a following
+/// prose line.
+fn redact_truncated_pem_keys(input: &str) -> Cow<'_, str> {
+    if !input.contains("-----BEGIN ") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut matched_any = false;
+
+    while let Some(m) = TRUNCATED_PEM_HEADER_RE.find_at(input, cursor) {
+        matched_any = true;
+        out.push_str(&input[cursor..m.start()]);
+        let mut end = m.end();
+        let mut scan = end;
+        let mut saw_body = false;
+        let mut used_blank_after_header = false;
+
+        loop {
+            let (delim_len, json_escaped) = if scan + 1 < bytes.len()
+                && bytes[scan] == b'\r'
+                && bytes[scan + 1] == b'\n'
+            {
+                (2, false)
+            } else if scan < bytes.len() && bytes[scan] == b'\n' {
+                (1, false)
+            } else if scan + 1 < bytes.len() && bytes[scan] == b'\\' && bytes[scan + 1] == b'n' {
+                (2, true)
+            } else {
+                break;
+            };
+
+            let line_start = scan + delim_len;
+            let mut line_end = line_start;
+            while line_end < bytes.len() {
+                let b = bytes[line_end];
+                if b == b'\r' || b == b'\n' {
+                    break;
+                }
+                if json_escaped {
+                    if b == b'"' || b == b'\'' {
+                        break;
+                    }
+                    if b == b'\\'
+                        && line_end + 1 < bytes.len()
+                        && matches!(bytes[line_end + 1], b'n' | b'r')
+                    {
+                        break;
+                    }
+                }
+                line_end += 1;
+            }
+
+            let trimmed = input[line_start..line_end].trim_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                if !saw_body && !used_blank_after_header {
+                    used_blank_after_header = true;
+                    scan = line_end;
+                    continue;
+                }
+                break;
+            }
+            if !saw_body && is_pem_armor_header_line(trimmed) {
+                end = line_end;
+                scan = line_end;
+                continue;
+            }
+            if is_pem_base64_line(trimmed) {
+                saw_body = true;
+                end = line_end;
+                scan = line_end;
+                continue;
+            }
+            break;
+        }
+
+        out.push_str(REDACTED_SECRET);
+        cursor = end;
+    }
+
+    if !matched_any {
+        return Cow::Borrowed(input);
+    }
+    out.push_str(&input[cursor..]);
+    Cow::Owned(out)
+}
+
 /// Applies the full `agy-cortext` privacy and secret redaction pipeline.
 ///
 /// Operations are strictly idempotent (`redact_text(&redact_text(s)) == redact_text(s)`):
@@ -361,7 +483,7 @@ pub fn redact_text(input: &str) -> String {
     let step1 = strip_balanced_tag(&step1a, "agy-memory-context", "", false);
     let step2 = redact_private_blocks(&step1);
     let step3a = PEM_PRIVATE_KEY_RE.replace_all(&step2, REDACTED_SECRET);
-    let step3 = TRUNCATED_PEM_PRIVATE_KEY_RE.replace_all(&step3a, REDACTED_SECRET);
+    let step3 = redact_truncated_pem_keys(&step3a);
     let step4 = URL_QUERY_SECRET_RE.replace_all(&step3, |caps: &Captures<'_>| {
         let prefix = &caps[1];
         let param_lower = caps[2].to_ascii_lowercase();
@@ -704,5 +826,69 @@ mod tests {
         assert_eq!(est, 125);
         // Supplementary plane emoji should estimate >= 2 tokens per emoji.
         assert!(estimate_tokens("📚📚📚") >= 6);
+    }
+
+    #[test]
+    fn truncated_pem_preserves_following_prose_and_redacts_short_base64_stubs() {
+        let raw_with_prose = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA1234567890\n",
+            "ab=\n",
+            "Please rotate this key immediately.\n",
+        );
+        let out_prose = redact_text(raw_with_prose);
+        assert!(!out_prose.contains("MIIEpAIBAAKCAQEA"), "{out_prose}");
+        assert!(!out_prose.contains("\nab=\n"), "short 3-char base64 stub leaked:\n{out_prose}");
+        assert!(
+            out_prose.contains("\nPlease rotate this key immediately.\n"),
+            "first word of following prose line was eaten:\n{out_prose}"
+        );
+        assert_eq!(redact_text(&out_prose), out_prose, "must be idempotent");
+
+        // Direct prose line right after base64 (no short stub in between) must stay intact.
+        let direct_prose = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA1234567890\n",
+            "Please rotate this key immediately.\n",
+        );
+        let out_direct = redact_text(direct_prose);
+        assert_eq!(
+            out_direct,
+            "[REDACTED_SECRET]\nPlease rotate this key immediately.\n"
+        );
+
+        // 1-char and 2-char base64 stubs at EOF are also removed cleanly.
+        let one_char_stub = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIA==\nQ";
+        let out_one = redact_text(one_char_stub);
+        assert_eq!(out_one, REDACTED_SECRET, "1-char base64 stub leaked: {out_one:?}");
+        assert_eq!(redact_text(&out_one), out_one);
+
+        // JSON-escaped truncated PEM with 3-char stub and trailing prose line.
+        let json_pem = r#"{"msg": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nab=\nPlease rotate this key."}"#;
+        let out_json = redact_text(json_pem);
+        assert!(!out_json.contains("MIIEpAIBAAKCAQEA"), "{out_json}");
+        assert!(!out_json.contains("ab="), "{out_json}");
+        assert!(
+            out_json.contains(r#"[REDACTED_SECRET]\nPlease rotate this key.""#),
+            "JSON prose line corrupted: {out_json}"
+        );
+        assert_eq!(redact_text(&out_json), out_json, "JSON PEM redaction must be idempotent");
+    }
+
+    #[test]
+    fn redacts_json_quoted_basic_auth_headers() {
+        let sample = concat!(
+            "\"Authorization\": \"Basic dXNlcjpzZWNyZXRwYXNz\"\n",
+            "'Authorization': 'Basic YWxpY2U6aHVudGVyMg=='\n",
+            "\"Proxy-Authorization\": \"Basic cHJveHk6c2VjcmV0\"\n",
+        );
+        let out = redact_text(sample);
+        for leaked in ["dXNlcjpzZWNyZXRwYXNz", "YWxpY2U6aHVudGVyMg==", "cHJveHk6c2VjcmV0"] {
+            assert!(!out.contains(leaked), "JSON-quoted Basic auth leaked `{leaked}` in:\n{out}");
+        }
+        assert!(out.contains("\"Authorization\": \"Basic [REDACTED_SECRET]\""), "{out}");
+        assert!(out.contains("'Authorization': 'Basic [REDACTED_SECRET]'"), "{out}");
+        assert!(out.contains("\"Proxy-Authorization\": \"Basic [REDACTED_SECRET]\""), "{out}");
+        assert_eq!(redact_text(&out), out, "must be idempotent");
     }
 }

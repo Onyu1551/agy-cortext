@@ -620,6 +620,18 @@ impl EngramReader {
         if self.cols.contains("deleted_at") {
             base_filters.push("o.deleted_at IS NULL".to_string());
         }
+        if self.cols.contains("superseded_by_sync_id") {
+            base_filters.push(
+                "(o.superseded_by_sync_id IS NULL OR TRIM(o.superseded_by_sync_id) = '')"
+                    .to_string(),
+            );
+        }
+        if self.cols.contains("expires_at") {
+            base_filters.push(
+                "(o.expires_at IS NULL OR TRIM(o.expires_at) = '' OR replace(substr(TRIM(o.expires_at), 1, 19), 'T', ' ') > datetime('now'))"
+                    .to_string(),
+            );
+        }
         if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty())
             && self.cols.contains("project")
         {
@@ -1542,6 +1554,45 @@ mod tests {
         let rows = reader.fetch_since(&["p".to_string()], &EngramWatermark::default(), 10).unwrap();
         let titles: Vec<_> = rows.iter().map(|o| o.title.clone().unwrap()).collect();
         assert_eq!(titles, vec!["live-null", "live-empty", "live-future"]);
+    }
+
+    #[test]
+    fn search_fts_excludes_superseded_and_expired_observations() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("fts_visibility.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    tool_name TEXT, project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0,
+                    created_at TEXT DEFAULT '2026-12-25 00:00:00', updated_at TEXT DEFAULT '2026-12-25 00:00:00',
+                    deleted_at TEXT, superseded_by_sync_id TEXT, expires_at TEXT);
+                 CREATE VIRTUAL TABLE observations_fts USING fts5(
+                    title, content, tool_name, type, project, topic_key,
+                    tokenize='trigram remove_diacritics 1',
+                    content='observations',
+                    content_rowid='id'
+                 );
+                 CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations WHEN new.deleted_at IS NULL BEGIN
+                    INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                    VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+                 END;
+                 INSERT INTO observations (type, title, content, project, scope, superseded_by_sync_id, expires_at) VALUES
+                  ('decision', 'QuantumCache live', 'QuantumCache live body', 'demo', 'project', NULL, NULL),
+                  ('decision', 'QuantumCache future', 'QuantumCache future body', 'demo', 'project', '', '2999-01-01 00:00:00'),
+                  ('decision', 'QuantumCache superseded', 'QuantumCache superseded body', 'demo', 'project', 'sync-999', NULL),
+                  ('decision', 'QuantumCache expired', 'QuantumCache expired body', 'demo', 'project', NULL, '2000-01-01 00:00:00');",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let (total, ids) = reader
+            .search_fts("QuantumCache", Some("demo"), None, false, false, 10, 0)
+            .unwrap()
+            .expect("FTS5 search expected");
+        assert_eq!(total, 2, "superseded and expired rows must be excluded from FTS5 total");
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1, 2]);
     }
 
     #[test]

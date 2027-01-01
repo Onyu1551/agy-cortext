@@ -165,8 +165,6 @@ pub fn ensure_git_repo(root: &Path) -> Result<(), CoreError> {
         )));
     }
 
-    remove_workspace_diff(&clean_root)?;
-
     ensure_default_gitignore(&clean_root)?;
     let gitignore_path = clean_root.join(".gitignore");
 
@@ -229,9 +227,11 @@ pub fn has_workspace_changes(root: &Path) -> Result<bool, CoreError> {
 }
 
 /// Computes the structured workspace diff against `HEAD`, including untracked files.
+///
+/// Read-only with respect to `phase2_workspace_diff.md`: skips it in git status and
+/// NEVER deletes an active diff file generated for an in-flight Phase 2 run.
 pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
     let clean_root = crate::strip_trailing_separators(root);
-    remove_workspace_diff(&clean_root)?;
     let status_out = run_git(
         &clean_root,
         &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"],
@@ -2110,5 +2110,29 @@ mod tests {
             entries,
             vec![("??".to_string(), "global/memory_summary.md".to_string())]
         );
+    }
+
+    #[test]
+    fn compute_workspace_diff_preserves_existing_workspace_diff_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-cortext");
+        ensure_git_repo(&root).unwrap();
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/memory_summary.md"), "v1\ncontent\n").unwrap();
+
+        let diff_path = root.join(WORKSPACE_DIFF_FILENAME);
+        fs::write(&diff_path, "# active phase2 diff sentinel\n").unwrap();
+
+        let diff = compute_workspace_diff(&root).unwrap();
+        assert!(
+            diff_path.is_file(),
+            "compute_workspace_diff MUST NOT delete an active phase2_workspace_diff.md"
+        );
+        assert_eq!(
+            fs::read_to_string(&diff_path).unwrap(),
+            "# active phase2 diff sentinel\n"
+        );
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].path, "global/memory_summary.md");
     }
 }

@@ -691,6 +691,7 @@ pub fn forget_by_topic(ctx: &Ctx, key: &str, dry_run: bool) -> Result<ForgetRepo
         }
     }
 
+    let mut matched_rollout_sessions: BTreeSet<(String, String)> = BTreeSet::new();
     let key_lower = key.to_ascii_lowercase();
     for (scope, stem, path) in all_rollout_files(&ctx.memory_root) {
         let tk = topic_key(&scope, &stem);
@@ -699,6 +700,7 @@ pub fn forget_by_topic(ctx: &Ctx, key: &str, dry_run: bool) -> Result<ForgetRepo
             || matched_scope_stems.contains(&pair);
         if hit {
             if let Some(tid) = rollout_thread_id(&path) {
+                matched_rollout_sessions.insert((tid.clone(), scope.to_ascii_lowercase()));
                 sessions.insert(tid);
             }
             rollouts.insert(rel_to_root(&ctx.memory_root, &path), path);
@@ -712,8 +714,11 @@ pub fn forget_by_topic(ctx: &Ctx, key: &str, dry_run: bool) -> Result<ForgetRepo
             let stem = stage1_stem(&row, ctx.current_time());
             let tk = topic_key(&row.scope, &stem);
             let pair = normalized_scope_stem(&row.scope, &stem);
+            let from_legacy_rollout = matched_rollout_sessions
+                .contains(&(row.conversation_id.clone(), row.scope.to_ascii_lowercase()));
             if tk.to_ascii_lowercase().starts_with(&key_lower)
                 || matched_scope_stems.contains(&pair)
+                || from_legacy_rollout
             {
                 topic_keys.insert(tk);
                 sessions.insert(row.conversation_id.clone());
@@ -859,7 +864,9 @@ pub fn forget_by_engram_id(ctx: &Ctx, obs_id: i64, dry_run: bool) -> Result<Forg
         if let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path()) {
             for row in db.all_stage1()? {
                 let r_stem = stage1_stem(&row, ctx.current_time());
-                if normalized_scope_stem(&row.scope, &r_stem) == target_pair {
+                let from_legacy_rollout = sessions.contains(&row.conversation_id)
+                    && row.scope.eq_ignore_ascii_case(&scope);
+                if normalized_scope_stem(&row.scope, &r_stem) == target_pair || from_legacy_rollout {
                     sessions.insert(row.conversation_id.clone());
                     stage1.insert((row.conversation_id, row.scope));
                 }
@@ -1322,37 +1329,32 @@ if args[0] == "delete":
         let proj_rollouts = paths.project_dir(repo_id).join("rollout_summaries");
         fs::create_dir_all(&proj_rollouts).unwrap();
 
-        // Find two conversation IDs whose derived rollout stem contains uppercase letters in `-<hash4>`.
+        // Seed two current lowercase Base36 stems for `forget --session` & `forget --engram-id`.
         let ts = now_rfc3339(ctx.now);
-        let mut mixed_cases = Vec::new();
-        for idx in 0..100 {
-            let cid = format!("conv-hash4-case-{idx}");
-            let row = Stage1Row {
-                conversation_id: cid.clone(),
-                scope: repo_id.into(),
-                raw_memory: format!("raw {cid}"),
-                rollout_summary: format!("summary {cid}"),
-                rollout_slug: Some("ringbuffer_v2_wraparound_fix".into()),
-                rollout_path: None,
-                cwd: None,
-                git_branch: None,
-                first_seen_at: Some(ts.clone()),
-                source_updated_at: Some(ts.clone()),
-                generated_at: Some(ts.clone()),
-                run_id: Some("r1".into()),
-            };
-            let stem = stage1_stem(&row, ctx.now);
-            if stem.chars().any(|c| c.is_ascii_uppercase()) {
-                mixed_cases.push((row, stem));
-                if mixed_cases.len() == 2 {
-                    break;
-                }
-            }
-        }
-        assert_eq!(mixed_cases.len(), 2);
-
-        let (row_sess, stem_sess) = &mixed_cases[0];
-        let (row_eid, stem_eid) = &mixed_cases[1];
+        let make_row = |cid: &str, slug: &str| Stage1Row {
+            conversation_id: cid.into(),
+            scope: repo_id.into(),
+            raw_memory: format!("raw {cid}"),
+            rollout_summary: format!("summary {cid}"),
+            rollout_slug: Some(slug.into()),
+            rollout_path: None,
+            cwd: None,
+            git_branch: None,
+            first_seen_at: Some(ts.clone()),
+            source_updated_at: Some(ts.clone()),
+            generated_at: Some(ts.clone()),
+            run_id: Some("r1".into()),
+        };
+        let row_sess = make_row("conv-base36-sess", "ringbuffer_v2_wraparound_fix");
+        let row_eid = make_row("conv-base36-eid", "ringbuffer_v2_wraparound_fix");
+        let stem_sess = stage1_stem(&row_sess, ctx.now);
+        let stem_eid = stage1_stem(&row_eid, ctx.now);
+        assert!(
+            !stem_sess.chars().any(|c| c.is_ascii_uppercase())
+                && !stem_eid.chars().any(|c| c.is_ascii_uppercase()),
+            "current Base36 stems must be lowercase: {stem_sess}, {stem_eid}"
+        );
+        assert_ne!(stem_sess, stem_eid);
 
         let file_sess = proj_rollouts.join(format!("{stem_sess}.md"));
         let file_eid = proj_rollouts.join(format!("{stem_eid}.md"));
@@ -1361,14 +1363,21 @@ if args[0] == "delete":
         fs::write(&file_eid, format!("thread_id: {}\nupdated_at: {ts}\n\nEid body\n", row_eid.conversation_id))
             .unwrap();
 
-        // Also seed a standalone mixed-case `-wmdC` rollout for `forget --topic`.
+        // Also seed legacy mixed-case Base62 `-wmdC` rollout + stage1 (for `forget --topic`)
+        // and legacy mixed-case Base62 `-AbCd` rollout + stage1 (for `forget --engram-id`).
+        let row_topic_legacy = make_row("conv-topic-wmdc", "foo");
+        let row_eid_legacy = make_row("conv-legacy-abcd", "legacy_mixed");
         let topic_stem = "2026-12-25_foo-wmdC";
         let file_topic = proj_rollouts.join(format!("{topic_stem}.md"));
         fs::write(&file_topic, format!("thread_id: conv-topic-wmdc\nupdated_at: {ts}\n\nTopic body\n")).unwrap();
+        let legacy_eid_stem = "2026-12-25_legacy_mixed-AbCd";
+        let file_legacy_eid = proj_rollouts.join(format!("{legacy_eid_stem}.md"));
+        fs::write(&file_legacy_eid, format!("thread_id: conv-legacy-abcd\nupdated_at: {ts}\n\nLegacy eid body\n"))
+            .unwrap();
         reset_git_repository(paths.root(), "seed").unwrap();
 
         let db = StateDb::open(&ctx.state_db_path()).unwrap();
-        for row in [row_sess, row_eid] {
+        for row in [&row_sess, &row_eid, &row_topic_legacy, &row_eid_legacy] {
             db.upsert_stage1(row).unwrap();
             db.upsert_session(
                 &SessionRow {
@@ -1399,13 +1408,15 @@ if args[0] == "delete":
                     project TEXT, scope TEXT, topic_key TEXT, deleted_at TEXT);",
             )
             .unwrap();
-        let lower_tk_sess = format!("consolidated/{repo_id}/{}", sanitize_topic_stem(stem_sess).to_ascii_lowercase());
-        let lower_tk_eid = format!("consolidated/{repo_id}/{}", sanitize_topic_stem(stem_eid).to_ascii_lowercase());
+        let lower_tk_sess = format!("consolidated/{repo_id}/{}", sanitize_topic_stem(&stem_sess).to_ascii_lowercase());
+        let lower_tk_eid = format!("consolidated/{repo_id}/{}", sanitize_topic_stem(&stem_eid).to_ascii_lowercase());
         let lower_tk_topic = format!("consolidated/{repo_id}/2026-12-25_foo-wmdc");
+        let lower_tk_legacy_eid = format!("consolidated/{repo_id}/2026-12-25_legacy_mixed-abcd");
         for (title, tk) in [
             ("Obs Sess", &lower_tk_sess),
             ("Obs Eid", &lower_tk_eid),
             ("Obs Topic", &lower_tk_topic),
+            ("Obs Legacy Eid", &lower_tk_legacy_eid),
         ] {
             econn
                 .execute(
@@ -1416,7 +1427,7 @@ if args[0] == "delete":
         }
         drop(econn);
 
-        // 1) forget --session finds and deletes lowercased engram row #1 + mixed-case rollout + stage1.
+        // 1) forget --session finds and deletes Base36 engram row #1 + rollout + stage1.
         let r_sess = forget_by_session(&ctx, &row_sess.conversation_id, false).unwrap();
         assert_eq!(r_sess.matched_engram_ids, vec![1], "{r_sess:?}");
         assert_eq!(r_sess.deleted_engram_ids, vec![1], "{r_sess:?}");
@@ -1424,7 +1435,7 @@ if args[0] == "delete":
         assert_eq!(r_sess.deleted_stage1, 1);
         assert!(!file_sess.exists());
 
-        // 2) forget --engram-id 2 (lowercased topic_key in engram.db) deletes mixed-case rollout + stage1 + session.
+        // 2) forget --engram-id 2 (Base36 topic_key in engram.db) deletes rollout + stage1 + session.
         let r_eid = forget_by_engram_id(&ctx, 2, false).unwrap();
         assert_eq!(r_eid.deleted_engram_ids, vec![2], "{r_eid:?}");
         assert_eq!(r_eid.deleted_rollouts.len(), 1, "{r_eid:?}");
@@ -1432,18 +1443,124 @@ if args[0] == "delete":
         assert_eq!(r_eid.deleted_sessions, 1, "{r_eid:?}");
         assert!(!file_eid.exists());
 
-        // 3) forget --topic with mixed-case `-wmdC` matches lowercased engram row #3 + mixed-case rollout on disk.
+        // 3) forget --topic with legacy mixed-case `-wmdC` matches lowercased engram row #3 + mixed-case rollout + stage1.
         let r_topic = forget_by_topic(&ctx, &format!("consolidated/{repo_id}/2026-12-25_foo-wmdC"), false).unwrap();
         assert_eq!(r_topic.deleted_engram_ids, vec![3], "{r_topic:?}");
         assert_eq!(r_topic.deleted_rollouts.len(), 1, "{r_topic:?}");
+        assert_eq!(r_topic.deleted_stage1, 1, "{r_topic:?}");
         assert!(!file_topic.exists());
 
-        // 4) Non-ASCII topic keys crossing byte index 13 must never panic in parse_consolidated_topic.
+        // 4) forget --engram-id 4 (legacy lowercased `-abcd` in engram.db) deletes mixed-case `-AbCd.md` rollout + stage1 + session.
+        let r_legacy = forget_by_engram_id(&ctx, 4, false).unwrap();
+        assert_eq!(r_legacy.deleted_engram_ids, vec![4], "{r_legacy:?}");
+        assert_eq!(r_legacy.deleted_rollouts.len(), 1, "{r_legacy:?}");
+        assert_eq!(r_legacy.deleted_stage1, 1, "{r_legacy:?}");
+        assert_eq!(r_legacy.deleted_sessions, 1, "{r_legacy:?}");
+        assert!(!file_legacy_eid.exists());
+
+        // 5) Non-ASCII topic keys crossing byte index 13 must never panic in parse_consolidated_topic.
         assert_eq!(parse_consolidated_topic("中文记忆主题测试/abc"), None);
         assert_eq!(parse_consolidated_topic("中文记忆主题测试"), None);
         assert_eq!(
             parse_consolidated_topic("CONSOLIDATED/global/2026-12-25_foo-wmdC"),
             Some(("global".to_string(), "2026-12-25_foo-wmdC".to_string()))
         );
+    }
+
+    #[test]
+    fn forget_dry_run_matches_base36_and_legacy_mixed_case_hash4_cross_platform() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+        let repo_id = "demo-repo__682b7cf6";
+        let proj_rollouts = paths.project_dir(repo_id).join("rollout_summaries");
+        fs::create_dir_all(&proj_rollouts).unwrap();
+
+        let ts = now_rfc3339(ctx.now);
+        let row_sess = Stage1Row {
+            conversation_id: "conv-xplat-base36".into(),
+            scope: repo_id.into(),
+            raw_memory: "raw".into(),
+            rollout_summary: "summary".into(),
+            rollout_slug: Some("ringbuffer_v2_wraparound_fix".into()),
+            rollout_path: None,
+            cwd: None,
+            git_branch: None,
+            first_seen_at: Some(ts.clone()),
+            source_updated_at: Some(ts.clone()),
+            generated_at: Some(ts.clone()),
+            run_id: Some("r1".into()),
+        };
+        let row_legacy = Stage1Row {
+            conversation_id: "conv-xplat-wmdc".into(),
+            scope: repo_id.into(),
+            raw_memory: "raw legacy".into(),
+            rollout_summary: "summary legacy".into(),
+            rollout_slug: Some("foo".into()),
+            rollout_path: None,
+            cwd: None,
+            git_branch: None,
+            first_seen_at: Some(ts.clone()),
+            source_updated_at: Some(ts.clone()),
+            generated_at: Some(ts.clone()),
+            run_id: Some("r1".into()),
+        };
+        let stem_base36 = stage1_stem(&row_sess, ctx.now);
+        assert!(!stem_base36.chars().any(|c| c.is_ascii_uppercase()));
+        fs::write(
+            proj_rollouts.join(format!("{stem_base36}.md")),
+            format!("thread_id: conv-xplat-base36\nupdated_at: {ts}\n\nBase36 body\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_rollouts.join("2026-12-25_foo-wmdC.md"),
+            format!("thread_id: conv-xplat-wmdc\nupdated_at: {ts}\n\nLegacy body\n"),
+        )
+        .unwrap();
+
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        db.upsert_stage1(&row_sess).unwrap();
+        db.upsert_stage1(&row_legacy).unwrap();
+        drop(db);
+
+        fs::create_dir_all(&ctx.engram_data_dir).unwrap();
+        let econn = rusqlite::Connection::open(ctx.engram_db_path()).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, deleted_at TEXT);",
+            )
+            .unwrap();
+        let tk_base36 = format!("consolidated/{repo_id}/{}", sanitize_topic_stem(&stem_base36).to_ascii_lowercase());
+        let tk_legacy = format!("consolidated/{repo_id}/2026-12-25_foo-wmdc");
+        econn
+            .execute(
+                "INSERT INTO observations (type, title, content, project, scope, topic_key) VALUES ('summary', 'Base36', 'body', 'demo-repo', 'project', ?1)",
+                rusqlite::params![tk_base36],
+            )
+            .unwrap();
+        econn
+            .execute(
+                "INSERT INTO observations (type, title, content, project, scope, topic_key) VALUES ('summary', 'Legacy', 'body', 'demo-repo', 'project', ?1)",
+                rusqlite::params![tk_legacy],
+            )
+            .unwrap();
+        drop(econn);
+
+        let r1 = forget_by_session(&ctx, "conv-xplat-base36", true).unwrap();
+        assert_eq!(r1.matched_engram_ids, vec![1]);
+        assert_eq!(r1.matched_rollouts.len(), 1);
+        assert_eq!(r1.matched_stage1.len(), 1);
+
+        let r2 = forget_by_engram_id(&ctx, 2, true).unwrap();
+        assert_eq!(r2.matched_engram_ids, vec![2]);
+        assert_eq!(r2.matched_rollouts.len(), 1);
+        assert_eq!(r2.matched_stage1.len(), 1);
+
+        let r3 = forget_by_topic(&ctx, &format!("consolidated/{repo_id}/2026-12-25_foo-wmdC"), true).unwrap();
+        assert_eq!(r3.matched_engram_ids, vec![2]);
+        assert_eq!(r3.matched_rollouts.len(), 1);
+        assert_eq!(r3.matched_stage1.len(), 1);
     }
 }

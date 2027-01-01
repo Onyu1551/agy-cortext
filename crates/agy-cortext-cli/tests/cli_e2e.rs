@@ -935,8 +935,8 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     .trim()
     .to_string();
 
-    // Helper to send a batch of JSON-RPC requests to `agy-cortext mcp-ui`.
-    let rpc_batch = |requests: &[Value], extra_env: &[(&str, &str)]| -> Vec<Value> {
+    // Helper to send a batch of JSON-RPC requests to `agy-cortext mcp-ui` and index responses by ID.
+    let rpc_batch = |requests: &[Value], extra_env: &[(&str, &str)]| -> std::collections::HashMap<i64, Value> {
         let mut stdin_buf = String::new();
         for req in requests {
             stdin_buf.push_str(&serde_json::to_string(req).unwrap());
@@ -952,7 +952,14 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad jsonrpc line {l:?}: {e}")))
+            .map(|l| {
+                let v: Value = serde_json::from_str(l)
+                    .unwrap_or_else(|e| panic!("bad jsonrpc line {l:?}: {e}"));
+                let id = v["id"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("expected integer JSON-RPC id in {v}"));
+                (id, v)
+            })
             .collect()
     };
 
@@ -972,13 +979,13 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         &[],
     );
     assert_eq!(resps.len(), 8, "notification must produce no reply");
-    assert!(resps[0]["result"]["capabilities"]["tools"].is_object());
-    assert!(resps[0]["result"]["capabilities"]["resources"].is_object());
-    assert_eq!(resps[1]["result"]["resources"][0]["mimeType"], "text/html;profile=mcp-app");
-    assert_eq!(resps[2]["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
-    assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
+    assert!(resps[&1]["result"]["capabilities"]["tools"].is_object());
+    assert!(resps[&1]["result"]["capabilities"]["resources"].is_object());
+    assert_eq!(resps[&2]["result"]["resources"][0]["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(resps[&3]["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+    assert!(!resps[&3]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
 
-    let tools = resps[3]["result"]["tools"].as_array().unwrap();
+    let tools = resps[&4]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 24);
     for mem_tool in ["memory_list", "memory_read", "memory_search", "memory_add_note"] {
         let t = tools
@@ -997,7 +1004,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     let open_tool = tools.iter().find(|t| t["name"] == "open_cortext_dashboard").unwrap();
     assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"Cortext 记忆"}]));
 
-    let ov = &resps[4]["result"]["structuredContent"]["overview"];
+    let ov = &resps[&5]["result"]["structuredContent"]["overview"];
     assert_eq!(ov["active_memories"], 3);
     assert!(
         ov["project_scopes"]
@@ -1011,20 +1018,20 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         ov["summaries"][0]["bytes"].as_u64().is_some(),
         "overview summaries must expose UTF-8 byte length: {ov}"
     );
-    let init_list = &resps[4]["result"]["structuredContent"]["initial_memories"];
+    let init_list = &resps[&5]["result"]["structuredContent"]["initial_memories"];
     assert_eq!(init_list["total"], 3);
     assert_eq!(init_list["items"].as_array().unwrap().len(), 3);
-    let init_ops = &resps[4]["result"]["structuredContent"]["ops"];
-    assert_eq!(init_ops["backlog_global"], ov["backlog_sessions"], "dashboard init must include ops: {}", resps[4]);
-    assert!(serde_json::to_string(&resps[4]).unwrap().len() < 50_000);
+    let init_ops = &resps[&5]["result"]["structuredContent"]["ops"];
+    assert_eq!(init_ops["backlog_global"], ov["backlog_sessions"], "dashboard init must include ops: {}", resps[&5]);
+    assert!(serde_json::to_string(&resps[&5]).unwrap().len() < 50_000);
 
-    let list_sc = &resps[5]["result"]["structuredContent"];
+    let list_sc = &resps[&6]["result"]["structuredContent"];
     assert_eq!(list_sc["total"], 1);
     let adr_id = list_sc["items"][0]["id"].as_i64().unwrap();
     assert_eq!(list_sc["items"][0]["is_important"], true);
 
-    assert_eq!(resps[6]["result"]["structuredContent"]["rollouts"].as_array().unwrap().len(), 1);
-    assert_eq!(resps[7]["result"]["isError"], true, "path traversal must be rejected");
+    assert_eq!(resps[&7]["result"]["structuredContent"]["rollouts"].as_array().unwrap().len(), 1);
+    assert_eq!(resps[&8]["result"]["isError"], true, "path traversal must be rejected");
 
     // 2. Mutation lifecycle: detail -> pin -> unforced soft_delete blocked -> force soft_delete -> recycle bin -> restore -> hard_delete.
     let mut_resps = rpc_batch(
@@ -1037,12 +1044,12 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         ],
         &[],
     );
-    assert!(mut_resps[0]["result"]["structuredContent"]["content"].as_str().unwrap().contains("RingBuffer"));
-    assert_eq!(mut_resps[1]["result"]["structuredContent"]["ok"], true);
-    assert_eq!(mut_resps[2]["result"]["structuredContent"]["ok"], false);
-    assert_eq!(mut_resps[2]["result"]["structuredContent"]["pinned_blocked_ids"], json!([adr_id]));
-    assert_eq!(mut_resps[3]["result"]["structuredContent"]["ok"], true);
-    assert_eq!(mut_resps[4]["result"]["structuredContent"]["total"], 1);
+    assert!(mut_resps[&10]["result"]["structuredContent"]["content"].as_str().unwrap().contains("RingBuffer"));
+    assert_eq!(mut_resps[&11]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps[&12]["result"]["structuredContent"]["ok"], false);
+    assert_eq!(mut_resps[&12]["result"]["structuredContent"]["pinned_blocked_ids"], json!([adr_id]));
+    assert_eq!(mut_resps[&13]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps[&14]["result"]["structuredContent"]["total"], 1);
 
     if let Some(bin) = &env.engram_bin {
         let search_out = Command::new(bin)
@@ -1064,8 +1071,8 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         ],
         &[],
     );
-    assert_eq!(mut_resps2[0]["result"]["structuredContent"]["ok"], true);
-    assert_eq!(mut_resps2[1]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps2[&15]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps2[&16]["result"]["structuredContent"]["ok"], true);
 
     if let Some(bin) = &env.engram_bin {
         let search_out = Command::new(bin)
@@ -1111,17 +1118,17 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
             ("AGY_CORTEXT_PHASE2_GATEWAY_PROTOCOL", "openai_chat"),
         ],
     );
-    assert_eq!(hb_resps[0]["result"]["isError"], true, "deleting memory_summary.md must fail");
-    assert_eq!(hb_resps[1]["result"]["structuredContent"]["ok"], true);
-    assert_eq!(hb_resps[1]["result"]["structuredContent"]["engram_soft_deleted"], 1);
-    assert!(hb_resps[1]["result"]["structuredContent"]["commit_sha"].is_null(), "delete_rollout must leave deletion in diff");
-    assert_eq!(hb_resps[2]["result"]["structuredContent"]["baseline"]["dirty_files_count"], 1);
-    assert_eq!(hb_resps[3]["result"]["isError"], true, "revert_to_commit must be rejected");
-    assert_eq!(hb_resps[5]["result"]["isError"], true, "save_handbook must be rejected");
-    assert_eq!(hb_resps[6]["result"]["isError"], true, "create must be rejected");
-    assert_eq!(hb_resps[7]["result"]["isError"], true, "update must be rejected");
+    assert_eq!(hb_resps[&20]["result"]["isError"], true, "deleting memory_summary.md must fail");
+    assert_eq!(hb_resps[&21]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(hb_resps[&21]["result"]["structuredContent"]["engram_soft_deleted"], 1);
+    assert!(hb_resps[&21]["result"]["structuredContent"]["commit_sha"].is_null(), "delete_rollout must leave deletion in diff");
+    assert_eq!(hb_resps[&22]["result"]["structuredContent"]["baseline"]["dirty_files_count"], 1);
+    assert_eq!(hb_resps[&23]["result"]["isError"], true, "revert_to_commit must be rejected");
+    assert_eq!(hb_resps[&25]["result"]["isError"], true, "save_handbook must be rejected");
+    assert_eq!(hb_resps[&26]["result"]["isError"], true, "create must be rejected");
+    assert_eq!(hb_resps[&27]["result"]["isError"], true, "update must be rejected");
 
-    let cfg_sc = &hb_resps[4]["result"]["structuredContent"];
+    let cfg_sc = &hb_resps[&24]["result"]["structuredContent"];
     assert_eq!(cfg_sc["saved"], true);
     assert_eq!(cfg_sc["config"]["auto_consolidate"]["model"], "Gemini Hydrogen (High)");
     assert_eq!(cfg_sc["config"]["auto_consolidate"]["min_idle_minutes"], 20);
@@ -2456,18 +2463,21 @@ fn engram_lowercase_topic_key_mixed_case_hash4_regression_e2e() {
         );
         let rpc_out = env.run_with_env(&["mcp-ui"], Some(&rpc_in), &engram_env);
         assert!(rpc_out.status.success(), "{}", String::from_utf8_lossy(&rpc_out.stderr));
-        let rpc_resps: Vec<Value> = String::from_utf8_lossy(&rpc_out.stdout)
+        let rpc_resps: std::collections::HashMap<i64, Value> = String::from_utf8_lossy(&rpc_out.stdout)
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["id"].as_i64().unwrap(), v)
+            })
             .collect();
         assert_eq!(
-            rpc_resps[0]["result"]["structuredContent"]["paired_rollout_rel_path"],
+            rpc_resps[&1]["result"]["structuredContent"]["paired_rollout_rel_path"],
             json!(wmdc_rel),
             "find_paired_rollout must match lowercased -wmdc to -wmdC.md (use_mock={use_mock}): {}",
-            rpc_resps[0]
+            rpc_resps[&1]
         );
-        let global_rollouts = rpc_resps[1]["result"]["structuredContent"]["rollouts"].as_array().unwrap();
+        let global_rollouts = rpc_resps[&2]["result"]["structuredContent"]["rollouts"].as_array().unwrap();
         let wmdc_item = global_rollouts
             .iter()
             .find(|r| r["rel_path"] == wmdc_rel)
@@ -2478,10 +2488,10 @@ fn engram_lowercase_topic_key_mixed_case_hash4_regression_e2e() {
             "active_topics must pair -wmdC rollout with lowercased engram topic (use_mock={use_mock})"
         );
         assert_eq!(
-            rpc_resps[2]["result"]["structuredContent"]["engram_soft_deleted"],
+            rpc_resps[&3]["result"]["structuredContent"]["engram_soft_deleted"],
             json!(1),
             "delete_rollout must soft-delete paired lowercased engram row (use_mock={use_mock}): {}",
-            rpc_resps[2]
+            rpc_resps[&3]
         );
 
         // 3. `forget --session conv-proj-live-001` MUST match and hard-delete BOTH project and global
@@ -3046,4 +3056,31 @@ fn hardening_v010_review_focus_s1_s2_d1_d2_d3_e2e() {
     );
     assert_eq!(resps[&2]["result"]["structuredContent"]["ok"], json!(false), "S1 metadata must fail: {}", resps[&2]);
     assert_eq!(resps[&3]["result"]["isError"], json!(true), "D3 reset_scope(all) must fail: {}", resps[&3]);
+}
+
+#[cfg(windows)]
+#[test]
+fn hook_skips_windows_old_binary_disk_sweep() {
+    let env = Env::new();
+    let fake_local = env.home.join("fake-localappdata");
+    let fake_bin = fake_local.join("agy-cortext").join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let stale_old = fake_bin.join("agy-cortext.exe.old.999999");
+    fs::write(&stale_old, b"stale").unwrap();
+
+    let extra = [("LOCALAPPDATA", fake_local.to_str().unwrap())];
+    let hook_out = env.run_with_env(&["hook", "pre-tool-use"], Some("{}"), &extra);
+    assert!(hook_out.status.success());
+    assert!(
+        stale_old.is_file(),
+        "latency-critical `hook` invocation must skip Windows .old.* disk sweep"
+    );
+
+    // Non-hook CLI command still runs the sweep and cleans up the stale .old.* file.
+    let status_out = env.run_with_env(&["repo-id", "--cwd", env.repo.to_str().unwrap()], None, &extra);
+    assert!(status_out.status.success());
+    assert!(
+        !stale_old.exists(),
+        "non-hook invocation should sweep stale .old.* binaries"
+    );
 }

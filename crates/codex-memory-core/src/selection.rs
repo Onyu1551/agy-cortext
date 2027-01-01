@@ -1,10 +1,13 @@
 //! Codex-style Phase 2 memory selection and cold-memory pruning policy.
 //!
-//! Mirrors the selection rules documented in `openai/codex` `codex-rs/memories/README.md`:
-//! - Filters out memories whose `last_usage` (falling back to `generated_at` when never used)
-//!   is older than `max_unused_days` (default 30 days).
-//! - Ranks eligible memories by `usage_count` desc, then effective activity timestamp
-//!   (`last_usage.unwrap_or(generated_at)`) desc, then `source_updated_at` desc, then
+//! Mirrors the selection rules documented in `openai/codex` `codex-rs/memories/README.md`,
+//! extended with pinned preservation and handbook-cited retention:
+//! - Filters out unpinned memories whose effective activity timestamp
+//!   (`max(last_usage, generated_at)`, falling back to `generated_at` when never used)
+//!   is older than `max_unused_days` (default 30 days for project / 180 days for global;
+//!   handbook-cited entries extend to `cited_max_unused_days`: 90 days project / 365 days global).
+//! - Ranks eligible memories by `pinned` desc, then `usage_count` desc, then effective
+//!   activity timestamp desc, then `cited` desc, then `source_updated_at` desc, then
 //!   `thread_id` asc as a deterministic tie-breaker.
 //! - Retains at most `max_selected` records; expired or overflow entries are returned in
 //!   `pruned` so Phase 2 can demote them from Markdown handbooks (never from Engram DB).

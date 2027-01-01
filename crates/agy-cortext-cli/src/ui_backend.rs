@@ -24,7 +24,7 @@ use codex_memory_core::prompts::{
 };
 use codex_memory_core::redact::estimate_tokens;
 use codex_memory_core::storage::CODEX_V2_SUMMARY_MAX_BYTES;
-use codex_memory_core::workspace::compute_workspace_diff;
+use codex_memory_core::workspace::has_actionable_git_status_readonly;
 use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -801,8 +801,39 @@ fn observation_meta_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawObser
     })
 }
 
+fn active_visibility_predicates(cols: &HashSet<String>) -> Vec<String> {
+    let mut preds = Vec::new();
+    if cols.contains("superseded_by_sync_id") {
+        preds.push(
+            "(superseded_by_sync_id IS NULL OR TRIM(superseded_by_sync_id) = '')".to_string(),
+        );
+    }
+    if cols.contains("expires_at") {
+        preds.push(
+            "(expires_at IS NULL OR TRIM(expires_at) = '' OR replace(substr(TRIM(expires_at), 1, 19), 'T', ' ') > datetime('now'))"
+                .to_string(),
+        );
+    }
+    preds
+}
+
 fn load_observations_meta_from_conn(conn: &Connection, cols: &HashSet<String>) -> Result<Vec<RawObservationMeta>> {
-    let sql = observation_meta_select_sql(cols);
+    let vis = active_visibility_predicates(cols);
+    let sql = if vis.is_empty() {
+        observation_meta_select_sql(cols)
+    } else if cols.contains("deleted_at") {
+        format!(
+            "{} WHERE (deleted_at IS NOT NULL AND TRIM(deleted_at) != '') OR ({})",
+            observation_meta_select_sql(cols),
+            vis.join(" AND ")
+        )
+    } else {
+        format!(
+            "{} WHERE {}",
+            observation_meta_select_sql(cols),
+            vis.join(" AND ")
+        )
+    };
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], observation_meta_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1445,8 +1476,8 @@ fn read_baseline_info(memory_root: &Path) -> Option<BaselineInfo> {
     if sha.is_empty() {
         return None;
     }
-    let dirty_files_count = compute_workspace_diff(memory_root)
-        .map(|d| d.changes.len())
+    let dirty_files_count = has_actionable_git_status_readonly(memory_root)
+        .map(|entries| entries.len())
         .unwrap_or(0);
     Some(BaselineInfo {
         sha,
@@ -2100,6 +2131,9 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         } else {
             where_parts.push("(deleted_at IS NULL OR TRIM(deleted_at) = '')".to_string());
         }
+    }
+    if !params.deleted_only {
+        where_parts.extend(active_visibility_predicates(&cols));
     }
     if let Some(pf) = project_arg {
         where_parts.push(format!("LOWER({project_expr}) = LOWER(?)"));
@@ -2974,7 +3008,7 @@ pub fn trigger_consolidate_with_cwd(
 }
 
 pub fn release_lease(ctx: &Ctx, run_id: &str) -> Result<Value> {
-    crate::consolidate::fail(ctx, run_id, "released via UI")
+    crate::consolidate::force_release_lease(ctx, run_id, "released via UI")
 }
 
 pub fn check_update(
@@ -4281,5 +4315,157 @@ else:
             meta.error.as_deref().unwrap_or("").contains("blocked"),
             "metadata IP must be blocked: {meta:?}"
         );
+    }
+
+    #[test]
+    fn get_handbooks_preserves_active_phase2_workspace_diff() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+        codex_memory_core::workspace::reset_git_repository(paths.root(), "seed").unwrap();
+        fs::write(
+            paths.global_dir().join("rollout_summaries/2026-12-25_demo-ab12c.md"),
+            "thread_id: conv-1\nupdated_at: 2026-12-25T00:00:00Z\n\nBody\n",
+        )
+        .unwrap();
+        let diff_path = paths.root().join(codex_memory_core::workspace::WORKSPACE_DIFF_FILENAME);
+        fs::write(&diff_path, "# active phase2 diff\n").unwrap();
+
+        let resp = get_handbooks(&ctx, Some("global")).unwrap();
+        assert!(
+            diff_path.is_file(),
+            "opening Handbooks tab (read_baseline_info) must not delete active phase2_workspace_diff.md"
+        );
+        assert_eq!(
+            resp.baseline.as_ref().map(|b| b.dirty_files_count),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn list_memories_excludes_superseded_and_expired_across_all_paths() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        fs::create_dir_all(&ctx.engram_data_dir).unwrap();
+        let conn = Connection::open(ctx.engram_db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                tool_name TEXT, project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0,
+                revision_count INTEGER DEFAULT 1, duplicate_count INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT '2026-12-25 00:00:00', updated_at TEXT DEFAULT '2026-12-25 00:00:00',
+                deleted_at TEXT, superseded_by_sync_id TEXT, expires_at TEXT);
+             CREATE VIRTUAL TABLE observations_fts USING fts5(
+                title, content, tool_name, type, project, topic_key,
+                tokenize='trigram remove_diacritics 1',
+                content='observations',
+                content_rowid='id'
+             );
+             CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations WHEN new.deleted_at IS NULL BEGIN
+                INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+             END;
+             INSERT INTO observations (type, title, content, project, scope, deleted_at, superseded_by_sync_id, expires_at) VALUES
+              ('decision', '量子缓存 live', 'QuantumCache 量子 live', 'demo', 'project', NULL, NULL, NULL),
+              ('decision', '量子缓存 future', 'QuantumCache 量子 future', 'demo', 'project', NULL, '', '2999-01-01 00:00:00'),
+              ('decision', '量子缓存 superseded', 'QuantumCache 量子 superseded', 'demo', 'project', NULL, 'sync-42', NULL),
+              ('decision', '量子缓存 expired', 'QuantumCache 量子 expired', 'demo', 'project', NULL, NULL, '2000-01-01 00:00:00'),
+              ('decision', '量子缓存 deleted', 'QuantumCache 量子 deleted', 'demo', 'project', '2026-12-24 00:00:00', NULL, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. No-query fast path
+        let all = list_memories(&ctx, &ListMemoriesParams::default()).unwrap();
+        let mut all_ids: Vec<i64> = all.items.iter().map(|i| i.id).collect();
+        all_ids.sort_unstable();
+        assert_eq!(all.total, 2, "no-query list must hide superseded/expired");
+        assert_eq!(all_ids, vec![1, 2]);
+
+        // 2. FTS5 search path (>= 3 chars)
+        let fts = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("QuantumCache".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut fts_ids: Vec<i64> = fts.items.iter().map(|i| i.id).collect();
+        fts_ids.sort_unstable();
+        assert_eq!(fts.total, 2, "FTS5 search must hide superseded/expired");
+        assert_eq!(fts_ids, vec![1, 2]);
+
+        // 3. SQL LIKE fallback path (2-char CJK bypasses trigram FTS5)
+        let like = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("量子".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut like_ids: Vec<i64> = like.items.iter().map(|i| i.id).collect();
+        like_ids.sort_unstable();
+        assert_eq!(like.total, 2, "LIKE fallback search must hide superseded/expired");
+        assert_eq!(like_ids, vec![1, 2]);
+
+        // 4. Recycle bin (`deleted_only = true`) still returns soft-deleted row #5
+        let bin = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("量子".into()),
+                deleted_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bin.total, 1);
+        assert_eq!(bin.items[0].id, 5);
+    }
+
+    #[test]
+    fn release_lease_and_fail_recover_active_opaque_token_lease_without_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let paths = ctx.memory_paths();
+        paths.ensure_root_layout().unwrap();
+        let summary_path = paths.global_dir().join("memory_summary.md");
+        let sentinel = "v1\n\n## User Profile\nMust stay untouched\n";
+        fs::write(&summary_path, sentinel).unwrap();
+
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        let now = ctx.current_time();
+        let exp = now_rfc3339(now + chrono::Duration::minutes(30));
+
+        // Case 1: Active run with opaque 64-hex owner_token != run_id and NO staging/manifest.json.
+        let run1 = "run-stuck-opaque-ui";
+        let opaque1 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        db.start_run_with_lease(run1, "global", &ctx.staging_root().join(run1), opaque1, &exp, now)
+            .unwrap();
+        drop(db);
+
+        let res1 = release_lease(&ctx, run1).unwrap();
+        assert_eq!(res1["status"], json!("failed"), "{res1}");
+        assert_eq!(res1["summaries_restored"], json!(false), "{res1}");
+        assert_eq!(fs::read_to_string(&summary_path).unwrap(), sentinel);
+        assert!(get_ops_status(&ctx).unwrap().active_lease.is_none());
+
+        // Calling release_lease again on the already-failed run must fail cleanly.
+        assert!(release_lease(&ctx, run1).is_err());
+
+        // Case 2: `consolidate::fail` also recovers an active opaque-token lease when manifest.json is missing.
+        let db = StateDb::open(&ctx.state_db_path()).unwrap();
+        let run2 = "run-stuck-opaque-cli";
+        let opaque2 = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5";
+        db.start_run_with_lease(run2, "global", &ctx.staging_root().join(run2), opaque2, &exp, now)
+            .unwrap();
+        drop(db);
+
+        let res2 = crate::consolidate::fail(&ctx, run2, "manual cli abort").unwrap();
+        assert_eq!(res2["status"], json!("failed"), "{res2}");
+        assert_eq!(res2["summaries_restored"], json!(false), "{res2}");
+        assert_eq!(fs::read_to_string(&summary_path).unwrap(), sentinel);
+        assert!(get_ops_status(&ctx).unwrap().active_lease.is_none());
     }
 }

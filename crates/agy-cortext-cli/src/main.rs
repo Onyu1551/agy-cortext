@@ -333,9 +333,8 @@ fn cwd_or_current(cwd: Option<PathBuf>) -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    updater::sweep_stale_old_binaries();
-    // Hooks bypass clap entirely so that no argument problem can ever produce
-    // non-JSON output or a non-zero exit on the hook protocol channel.
+    // Hooks bypass clap (and Windows `.old.*` disk sweeps) so that latency-critical
+    // hook calls stay fast and never produce non-JSON output or a non-zero exit.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hook") {
         match args.get(2).and_then(|e| hook_kind(e)) {
@@ -348,6 +347,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    updater::sweep_stale_old_binaries();
     let cli = Cli::parse();
     let ctx = Ctx::from_env();
     let (label, result) = match cli.command {

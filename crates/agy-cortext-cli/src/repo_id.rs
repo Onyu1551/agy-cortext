@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_SLUG_LEN: usize = 40;
 const MAX_TOPIC_STEM_LEN: usize = 53;
+#[cfg(test)]
 const MAX_TOPIC_PREFIX_LEN: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -148,24 +149,32 @@ pub fn sanitize_slug(raw: &str) -> String {
     if slug.is_empty() { "repo".to_string() } else { slug }
 }
 
-/// Sanitize a rollout/topic stem while preserving a trailing `-<hash4>`
-/// (4 ASCII alphanumeric base62 chars) verbatim and case-sensitively.
+/// Sanitize a rollout/topic stem while preserving a trailing rollout hash suffix:
+/// - `-<hash5>` (5 ASCII alphanumeric chars, current lowercase Base36 hash): lowercased
+///   and re-attached after capping the prefix at `MAX_TOPIC_STEM_LEN - 6` (47) chars.
+/// - `-<hash4>` (4 ASCII alphanumeric chars, legacy Base62 hash): preserved verbatim and
+///   case-sensitively after capping the prefix at `MAX_TOPIC_STEM_LEN - 5` (48) chars.
 ///
-/// With a trailing `-<hash4>`, the prefix is lowercased to `[a-z0-9_-]`
-/// (collapsing repeated separators and stripping leading/trailing separators),
-/// capped at 48 chars, and `-<hash4>` is re-attached unchanged. Without a
-/// trailing `-<hash4>`, the whole stem is sanitized and capped at 53 chars.
+/// Without a trailing 4- or 5-char hash suffix, the whole stem is lowercased to `[a-z0-9_-]`
+/// (collapsing repeated separators and stripping leading/trailing separators) and capped at
+/// `MAX_TOPIC_STEM_LEN` (53) chars.
 pub fn sanitize_topic_stem(stem: &str) -> String {
     let trimmed = stem.trim();
-    if let Some((prefix, hash4)) = trimmed.rsplit_once('-')
-        && hash4.len() == 4
-        && hash4.bytes().all(|b| b.is_ascii_alphanumeric())
+    if let Some((prefix, hash)) = trimmed.rsplit_once('-')
+        && matches!(hash.len(), 4 | 5)
+        && hash.bytes().all(|b| b.is_ascii_alphanumeric())
     {
-        let clean_prefix = sanitize_topic_chars(prefix, MAX_TOPIC_PREFIX_LEN);
-        return if clean_prefix.is_empty() {
-            hash4.to_string()
+        let preserved_hash: std::borrow::Cow<'_, str> = if hash.len() == 4 {
+            std::borrow::Cow::Borrowed(hash)
         } else {
-            format!("{clean_prefix}-{hash4}")
+            std::borrow::Cow::Owned(hash.to_ascii_lowercase())
+        };
+        let max_prefix = MAX_TOPIC_STEM_LEN - 1 - preserved_hash.len();
+        let clean_prefix = sanitize_topic_chars(prefix, max_prefix);
+        return if clean_prefix.is_empty() {
+            preserved_hash.into_owned()
+        } else {
+            format!("{clean_prefix}-{preserved_hash}")
         };
     }
     let clean = sanitize_topic_chars(trimmed, MAX_TOPIC_STEM_LEN);
@@ -587,8 +596,63 @@ pub(crate) mod tests {
         assert_eq!(sanitize_topic_stem("-Ab12"), "Ab12");
         // Collapses repeated mixed separators and strips leading/trailing separators.
         assert_eq!(sanitize_topic_stem("___Foo--__Bar  Baz..-a1B2"), "foo-bar-baz-a1B2");
-        // 5-char suffix is not treated as hash4.
+        // 5-char mixed-case suffix is normalized to lowercase.
         assert_eq!(sanitize_topic_stem("Demo-Ab123"), "demo-ab123");
+    }
+
+    #[test]
+    fn topic_stem_sanitization_preserves_5char_base36_hash_on_long_slugs() {
+        let long_prefix = "2026-12-23_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota";
+        let s1 = sanitize_topic_stem(&format!("{long_prefix}-a1b2c"));
+        let s2 = sanitize_topic_stem(&format!("{long_prefix}-z9y8x"));
+        assert!(s1.ends_with("-a1b2c"), "expected 5-char Base36 hash preserved: {s1}");
+        assert!(s2.ends_with("-z9y8x"), "expected 5-char Base36 hash preserved: {s2}");
+        assert_ne!(s1, s2, "long slugs with different Base36 hashes must not collide");
+        assert!(s1.len() <= MAX_TOPIC_STEM_LEN, "len={} got={s1}", s1.len());
+        assert!(s2.len() <= MAX_TOPIC_STEM_LEN, "len={} got={s2}", s2.len());
+        let (p1, h1) = s1.rsplit_once('-').unwrap();
+        assert_eq!(h1, "a1b2c");
+        assert!(!p1.ends_with('-') && !p1.ends_with('_'));
+
+        // Also verify against real `rollout_summary_file_stem` output with a 60-char slug.
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mk = |tid: &str| {
+            codex_memory_core::storage::rollout_summary_file_stem(
+                &codex_memory_core::phase1_output::Stage1Record {
+                    thread_id: tid.into(),
+                    first_seen_at: Some(ts),
+                    source_updated_at: ts,
+                    generated_at: ts,
+                    raw_memory: String::new(),
+                    rollout_summary: String::new(),
+                    rollout_slug: Some(
+                        "implement_very_long_descriptive_rollout_slug_that_exceeds_fifty_three_chars"
+                            .into(),
+                    ),
+                    rollout_path: PathBuf::new(),
+                    cwd: PathBuf::new(),
+                    git_branch: None,
+                    usage_count: 0,
+                    last_usage: None,
+                    pinned: false,
+                },
+            )
+        };
+        let r1 = mk("thread-alpha-001");
+        let r2 = mk("thread-beta-002");
+        let (_, expected_h1) = r1.rsplit_once('-').unwrap();
+        let (_, expected_h2) = r2.rsplit_once('-').unwrap();
+        assert_eq!(expected_h1.len(), 5);
+        assert_eq!(expected_h2.len(), 5);
+        let t1 = sanitize_topic_stem(&r1);
+        let t2 = sanitize_topic_stem(&r2);
+        assert!(t1.ends_with(&format!("-{expected_h1}")), "r1={r1} t1={t1}");
+        assert!(t2.ends_with(&format!("-{expected_h2}")), "r2={r2} t2={t2}");
+        assert_ne!(t1, t2);
+        assert!(t1.len() <= MAX_TOPIC_STEM_LEN);
+        assert!(t2.len() <= MAX_TOPIC_STEM_LEN);
     }
 
     #[test]
