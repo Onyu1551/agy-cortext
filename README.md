@@ -22,7 +22,7 @@ Downloads the latest `agy-cortext-windows-x86_64.zip` and `engram` Windows relea
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.1.0`):
+Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.1.1`):
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -40,10 +40,10 @@ Downloads the latest `agy-cortext` (`linux-x86_64` / `darwin-arm64`) and `engram
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-Pass installer flags (such as `--skip-engram`, `--version v0.1.0`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
+Pass installer flags (such as `--skip-engram`, `--version v0.1.1`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.1
 ```
 
 Or run the local script from a cloned checkout (supports `--from-source`, `--skip-engram`, `--version`, `--bin-dir`):
@@ -69,6 +69,13 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 After installation, `agy plugin list` should show `agy-cortext` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+## What's New in `v0.1.1`
+
+- **Linux & macOS one-line installer (`scripts/install.sh`)**: TLS 1.2+ downloads, SHA-256 verification, safe `tar.gz` extraction (blocking path traversal, absolute paths, symlinks, and hardlinks), atomic install into `~/.local/bin`, and `--from-source` / `--skip-engram` / `--version` / `--bin-dir` flags.
+- **Slimmer release binaries (~42.5% smaller)**: Enabled `[profile.release]` `lto = "thin"`, `strip = "symbols"`, and `codegen-units = 1` (keeping `panic = "unwind"` for RAII rollback guards and `catch_unwind`).
+- **Faster `PostToolUse` hook hot path**: Zero `config.json` disk I/O on tracked tool calls via `Ctx::from_env_without_config()` and early short-circuiting for subagents, failed calls, and untracked tools.
+- **Branded plugin icon & Node 24-native CI/Release**: Added `assets/logo.svg` (packaged in all release archives and synced by self-updates) and upgraded GitHub Actions to Node 24-native majors with 0 deprecation warnings.
 
 ## What's New in `v0.1.0`
 

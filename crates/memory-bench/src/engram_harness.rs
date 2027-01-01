@@ -494,7 +494,7 @@ impl WarmEngramMcp {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "memory-bench", "version": "0.1.0" }
+                "clientInfo": { "name": "memory-bench", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         let _ = client.send_and_read(&init_req)?;

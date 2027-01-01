@@ -22,7 +22,7 @@
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.1.0`）：
+或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.1.1`）：
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -40,10 +40,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.1.0`、`--bin-dir ~/.local/bin`）：
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.1.1`、`--bin-dir ~/.local/bin`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.1.1
 ```
 
 或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
@@ -69,6 +69,13 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 安装完成后，`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+
+## `v0.1.1` 核心改进
+
+- **Linux / macOS 一键安装脚本（`scripts/install.sh`）**：支持 TLS 1.2+ 下载、SHA-256 校验、安全 `tar.gz` 解包（拦截路径穿越、绝对路径、符号链接与硬链接）、原子安装至 `~/.local/bin`，以及 `--from-source` / `--skip-engram` / `--version` / `--bin-dir` 参数。
+- **发布二进制瘦身（约减少 42.5%）**：启用 `[profile.release]` `lto = "thin"`、`strip = "symbols"` 与 `codegen-units = 1`（保留默认 `panic = "unwind"` 以确保 RAII 回滚守卫与 `catch_unwind` 正常生效）。
+- **`PostToolUse` 钩子热路径零配置磁盘 I/O**：新增 `Ctx::from_env_without_config()` 并对子代理、失败调用及非追踪工具提前短路。
+- **品牌插件图标与 Node 24 原生 CI/Release**：新增 `assets/logo.svg`（随双端发布包分发并纳入自更新同步列表），GitHub Actions 全线升级至 Node 24 原生大版本，消除全部 Node 20 弃用告警。
 
 ## `v0.1.0` 核心改进
 
