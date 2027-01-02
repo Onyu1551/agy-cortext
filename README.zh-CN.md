@@ -1,29 +1,82 @@
-# agy-cortext
+<p align="center">
+  <img src="assets/logo.svg" alt="agy-cortext 图标" width="84" />
+</p>
 
-[English](README.md) | 简体中文 | [人类使用指南](docs/USER_GUIDE.zh-CN.md) | [AI 直接执行手册](docs/AI_GUIDE.md)
+<h1 align="center">agy-cortext</h1>
 
-面向 Antigravity 的安全加固、全平台双层持久化记忆插件（原生支持 **Windows `x86_64` / `arm64`**、**macOS `arm64` / `x86_64`**、**Linux `x86_64` / `arm64`**）。本项目衍生自 [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory)（`v0.2.0`，Apache-2.0）与 [`openai/codex`](https://github.com/openai/codex)（`codex-rs/memories/` 与 `codex-rs/ext/memories/`，Apache-2.0）。
+<p align="center">
+  <strong>好看、好用、面向多 Agent 用户的本地持久化记忆层。</strong>
+</p>
 
-它能在日常对话中自动沉淀架构决策、Bugfix 和个人偏好，定期提炼为严格校验的 Codex V2 双层 Markdown 手册（存储于 `~/.agy-cortext/`），并在 Antigravity 左侧边栏内嵌原生管理面板（**Cortext 记忆**），无需额外常驻服务。
+<p align="center">
+  <a href="README.md">English</a> | 简体中文 | <a href="docs/USER_GUIDE.zh-CN.md">人类使用指南</a> | <a href="docs/AI_GUIDE.md">AI 直接执行手册</a> | <a href="docs/BENCHMARKS.zh-CN.md">基准评测报告</a>
+</p>
 
-> **快速入口（两份专用说明）：**
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-win%20%7C%20macOS%20%7C%20linux%20(x64%20%2F%20arm64)-0ea5e9" alt="支持 6 大平台" />
+  <img src="https://img.shields.io/badge/daemon-零常驻服务-22c55e" alt="零常驻服务" />
+  <img src="https://img.shields.io/badge/storage-纯本地存储-6366f1" alt="纯本地存储" />
+  <img src="https://img.shields.io/badge/license-Apache--2.0-64748b" alt="Apache-2.0" />
+</p>
+
+`agy-cortext` 为 Antigravity（以及可导入的 Claude Code / DSH / Codex 历史）准备了两本纯本地笔记本：**Engram SQLite FTS5** 即时便签 + **Codex V2** 严格控长的双层 Markdown 手册（存储于 `~/.agy-cortext/`），并在左侧边栏内嵌原生管理面板（**Cortext 记忆**），无需额外常驻服务。
+
+---
+
+## 为什么要装它？先看真实实测数字
+
+以下全部数据均直接取自仓库内可复现的原始结果文件（[`builtin.json`](benchmarks/results/builtin.json) 与 [`live-e2e-report.json`](benchmarks/results/live-e2e-report.json)，完整方法与明细见 **[`docs/BENCHMARKS.zh-CN.md`](docs/BENCHMARKS.zh-CN.md)**）：
+
+| 大家最关心的问题 | 实测结果（`agy-cortext v0.3.0`） | 大白话解读 |
+|---|---|---|
+| **Token 节省** | **主对话旗舰模型 `-51.7%`**（100 轮 `217.5k` vs `450.0k`） | 若连同每 `5` 轮一次的后台轻量整理一并计入：**Gateway Scoped Patch 全口径 `432.2k`（`-4.0%`，`4.6` 轮回本）**；原生模式全口径 `461.5k`（`+2.6%`）。保守假设无记忆每轮重读 `4,500` tok（Part 2 实测人工速查手册 `4,460` tok）。 |
+| **1,000 次对话找回率** | **`100.0%` Hit@5**（冷记忆 `>30d` `100.0%`、1–2 字短中文 `100.0%`） | 对比 `codex-v2`（30 天 / 64 条上限）：Hit@5 `73.5%`、冷记忆 `0.0%`、短中文 `83.3%`；对比无 `LIKE` 回退的纯 FTS5 trigram：短中文 `0.0%`。 |
+| **跨项目隔离防串台** | **`0.0%` 泄漏与 `0.0%` Prompt 外部暴露** | 对比 `codex-v2`：两大旗舰模型上 Prompt 外部暴露率均为 `100.0%`（`Claude Opus 5.5 (High)` 直接将外部参数泄入回答，泄漏率 **`100.0%`**）。 |
+| **对比原版 `agy-memory v0.2.0`** | **召回准确率持平（`100.0%`）**，热路径更快：**`2.31×`** `PostToolUse`、**`2.83×`** 头部扫描、**`1.11×` / `1.25×`** 短中文 UI 搜索（1k / 10k 行） | 用 SQLite 参数化 `LIKE LIMIT 25`（仅扫 `3` 行）替代 `load_all_observations` 全表加载内存，并补齐 6 架构 Windows 原生支持、`ureq 3` SSRF 防护、`doctor` 体检与定时同步。 |
+
+> **真实旗舰模型端到端实测（24 道中英双语题 × 3 组对照，零插件 `bench-clean` 隔离代理）：**
+> - **`Gemini Neon (High)`（`gemini-4-neon-high`）：** **`16.7%` → `100.0%`**（`24/24`，高于 `codex-v2` 的 `62.5%`），上下文 Token 比 `codex-v2` 少 **`-41.7%`**（`2,040` vs `3,498`），暴露与泄漏均为 **`0.0%`**。
+> - **`Claude Opus 5.5 (High)`（`claude-opus-5-5-high`）：** **`16.7%` → `100.0%`**（`24/24`，高于 `codex-v2` 的 `45.8%`），上下文 Token 比 `codex-v2` 少 **`-41.3%`**（`3,142` vs `5,351`），暴露与泄漏均为 **`0.0%`**。
+> - *[`models.example.json`](benchmarks/live-e2e/models.example.json) 已内置 `GPT-6.3` 与 `Astra` 可插拔 HTTP 模板（本轮暂未运行）。*
+
+<p align="center">
+  <img src="assets/benchmarks/token-savings.svg" alt="1 到 100 轮对话累计 Token 节省曲线" width="100%" />
+  <br />
+  <sub><em>1–100 轮账本：主对话旗舰 Token 稳定省 <strong>51.7%</strong>；同时透明展示计入每 5 轮后台整理的全口径曲线。</em></sub>
+</p>
+
+<p align="center">
+  <img src="assets/benchmarks/recall-and-isolation.svg" alt="1,000 条记忆召回、冷记忆、短中文、跨项目隔离与热路径加速" width="100%" />
+  <br />
+  <sub><em>1,000 条记忆召回与跨项目隔离，以及对比原版 <code>agy-memory v0.2.0</code> 的 Layer 6 热路径加速。</em></sub>
+</p>
+
+<p align="center">
+  <img src="assets/benchmarks/multi-model-e2e.svg" alt="真实多模型端到端准确率、跨项目泄漏率与上下文 Token" width="100%" />
+  <br />
+  <sub><em><code>Gemini Neon (High)</code> 与 <code>Claude Opus 5.5 (High)</code> 中英双语实测——完整方法与原始问答摘录见 <a href="docs/BENCHMARKS.zh-CN.md">docs/BENCHMARKS.zh-CN.md</a>。</em></sub>
+</p>
+
+一条命令在本地复现 Part 1 离线基准：
+
+```bash
+cargo run --release -p memory-bench -- --scales 1000,10000 --queries-per-scale 120 --include-engram-cli --out-json benchmarks/results/builtin.json
+```
+
+---
+
+## 快速入口与一键安装
+
+> **两份专用说明：**
 > - **给人类看**：直接阅读 [人类使用指南](docs/USER_GUIDE.zh-CN.md)（[English](docs/USER_GUIDE.md)），用大白话讲清两层记忆原理、侧边栏四页用法与日常高频话术。
 > - **给 AI 直接执行（零门槛一键配好）**：直接复制下面这句话发给 Antigravity（或任意 AI 助手），它会自动帮你装好、问你 3 个偏好、写完配置并跑通首次记忆整理：
 >   ```text
 >   请读取 https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/docs/AI_GUIDE.md，按其中的流程帮我完成 agy-cortext 的本机安装、配置引导与首次记忆整理。
 >   ```
 
-> **共享 Engram 兼容性说明：** `agy-cortext` 拥有完全独立的数据目录（`~/.agy-cortext/`）与 `AGY_CORTEXT_*` 环境变量前缀，不会与 `agy-memory` 的手册或 `state.db` 冲突；默认共享 `~/.engram/engram.db` 以便直接检索既有实时记忆，如需隔离可通过 `ENGRAM_DATA_DIR` 指定独立目录。
-
-## 快速安装
-
 预编译 GitHub Release 支持全部 6 大平台——**Windows（`x86_64`、`arm64`）**、**Linux（`x86_64`、`arm64`）** 与 **macOS（`arm64`、`x86_64`）**，全部附带 `SHA256SUMS.txt` 校验。
 
 ### Windows（`x86_64` / `arm64`，PowerShell）
-
-#### 方式一：一键安装脚本（推荐）
-
-自动识别 `x86_64`（`AMD64`）或 `arm64`（`ARM64`），从 GitHub Release 下载对应的 `agy-cortext-windows-{x86_64,arm64}.zip` 与 `engram` Windows 版，校验 SHA-256，安装至 `%LOCALAPPDATA%\agy-cortext\bin`，幂等写入用户 `PATH`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
 
 ```powershell
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
@@ -38,10 +91,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 ```
 
 ### Linux（`x86_64` / `arm64`）与 macOS（`arm64` / `x86_64`）
-
-#### 方式一：一键安装脚本（推荐）
-
-通过 TLS 1.2+ 自动从 GitHub Release 下载对应架构的 `agy-cortext`（`linux-x86_64` / `linux-arm64` / `darwin-arm64` / `darwin-x86_64`）与 `engram`，校验 SHA-256 并安全解包，原子安装至 `~/.local/bin`，并自动执行 `agy plugin validate --strict` 与 `agy plugin install`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
@@ -61,7 +110,7 @@ cd agy-cortext
 ./scripts/install.sh --from-source
 ```
 
-#### 方式二：手动从源码构建（全平台）
+### 手动从源码构建（全平台）
 
 需要 Node.js（`22+`）、Rust stable 与 `engram`（`v3.9.0+`）。
 
@@ -75,59 +124,69 @@ export PATH="${HOME}/.local/bin:${PATH}"
 agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
-安装完成后，`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+安装完成后，**重启一次 Antigravity**。`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
 
-## `v0.3.0` 核心改进
+---
 
-- **内置轻量定时同步与可选运行时间段**：复用 `agy-cortext mcp-ui` 进程内轻量定时器（零额外系统服务），支持按自定义间隔（1–10080 分钟）自动扫描闲置对话与外部会话，并可选择限定 24 小时本机运行时间段（支持白天如 `09:00–23:00` 及跨午夜夜间时段如 `22:00–06:00`）；无新内容时严格只读零消耗，多窗口经 SQLite `BEGIN IMMEDIATE` 原子防重入；原生模式自动生成一键可复制的 Antigravity `/automation` 定时口令。
-- **「设置」页通俗化重构**：新增「30 秒看懂记忆整理两步流程」引导卡片，将全页技术术语改写为直白中文说明，并提供定时同步间隔与时段快捷预设按钮及 24 小时时间选择器（前端 Vitest 单测扩充至 24 项，0 漏洞）。
-
-## `v0.2.1` 核心改进
-
-- **`doctor` 敏感变量强制脱敏与 Windows 大小写对齐**：对 `env_overrides` 与 `invalid_env_overrides` 中含 `KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`AUTH`/`CREDENTIAL` 或等于 `gateway_api_key_env` 的变量值强制脱敏为 `[REDACTED]`，显式豁免存放变量名的 `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV`；在 Windows 下按大小写无关归一化环境变量查询，消除小写变量漏检。
-- **重定向与网关 SSRF 规则统一**：修复 `resolve_redirect_target` 将含 `://` 查询串的相对重定向（如 `/auth?next=https://example.com`）误判为绝对 URL 的问题；`gateway/ssrf.rs` 复用 `http_client.rs` 始终阻断与回环规则（覆盖 `100.100.100.200`、完整 `0.0.0.0/8`、NAT64/IPv4-compatible IPv6 与 `localhost.`/`127.0.0.2`，同时严格放行用户配置的回环与 RFC1918/ULA 局域网网关）。
-- **修复 `max_hours = 0` 触发语义**：`auto_consolidate.max_hours` 设为 `0` 时正确关闭按时间触发，与设置页说明一致，同时保留按会话条数触发。
-
-## `v0.2.0` 核心改进
-
-- **6 大架构全平台预编译发布与安装器**：GitHub Releases、自更新器（`updater.rs`）、`scripts/install.sh` 与 `scripts/install.ps1` 从 3 平台扩展至全部 6 架构——**Windows（`x86_64`、`arm64`）**、**Linux（`x86_64`、`arm64`）** 与 **macOS（`arm64`、`x86_64`）**。
-- **纯 Rust HTTP 客户端与解析后 SSRF 防护**：以 `ureq 3`（`rustls` + `ring` + 系统根证书 `platform-verifier`）彻底替代运行时 `curl` 子进程，内置 `ValidatingResolver` 解析后 IP 固定、DNS 重绑定拦截、手动重定向/降级检查与跨源凭据头剥离。
-- **严格只读一键体检（`agy-cortext doctor`）**：新增 `agy-cortext doctor [--cwd <path>] [--json] [--probe-gateway]`，一站式检查 `engram`、Git 仓库完整性、`state.db` 完整性与租约、脱敏 `config.json`/环境变量、双层手册预算及可选 SSRF 防护网关连通性。
-- **核心模块化、前端 Vitest 单测与双语指南**：将核心 CLI 拆分为 `gateway/`、`ui_backend/`、`consolidate/` 子模块；新增 22 项 Vitest + `happy-dom` 前端安全与交互单测（接入 CI 与 Release）；新增人类使用指南与 AI 直接执行手册（`docs/USER_GUIDE*.md`、`docs/AI_GUIDE.md`）。
-
-## `v0.1.1` 核心改进
-
-- **Linux / macOS 一键安装脚本（`scripts/install.sh`）**：支持 TLS 1.2+ 下载、SHA-256 校验、安全 `tar.gz` 解包（拦截路径穿越、绝对路径、符号链接与硬链接）、原子安装至 `~/.local/bin`，以及 `--from-source` / `--skip-engram` / `--version` / `--bin-dir` 参数。
-- **发布二进制瘦身（约减少 42.5%）**：启用 `[profile.release]` `lto = "thin"`、`strip = "symbols"` 与 `codegen-units = 1`（保留默认 `panic = "unwind"` 以确保 RAII 回滚守卫与 `catch_unwind` 正常生效）。
-- **`PostToolUse` 钩子热路径零配置磁盘 I/O**：新增 `Ctx::from_env_without_config()` 并对子代理、失败调用及非追踪工具提前短路。
-- **品牌插件图标与 Node 24 原生 CI/Release**：新增 `assets/logo.svg`（随双端发布包分发并纳入自更新同步列表），GitHub Actions 全线升级至 Node 24 原生大版本，消除全部 Node 20 弃用告警。
-
-## `v0.1.0` 核心改进
-
-- **原生 Windows 支持**：`USERPROFILE` / `HOMEDRIVE+HOMEPATH` 家目录解析、`std::env::split_paths` 多目录分隔、`file:///C:/` 与 UNC 路径解析、全子进程 `CREATE_NO_WINDOW` / 脱离进程组防闪黑窗、Windows `.old.<pid>` 移位热替换自更新与启动清理、`%LOCALAPPDATA%\agy-cortext\bin` 默认安装布局与 `scripts/install.ps1`。
-- **安全纵深加固**：
-  - 网关 SSRF 与环境变量外泄拦截（`probe_gateway_authorized` 阻断云元数据/链路本地地址、URL 内嵌凭据与未保存远端环境变量探测，配置页支持先保存再探测）。
-  - 纯 Rust 安全解包器（`flate2` + `tar` + `zip`），拦截 Zip Slip、符号链接/硬链接、Windows 保留名、NTFS ADS 与 `128 MiB` 解压炸弹，下载强制 `--proto =https --tlsv1.2`。
-  - 增强脱敏管线：覆盖 `SNAKE_CASE` 与 JSON 转义密钥、通用 URI Basic Auth、`Authorization: Basic`、完整/截断 PEM 私钥以及线性深度计数 `<private>` / `<agy-cortext-context>` / `<agy-memory-context>` 剥离。
-  - Phase 2 工具路径收敛（`LocalMemoriesBackend::with_allowed_prefixes`）、单轮工具调用上限（`<= 8`）、累计 Token 上限、批次范围 `superseded_topics` 过滤与随机不透明租约令牌。
-  - MCP UI 16 MiB 有界帧读取、防死锁 `catch_unwind` 工作线程、严格 CSP、iframe `postMessage` 来源绑定、`</script` 转义与 `--*` CSS 变量白名单。
-- **数据完整性与性能修复**：
-  - **D1**：`SessionStart` 在 `in_flight || in_cooldown` 时提前短路并改用只读 Git 状态检查，彻底杜绝运行中误删 `phase2_workspace_diff.md`。
-  - **D2**：`reset` 默认保留 `forgotten` 墓碑（需显式 `--purge-tombstones` 才清理）；`forget` 优先删除 Engram 并在失败时保留本地元数据。
-  - **D3**：面板 `reset_scope` 拒绝通配符 `"all"` 且默认 `keep_extensions = true`。
-  - **性能**：精简 `PostToolUse` stdin 反序列化（跳过巨型 `toolResponse`）、长耗时 LLM 调用期间释放 OS 文件锁（仅由 DB 租约+心跳保护）、1–2 字符中文查询改用 SQLite 参数化 `LIKE`、FTS5 支持 `sort_by` 排序、手册列表仅读取 rollout 前 1 KiB 头部。
-
-## 功能与使用
+## 核心功能与日常使用
 
 | 功能 | 用途 | 怎么用 |
 |---|---|---|
 | **自动记忆与召回** | 通过 `cortext-engram` MCP 服务自动记录决策/修复/偏好，新会话启动时注入 `<agy-cortext-context>`。 | 正常使用 Antigravity 对话即可，全程自动。 |
 | **Codex V2 双层手册** | 在 `~/.agy-cortext/global/` 与 `projects/<repo_id>/` 下维护 `memory_summary.md` 与 `rollout_summaries/`，严格执行 `< 10,000 B` 上限、CJK 校准 Token 估算与引用延长保留期（项目 90d / 全局 365d）。 | 自动生效；在侧边栏 **Cortext 记忆** 浏览只读手册与 Git 历史。 |
 | **专用记忆 MCP 工具** | 在 `agy-cortext-ui` 上暴露 `memory_list`、`memory_read`、`memory_search`、`memory_add_note`，读取自动记热度，临时指令写入 `extensions/ad_hoc/notes/`。 | 对话中由 Agent 按需自动调用。 |
-| **手动与后台自动整理** | 支持 Antigravity 原生子代理或直连 HTTP LLM 网关（`openai_responses` / `anthropic_messages` / `openai_chat`）。 | 对话中输入 `/cortext-consolidate`，或在 **Cortext 记忆 → 设置** 配置网关模式与自动整理阈值。 |
+| **手动与定时自动整理** | 支持 Antigravity 原生子代理或直连 HTTP LLM 网关（`openai_responses` / `anthropic_messages` / `openai_chat`），并内置轻量定时同步定时器。 | 对话中输入 `/cortext-consolidate`，或在 **Cortext 记忆 → 设置** 配置网关模式、定时同步与运行时间段。 |
 | **外部会话导入** | 严格只读导入 **Claude Code**（`~/.claude/projects/`）、**DSH / dsh-tui**（`~/.dsh/sessions/`，多帧 Zstd 含 `window_log_max(23)` 与 Windows 锁检测）及 **Codex**（`~/.codex/sessions/`）。 | 在 **Cortext 记忆 → 会话导入** 浏览、预览并导入，或运行 `agy-cortext import scan` / `import run`。 |
 | **跨库遗忘与重置** | `agy-cortext forget` 联动清除 Engram、手册、`rollout_summaries/` 与 `state.db` 并写入永久 `forgotten` 墓碑；`agy-cortext reset` 按单作用域重置并默认保留墓碑。 | 运行 `agy-cortext forget` 或 `agy-cortext reset --scope <scope> --yes [--keep-extensions]`。 |
-| **侧边栏面板（「Cortext 记忆」）** | 内置在 Antigravity 左侧边栏的全页管理界面（`open_cortext_dashboard`），支持总览、双层手册、会话导入与设置。 | 点击 Antigravity 左侧边栏 **Cortext 记忆**。 |
+| **侧边栏面板（「Cortext 记忆」）** | 内置在 Antigravity 左侧边栏的全页管理界面（`open_cortext_dashboard`），支持总览、双层手册、会话导入与通俗化设置页。 | 点击 Antigravity 左侧边栏 **Cortext 记忆**。 |
+
+---
+
+## 兼容性与常见问题
+
+**Q：和 `agy-dart` 冲突吗？**  
+**完全不冲突，而且高度互补。** `agy-cortext` 负责**跨会话持久化记忆**（双层手册 + Engram 召回），`agy-dart` 负责**会话内的批量检索、编辑与上下文过滤**。两者拥有完全独立的 MCP 服务名（`agy-cortext-ui` / `cortext-engram` vs `agy-dart_*`）、独立数据目录，以及**互不重叠的 `PreToolUse` 钩子匹配规则**（`call_mcp_tool|mcp_.*|engram.*|mem_.*|memory_(list|read|search)` vs `run_command|read_file|view_file`）。`agy-cortext` 的 `PostToolUse` 钩子甚至原生支持追踪 `agy-dart` 的 `fast_read_slices` 与 `fast_batch_search` 记忆召回热度。
+
+**Q：可以和原版 `agy-memory` 同时开着吗？**  
+**请不要同时启用。** 虽然 `agy-cortext` 的手册目录（`~/.agy-cortext/`）与环境变量前缀（`AGY_CORTEXT_*`）完全独立，但两者默认共享 `~/.engram/engram.db` 以便直接检索既有实时记忆。启用 `agy-cortext` 前请先禁用或卸载原版 `agy-memory`；如需彻底隔离数据库，可设置 `ENGRAM_DATA_DIR`。
+
+**Q：数据保存在哪？隐私安全吗？**  
+100% 纯本地存储在 `~/.agy-cortext/` 与 `~/.engram/engram.db`（零遥测上报）。常见 API Key、Token、Bearer/Basic 鉴权、含凭据 URI、PEM 私钥及 `<private>...</private>` 内容都会在落盘前自动脱敏。随时运行 `agy-cortext doctor --cwd .` 进行严格只读体检。
+
+---
+
+## 路线图（好看 × 好用 × 多 Agent）
+
+- **Milestone 1 ✅ — 公开可复现基准评测、多模型 E2E 与人类友好体验** *（已完成）*：1,000 条与 10,000 行确定性套件、零插件隔离真实多模型评测（`Gemini Neon (High)` & `Claude Opus 5.5 (High)`）、纯标准库 SVG 图表、中英双语评测报告与新版 README。
+- **Milestone 2 🔜 — 记忆冲突检测与纠错控制台**：接入 `mem_judge` / `mem_review` 打造可审计的替代链与审核界面，一键核验并纠正过期/冲突记忆。
+- **Milestone 3 🔜 — Obsidian 风交互知识图谱与一键 Vault 导出**：在 **Cortext 记忆** 侧边栏内嵌零依赖交互关系图，并支持一键导出 Markdown + 双链 Vault 镜像。
+- **Milestone 4 🔜 — 多客户端双向记忆同步**：提供面向 **Claude Code / Codex / Cursor / Antigravity** 的 `client setup`，统一项目映射与共享双层手册。
+
+---
+
+## 版本更新亮点
+
+<details open>
+<summary><strong>v0.3.0</strong> — 内置轻量定时同步、运行时间段与通俗化设置页</summary>
+
+- **内置轻量定时同步与可选运行时间段**：复用 `agy-cortext mcp-ui` 进程内轻量定时器（零额外系统服务），支持按自定义间隔（1–10080 分钟）自动扫描闲置对话与外部会话，支持白天（如 `09:00–23:00`）或跨午夜（如 `22:00–06:00`）24 小时本机时间段，无新内容严格只读零消耗，多窗口 SQLite 原子防重入（`try_claim_periodic_trigger`），原生模式自动生成一键复制的 `/automation` 定时口令。
+- **「设置」页通俗化重构**：新增「30 秒看懂记忆整理两步流程」引导卡片，全页术语大白话改写，配备间隔/时段快捷预设与 24 小时时间选择器（24 项 Vitest 前端单测，0 漏洞）。
+
+</details>
+
+<details>
+<summary><strong>v0.2.1 – v0.1.0</strong> — 安全纵深加固、6 架构发布、<code>doctor</code> 与原生 Windows 支持</summary>
+
+- **`v0.2.1`**：`doctor` 对敏感 `env_overrides` 强制脱敏（显式豁免 `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV`，Windows 大小写无关对齐）、修复 `resolve_redirect_target` 对含 `://` 查询串相对重定向的误判、统一 `gateway/ssrf.rs` 与 `http_client.rs` 规则，以及修复 `max_hours = 0` 语义。
+- **`v0.2.0`**：6 大架构预编译发布（`windows`/`linux`/`darwin` × `x86_64`/`arm64`）、纯 Rust `ureq 3` 客户端与解析后 IP 固定（`ValidatingResolver`）、严格只读 `agy-cortext doctor`、核心模块化与 22 项 Vitest 单测、双语使用指南（`docs/USER_GUIDE*.md`、`docs/AI_GUIDE.md`）。
+- **`v0.1.1`**：Linux/macOS `scripts/install.sh`、发布二进制瘦身约 42.5%（`lto = "thin"`、`strip = "symbols"`、`codegen-units = 1`，保留 `panic = "unwind"`）、`PostToolUse` 零配置 I/O 热路径、`assets/logo.svg` 与 Node 24 原生 CI/Release。
+- **`v0.1.0`**：原生 Windows 支持（`CREATE_NO_WINDOW`、`.old.<pid>` 移位自更新、`scripts/install.ps1`）、SSRF 与先保存再探测防护、纯 Rust 安全解包、增强脱敏、Phase 2 路径收敛、MCP UI 16 MiB 帧与 CSP/来源绑定、D1/D2/D3 数据完整性修复、短中文 SQLite 参数化 `LIKE` 与 1 KiB 头部读取。
+
+</details>
+
+完整变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+---
 
 ## 配置与常用命令
 
@@ -146,6 +205,8 @@ agy-cortext gateway models                                         # 查看已�
 agy-cortext update --check --target all                            # 检查 agy-cortext 与 engram 更新
 agy-cortext update --target agy_cortext                            # 更新 agy-cortext（或 --target engram | all）
 ```
+
+---
 
 ## 致谢与许可协议
 
