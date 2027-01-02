@@ -52,12 +52,32 @@ function Ensure-Directory([string]$Path) {
     }
 }
 
-function Add-ToUserPath([string]$Dir) {
+function Assert-RepoSlug([string]$Slug) {
+    if ($Slug -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+        throw "Invalid repository slug '$Slug' (expected owner/repo)"
+    }
+    $parts = $Slug -split '/', 2
+    foreach ($part in $parts) {
+        if ($part -eq '.' -or $part -eq '..' -or $part.Contains('..')) {
+            throw "Invalid repository slug '$Slug'"
+        }
+    }
+}
+
+function Assert-VersionTag([string]$Tag) {
+    if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -eq 'latest') {
+        return
+    }
+    if ($Tag -notmatch '^[A-Za-z0-9._+-]+$' -or $Tag.Contains('..')) {
+        throw "Invalid release version tag '$Tag'"
+    }
+}
+
+function Merge-PathEntries([string]$CurrentPath, [string]$Dir) {
     $normTarget = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $entries = @()
-    if (-not [string]::IsNullOrWhiteSpace($userPath)) {
-        $entries = $userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    if (-not [string]::IsNullOrWhiteSpace($CurrentPath)) {
+        $entries = @($CurrentPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $alreadyPresent = $false
     foreach ($entry in $entries) {
@@ -73,23 +93,39 @@ function Add-ToUserPath([string]$Dir) {
             }
         }
     }
-    if (-not $alreadyPresent) {
-        $newUserPath = if ($entries.Count -eq 0) { $normTarget } else { ($entries + $normTarget) -join ';' }
-        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-        Write-Info "Added $normTarget to User PATH"
+    $newPath = if ($alreadyPresent) {
+        $CurrentPath
+    } elseif ($entries.Count -eq 0) {
+        $normTarget
+    } else {
+        @($entries + $normTarget) -join ';'
+    }
+    return [PSCustomObject]@{
+        AlreadyPresent = $alreadyPresent
+        NormalizedDir  = $normTarget
+        NewPath        = $newPath
+    }
+}
+
+function Add-ToUserPath([string]$Dir) {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $merged = Merge-PathEntries -CurrentPath $userPath -Dir $Dir
+    if (-not $merged.AlreadyPresent) {
+        [Environment]::SetEnvironmentVariable("Path", $merged.NewPath, "User")
+        Write-Info "Added $($merged.NormalizedDir) to User PATH"
     }
 
     # Ensure current process PATH sees the newly installed binaries immediately.
-    $sessionEntries = $env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $sessionEntries = @($env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $inSession = $false
     foreach ($entry in $sessionEntries) {
-        if ($entry.Trim().TrimEnd('\').Equals($normTarget, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($entry.Trim().TrimEnd('\').Equals($merged.NormalizedDir, [StringComparison]::OrdinalIgnoreCase)) {
             $inSession = $true
             break
         }
     }
     if (-not $inSession) {
-        $env:PATH = "$normTarget;$env:PATH"
+        $env:PATH = "$($merged.NormalizedDir);$env:PATH"
     }
 }
 
@@ -125,6 +161,8 @@ function Install-BinaryMoveAside([string]$SourceExe, [string]$DestExe) {
 }
 
 function Get-ReleaseMetadata([string]$RepoSlug, [string]$Tag) {
+    Assert-RepoSlug $RepoSlug
+    Assert-VersionTag $Tag
     $endpoint = if ($Tag -eq "latest" -or [string]::IsNullOrWhiteSpace($Tag)) {
         "https://api.github.com/repos/$RepoSlug/releases/latest"
     } else {
@@ -149,6 +187,9 @@ function Find-ReleaseAsset($Release, [string]$SuffixOrName) {
 }
 
 function Invoke-DownloadFile([string]$Url, [string]$OutFile) {
+    if (-not $Url.StartsWith("https://", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing non-HTTPS download URL: $Url"
+    }
     $headers = @{ "User-Agent" = $UserAgent }
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $headers -UseBasicParsing
 }
@@ -161,7 +202,7 @@ function Assert-Sha256Match([string]$FilePath, [string]$ChecksumsFile, [string]$
         $parts = $trimmed -split '\s+', 2
         if ($parts.Count -lt 2) { continue }
         $hash = $parts[0].Trim().ToLowerInvariant()
-        $fname = $parts[1].Trim().TrimStart('*')
+        $fname = $parts[1].Trim().TrimStart('*') -replace '^\.[\\/]', ''
         if ($fname.Equals($AssetName, [StringComparison]::OrdinalIgnoreCase)) {
             $expected = $hash
             break
@@ -169,6 +210,9 @@ function Assert-Sha256Match([string]$FilePath, [string]$ChecksumsFile, [string]$
     }
     if (-not $expected) {
         throw "Checksum entry for '$AssetName' not found in $ChecksumsFile"
+    }
+    if ($expected -notmatch '^[0-9a-f]{64}$') {
+        throw "Malformed SHA-256 checksum for '${AssetName}': $expected"
     }
     $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
@@ -245,6 +289,12 @@ function Resolve-WindowsTarget([string]$Arch = "") {
         }
     }
 }
+
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+    throw "-BinDir cannot be empty"
+}
+Assert-RepoSlug $Repo
+Assert-VersionTag $Version
 
 $winTarget = Resolve-WindowsTarget
 if ($null -eq $winTarget -and -not $FromSource) {

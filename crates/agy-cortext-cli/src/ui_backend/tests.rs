@@ -1170,3 +1170,105 @@ fn release_lease_and_fail_recover_active_opaque_token_lease_without_manifest() {
     assert_eq!(fs::read_to_string(&summary_path).unwrap(), sentinel);
     assert!(get_ops_status(&ctx).unwrap().active_lease.is_none());
 }
+
+#[test]
+fn list_memories_global_parity_and_huge_offset_clamp() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = Ctx::for_home(tmp.path());
+    let conn = create_engram_with_fts(&ctx.engram_db_path());
+    conn.execute_batch(
+        "INSERT INTO observations (session_id, type, title, content, project, scope, created_at, updated_at) VALUES
+         ('s1', 'note', '幽灵窗 NULL 项目', '幽灵窗细节', NULL, 'project', '2026-12-20 10:00:00', '2026-12-20 10:00:00'),
+         ('s1', 'note', '幽灵窗空白项目', '幽灵窗细节', '', 'project', '2026-12-21 10:00:00', '2026-12-21 10:00:00'),
+         ('s1', 'note', '幽灵窗全局项目', '幽灵窗细节', 'global', 'personal', '2026-12-22 10:00:00', '2026-12-22 10:00:00'),
+         ('s1', 'note', '幽灵窗项目个人', '幽灵窗细节', 'demo-repo', 'personal', '2026-12-23 10:00:00', '2026-12-23 10:00:00');",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Empty query, 2-char LIKE fallback, and 3-char FTS5 fast path must agree on project="global".
+    for q in [None, Some("幽灵".to_string()), Some("幽灵窗".to_string())] {
+        let res = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                project: Some("global".into()),
+                query: q.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ids: Vec<i64> = res.items.iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        assert_eq!(res.total, 3, "mismatch for query={q:?}");
+        assert_eq!(ids, vec![1, 2, 3], "mismatch for query={q:?}");
+    }
+
+    // Huge offset in LIKE fallback must clamp to i64::MAX (empty page), never wrap to -1 (page 1).
+    let huge = list_memories(
+        &ctx,
+        &ListMemoriesParams {
+            query: Some("幽灵".into()),
+            offset: Some(usize::MAX),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(huge.total, 4);
+    assert!(huge.items.is_empty(), "huge offset must return empty items, got {:?}", huge.items.len());
+}
+
+#[test]
+fn delete_rollout_preserves_local_file_and_stage1_when_engram_delete_fails() {
+    let tmp = TempDir::new().unwrap();
+    let mut ctx = Ctx::for_home(tmp.path());
+    let paths = ctx.memory_paths();
+    paths.ensure_root_layout().unwrap();
+
+    let stem = "2026-12-25_rollout_engram_fail-abc12";
+    let rollout_rel = format!("global/rollout_summaries/{stem}.md");
+    let rollout_abs = ctx.memory_root.join(&rollout_rel);
+    fs::write(&rollout_abs, "# Rollout\nMust remain intact when engram delete fails.\n").unwrap();
+
+    let tk = crate::engram::topic_key("global", stem);
+    let conn = create_engram_with_fts(&ctx.engram_db_path());
+    conn.execute(
+        "INSERT INTO observations (session_id, type, title, content, project, scope, topic_key)
+         VALUES ('s1', 'summary', 'Rollout', 'Body', 'global', 'personal', ?1)",
+        [&tk],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Create a failing stub engram executable so `engram_delete` returns Err.
+    #[cfg(windows)]
+    let fail_bin = {
+        let p = tmp.path().join("fail-engram.cmd");
+        fs::write(&p, "@echo simulated engram error 1>&2\r\n@exit /b 1\r\n").unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let fail_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.path().join("fail-engram");
+        fs::write(&p, "#!/bin/sh\necho 'simulated engram error' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    ctx.engram_bin_override = Some(fail_bin);
+
+    let err = mutate_handbook(
+        &ctx,
+        &MutateHandbookParams {
+            action: "delete_rollout".into(),
+            rel_path: Some(rollout_rel.clone()),
+            also_soft_delete_engram: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("engram delete"), "unexpected error: {err}");
+    assert!(
+        rollout_abs.is_file(),
+        "local rollout file must stay intact when engram_delete fails"
+    );
+}

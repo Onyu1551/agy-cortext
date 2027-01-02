@@ -126,9 +126,25 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Ensure-Directory','Expand-ZipSafe','Resolve-WindowsTarget') }, $true)
-          if ($funcs.Count -ne 3) { throw "Expected Ensure-Directory, Expand-ZipSafe, and Resolve-WindowsTarget, found $($funcs.Count)" }
+          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Write-Info','Ensure-Directory','Expand-ZipSafe','Resolve-WindowsTarget','Merge-PathEntries','Assert-RepoSlug','Assert-VersionTag','Assert-Sha256Match','Invoke-DownloadFile') }, $true)
+          if ($funcs.Count -ne 9) { throw "Expected 9 installer helper functions, found $($funcs.Count)" }
           foreach ($fn in $funcs) { Invoke-Expression $fn.Extent.Text }
+          $UserAgent = "agy-cortext-installer/ci"
+          Assert-RepoSlug "Onyu1551/agy-cortext"
+          Assert-VersionTag "latest"
+          Assert-VersionTag "v0.3.0"
+          $badSlugRejected = $false; try { Assert-RepoSlug "../evil/repo" } catch { $badSlugRejected = $true }
+          if (-not $badSlugRejected) { throw "Assert-RepoSlug failed to reject traversal" }
+          $badTagRejected = $false; try { Assert-VersionTag "../v1" } catch { $badTagRejected = $true }
+          if (-not $badTagRejected) { throw "Assert-VersionTag failed to reject traversal" }
+          $httpRejected = $false; try { Invoke-DownloadFile -Url "http://example.com/a.zip" -OutFile "unused" } catch { $httpRejected = $true }
+          if (-not $httpRejected) { throw "Invoke-DownloadFile failed to reject non-HTTPS URL" }
+          $mEmpty = Merge-PathEntries -CurrentPath "" -Dir "C:\Users\Demo\AppData\Local\agy-cortext\bin"
+          if ($mEmpty.AlreadyPresent -or $mEmpty.NewPath -ne "C:\Users\Demo\AppData\Local\agy-cortext\bin") { throw "Merge-PathEntries empty PATH failed" }
+          $mSingle = Merge-PathEntries -CurrentPath "C:\Users\Demo\AppData\Local\Microsoft\WindowsApps" -Dir "C:\Users\Demo\AppData\Local\agy-cortext\bin"
+          if ($mSingle.AlreadyPresent -or $mSingle.NewPath -ne "C:\Users\Demo\AppData\Local\Microsoft\WindowsApps;C:\Users\Demo\AppData\Local\agy-cortext\bin") { throw "Merge-PathEntries single-entry PATH failed: $($mSingle.NewPath)" }
+          $mDup = Merge-PathEntries -CurrentPath "C:\Users\Demo\AppData\Local\agy-cortext\bin\" -Dir "C:\Users\Demo\AppData\Local\agy-cortext\bin"
+          if (-not $mDup.AlreadyPresent) { throw "Merge-PathEntries duplicate detection failed" }
           $tX64 = Resolve-WindowsTarget -Arch 'AMD64'
           if ($null -eq $tX64 -or $tX64.AgyAsset -ne 'agy-cortext-windows-x86_64.zip' -or $tX64.EngramSuffix -ne 'windows_amd64.zip') { throw "AMD64 target resolution failed" }
           $tX64Alt = Resolve-WindowsTarget -Arch 'X64'

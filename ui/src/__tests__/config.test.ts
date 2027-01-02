@@ -281,4 +281,64 @@ describe('ConfigTabView periodic sync, time window & human-friendly guide', () =
       '开始时间与结束时间不能相同',
     );
   });
+
+  it('keeps periodic interval input visible when cleared and does not trap Save on hidden blank time window', () => {
+    const container = document.createElement('div');
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const view = new ConfigTabView({
+      onSave,
+      onFetchGatewayModels: vi.fn().mockResolvedValue(undefined),
+      onCheckUpdate: vi.fn().mockResolvedValue(undefined),
+      onApplyUpdate: vi.fn().mockResolvedValue(undefined),
+      onRestartServer: vi.fn().mockResolvedValue(undefined),
+    });
+    const serverCfg = makeServerConfig({
+      backend: 'gateway',
+      gateway_url: 'http://127.0.0.1:8241',
+      gateway_model: 'demo-model',
+    });
+    serverCfg.config.auto_consolidate.periodic_interval_minutes = 60;
+    serverCfg.config.auto_consolidate.periodic_window_enabled = true;
+    serverCfg.config.auto_consolidate.periodic_window_start = '09:00';
+    serverCfg.config.auto_consolidate.periodic_window_end = '23:00';
+    view.mount(container, makeViewModel(serverCfg));
+
+    // Live typing into periodic interval updates the gateway status banner immediately.
+    const intervalInput = container.querySelector<HTMLInputElement>('[data-cfg-periodic-interval]')!;
+    intervalInput.value = '45';
+    intervalInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(container.querySelector('[data-cfg-periodic-status-banner]')?.textContent).toContain(
+      '45 分钟',
+    );
+
+    // Clearing the interval and clicking Save shows validation error WITHOUT hiding the input.
+    intervalInput.value = '';
+    intervalInput.dispatchEvent(new Event('input', { bubbles: true }));
+    container.querySelector<HTMLButtonElement>('[data-cfg-save]')!.click();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(container.querySelector('.banner-danger')?.textContent).toContain('定时同步间隔');
+    expect(container.querySelector('[data-cfg-periodic-interval]')).not.toBeNull();
+    expect(
+      container.querySelector<HTMLInputElement>('[data-cfg-periodic-enabled]')?.checked,
+    ).toBe(true);
+
+    // Restore valid interval, blank the time window start, then toggle window restriction OFF:
+    // Save must succeed by normalizing the hidden blank window instead of deadlocking.
+    const intervalAfter = container.querySelector<HTMLInputElement>('[data-cfg-periodic-interval]')!;
+    intervalAfter.value = '30';
+    intervalAfter.dispatchEvent(new Event('input', { bubbles: true }));
+    const startInput = container.querySelector<HTMLInputElement>('[data-cfg-periodic-window-start]')!;
+    startInput.value = '';
+    startInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const winToggle = container.querySelector<HTMLInputElement>('[data-cfg-periodic-window-enabled]')!;
+    winToggle.checked = false;
+    winToggle.dispatchEvent(new Event('change', { bubbles: true }));
+
+    container.querySelector<HTMLButtonElement>('[data-cfg-save]')!.click();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0][0] as ConfigData;
+    expect(saved.auto_consolidate.periodic_interval_minutes).toBe(30);
+    expect(saved.auto_consolidate.periodic_window_enabled).toBe(false);
+    expect(saved.auto_consolidate.periodic_window_start).toBe('09:00');
+  });
 });

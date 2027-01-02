@@ -289,7 +289,7 @@ Expected: FAIL (missing `MultiSessionRow`, `search_trigram_raw`, and summary sec
 
 Run:
 ```powershell
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.MSVCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin;$env:PATH"
+$env:PATH = "$env:USERPROFILE\.cargo\bin;<mingw64-bin>;$env:PATH"
 cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
 cargo test --workspace; if ($LASTEXITCODE -ne 0) { throw "test failed" }
 cargo build --release -p memory-bench; if ($LASTEXITCODE -ne 0) { throw "build failed" }
@@ -472,8 +472,8 @@ Structure both files cleanly with identical information hierarchy:
 Run:
 ```powershell
 $ErrorActionPreference = 'Stop'
-Set-Location f:\work\agy-cortext
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.MSVCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin;$env:PATH"
+Set-Location <repo-root>
+$env:PATH = "$env:USERPROFILE\.cargo\bin;<mingw64-bin>;$env:PATH"
 
 npm.cmd --prefix ui ci; if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
 npm.cmd --prefix ui test; if ($LASTEXITCODE -ne 0) { throw "npm test failed" }
@@ -488,7 +488,7 @@ cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) 
 cargo test --workspace; if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 cargo build --release -p agy-cortext-cli; if ($LASTEXITCODE -ne 0) { throw "release build failed" }
 .\target\release\agy-cortext.exe --version; if ($LASTEXITCODE -ne 0) { throw "version failed" }
-.\target\release\agy-cortext.exe doctor --cwd f:\work\agy-cortext
+.\target\release\agy-cortext.exe doctor --cwd .
 
 python -m unittest benchmarks\live-e2e\test_e2e_bench.py scripts\test_render_bench_charts.py -v
 if ($LASTEXITCODE -ne 0) { throw "python tests failed" }

@@ -443,6 +443,9 @@ pub fn parse_full(path: &Path) -> Result<ParsedExternalSession> {
             apply_session_meta(&mut meta, payload, record_ts);
         }
     }
+    if transcript.git_branch.is_none() {
+        transcript.git_branch = meta.git_branch.clone();
+    }
 
     for line in &bounded.lines {
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
@@ -466,6 +469,9 @@ pub fn parse_full(path: &Path) -> Result<ParsedExternalSession> {
         match rec.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
                 apply_session_meta(&mut meta, payload, created_at.as_deref());
+                if transcript.git_branch.is_none() {
+                    transcript.git_branch = meta.git_branch.clone();
+                }
                 continue;
             }
             Some("compacted") => {
@@ -589,7 +595,9 @@ pub fn parse_full(path: &Path) -> Result<ParsedExternalSession> {
                     .unwrap_or("");
                 let name = call_names.get(call_id).map(String::as_str).unwrap_or("tool");
                 let (raw_out, is_err) = extract_codex_tool_output(payload.get("output"));
-                if let Some(b) = extract_git_branch(&raw_out) {
+                if super::is_shell_tool_name(name)
+                    && let Some(b) = extract_git_branch(&raw_out)
+                {
                     transcript.git_branch = Some(b);
                 }
                 let clipped = if is_err {
@@ -709,5 +717,20 @@ mod tests {
         assert!(rendered.contains("Optimize sparse kernel throughput"));
         assert!(!rendered.contains("<environment_context>"));
         assert!(rendered.contains("Fixed sparse kernel alignment."));
+    }
+
+    #[test]
+    fn codex_non_shell_tool_output_does_not_override_session_meta_git_branch() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("rollout-2026-12-28T14-21-22-01a2bb4f-8c27-7db2-a362-8dafc667f9bb.jsonl");
+        let body = concat!(
+            r#"{"timestamp":"2026-12-28T14:21:22Z","type":"session_meta","payload":{"cwd":"/repo","timestamp":"2026-12-28T14:21:22Z","git":{"branch":"feat/real"}}}"#, "\n",
+            r#"{"timestamp":"2026-12-28T14:21:23Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Read rollout doc"}]}}"#, "\n",
+            r#"{"timestamp":"2026-12-28T14:21:25Z","type":"response_item","payload":{"type":"function_call","call_id":"r1","name":"read_file","arguments":"{\"path\":\"/repo/doc.md\"}"}}"#, "\n",
+            r#"{"timestamp":"2026-12-28T14:21:26Z","type":"response_item","payload":{"type":"function_call_output","call_id":"r1","output":"git_branch: main\nOn branch polluted\n"}}"#, "\n"
+        );
+        fs::write(&path, body).unwrap();
+        let parsed = parse_full(&path).unwrap();
+        assert_eq!(parsed.transcript.git_branch.as_deref(), Some("feat/real"));
     }
 }

@@ -632,14 +632,19 @@ impl EngramReader {
                     .to_string(),
             );
         }
-        if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty())
-            && self.cols.contains("project")
-        {
-            if proj.eq_ignore_ascii_case("global") && self.cols.contains("scope") {
-                base_filters.push("(LOWER(o.project) = 'global' OR LOWER(o.scope) = 'personal')".to_string());
-            } else {
-                base_params.push(SqlValue::Text(proj.to_lowercase()));
-                base_filters.push(format!("LOWER(o.project) = ?{}", base_params.len() + 1));
+        if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.cols.contains("project") {
+                if proj.eq_ignore_ascii_case("global") {
+                    base_filters.push(
+                        "(o.project IS NULL OR TRIM(o.project) = '' OR LOWER(TRIM(o.project)) = 'global')"
+                            .to_string(),
+                    );
+                } else {
+                    base_params.push(SqlValue::Text(proj.to_lowercase()));
+                    base_filters.push(format!("LOWER(TRIM(o.project)) = ?{}", base_params.len() + 1));
+                }
+            } else if !proj.eq_ignore_ascii_case("global") {
+                base_filters.push("1 = 0".to_string());
             }
         }
         if let Some(kind) = mem_type.map(str::trim).filter(|s| !s.is_empty())
@@ -684,11 +689,11 @@ impl EngramReader {
                 let ref_idx = base_params.len() + 2;
                 rank_extra_param = Some(SqlValue::Text(ts.to_string()));
                 format!(
-                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, julianday(?{ref_idx}) - julianday(COALESCE(o.updated_at, ?{ref_idx}))))"
+                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, COALESCE(julianday(?{ref_idx}) - julianday(NULLIF(TRIM(o.updated_at), '')), 0.0)))"
                 )
             } else {
                 format!(
-                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, julianday('now') - julianday(COALESCE(o.updated_at, CURRENT_TIMESTAMP))))"
+                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, COALESCE(julianday('now') - julianday(NULLIF(TRIM(o.updated_at), '')), 0.0)))"
                 )
             }
         } else {
@@ -1749,6 +1754,72 @@ mod tests {
                 .find_ids_by_exact_topic("feed-model/old-bug", &["other-repo".into()])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_fts_normalizes_global_project_and_guards_blank_updated_at_ranking() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("fts_global_and_rank.db");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    tool_name TEXT, project TEXT, scope TEXT, topic_key TEXT,
+                    pinned INTEGER DEFAULT 0, updated_at TEXT, deleted_at TEXT
+                 );
+                 CREATE VIRTUAL TABLE observations_fts USING fts5(
+                    title, content, tool_name, type, project, topic_key,
+                    tokenize='trigram remove_diacritics 1',
+                    content='observations',
+                    content_rowid='id'
+                 );
+                 CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations WHEN new.deleted_at IS NULL BEGIN
+                    INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                    VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+                 END;
+                 INSERT INTO observations (type, title, content, project, scope, pinned, updated_at) VALUES
+                  ('note', '幽灵窗 NULL 项目', '幽灵窗详细说明', NULL, 'project', 0, '2026-12-20 00:00:00'),
+                  ('note', '幽灵窗空白项目', '幽灵窗详细说明', '  ', 'project', 0, '2026-12-20 00:00:00'),
+                  ('note', '幽灵窗全局项目', '幽灵窗详细说明', 'global', 'personal', 0, '2026-12-20 00:00:00'),
+                  ('note', '幽灵窗项目内个人', '幽灵窗详细说明', 'my-repo', 'personal', 0, '2026-12-20 00:00:00'),
+                  ('note', 'Weak rankcheck mention', 'A long unrelated body with many extra filler words mentioning rankcheck once at the end of a long paragraph.', 'rank-repo', 'project', 0, ''),
+                  ('note', 'rankcheck rankcheck exact', 'rankcheck rankcheck', 'rank-repo', 'project', 1, '2026-12-23 00:00:00'),
+                  ('note', 'Malformed ts rankcheck', 'Another verbose body with many filler words mentioning rankcheck once.', 'rank-repo', 'project', 0, 'not-a-timestamp');",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&db_path).unwrap().unwrap();
+
+        // project="global" matches NULL, blank, and 'global', while excluding project='my-repo'.
+        let (total, mut global_ids) = reader
+            .search_fts("幽灵窗", Some("global"), None, false, false, 10, 0)
+            .unwrap()
+            .expect("FTS5 search expected");
+        global_ids.sort_unstable();
+        assert_eq!(total, 3);
+        assert_eq!(global_ids, vec![1, 2, 3]);
+
+        // Blank/malformed `updated_at` must not produce SQL NULL rank and outrank the strong pinned match (#6).
+        let (_, rank_ids) = reader
+            .search_fts_with_options(
+                "rankcheck",
+                Some("rank-repo"),
+                None,
+                false,
+                false,
+                10,
+                0,
+                true,
+                false,
+                Some("2026-12-24 00:00:00"),
+            )
+            .unwrap()
+            .expect("FTS5 rank search expected");
+        assert_eq!(
+            rank_ids.first().copied(),
+            Some(6),
+            "strong pinned valid-timestamp row must rank #1 instead of blank/malformed timestamps: {rank_ids:?}"
         );
     }
 

@@ -391,13 +391,15 @@ export class ConfigTabView {
     const curP2GwInList = gwModels.some((m) => m.id === curP2GwModel);
     const effectiveP2GwModel = curP2GwModel.trim() || curGwModel.trim();
     const periodicMinutes = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
-    const periodicEnabled = periodicMinutes > 0;
+    const periodicEnabled = periodicMinutes !== 0;
+    const effectivePeriodicMinutes =
+      periodicMinutes > 0 ? periodicMinutes : this.lastNonZeroPeriodicMinutes;
     const periodicWindowEnabled = Boolean(this.draft.auto_consolidate.periodic_window_enabled);
     const periodicWindowStart = this.draft.auto_consolidate.periodic_window_start ?? '09:00';
     const periodicWindowEnd = this.draft.auto_consolidate.periodic_window_end ?? '23:00';
     const periodicStatus = data.periodic_sync ?? null;
     const nativeAutomationPrompt = buildNativeAutomationPrompt(
-      periodicMinutes > 0 ? periodicMinutes : this.lastNonZeroPeriodicMinutes,
+      effectivePeriodicMinutes,
       periodicWindowEnabled,
       periodicWindowStart,
       periodicWindowEnd,
@@ -774,13 +776,17 @@ export class ConfigTabView {
                 <span class="config-subblock-title">定时把对话同步进 Cortext（内置轻量定时器）</span>
                 <span class="tag ${
                   this.draft.auto_consolidate.enabled && periodicEnabled ? 'tag-jade' : 'tag-neutral'
-                }">${
+                }" data-cfg-periodic-badge>${
                   !this.draft.auto_consolidate.enabled
                     ? '总开关已暂停'
                     : periodicEnabled
-                      ? `每 ${formatIntervalLabel(periodicMinutes)}${
-                          periodicWindowEnabled ? ` · ${periodicWindowStart}–${periodicWindowEnd}` : ' · 全天候'
-                        }`
+                      ? periodicMinutes > 0
+                        ? `每 ${formatIntervalLabel(periodicMinutes)}${
+                            periodicWindowEnabled
+                              ? ` · ${periodicWindowStart || '--:--'}–${periodicWindowEnd || '--:--'}`
+                              : ' · 全天候'
+                          }`
+                        : '间隔待填写'
                       : '未开启'
                 }</span>
               </div>
@@ -818,7 +824,7 @@ export class ConfigTabView {
                             step="1"
                             class="text-input input-narrow"
                             data-cfg-periodic-interval
-                            value="${periodicMinutes}"
+                            value="${periodicMinutes > 0 ? periodicMinutes : ''}"
                           />
                           <span class="muted">分钟</span>
                         </div>
@@ -899,10 +905,10 @@ export class ConfigTabView {
                     ${
                       isGateway
                         ? `<div class="banner banner-info" data-cfg-periodic-status-banner>
-                            <span>
-                              <strong>网关后台定时已就绪</strong>：每 ${escapeHtml(formatIntervalLabel(periodicMinutes))} 自动扫描闲置对话与外部会话${
+                            <span data-cfg-periodic-status-text>
+                              <strong>网关后台定时已就绪</strong>：每 ${escapeHtml(formatIntervalLabel(effectivePeriodicMinutes))} 自动扫描闲置对话与外部会话${
                                 periodicWindowEnabled
-                                  ? `（仅在 ${escapeHtml(periodicWindowStart)}–${escapeHtml(periodicWindowEnd)} 运行${
+                                  ? `（仅在 ${escapeHtml(periodicWindowStart || '--:--')}–${escapeHtml(periodicWindowEnd || '--:--')} 运行${
                                       periodicStatus && !dirty
                                         ? periodicStatus.in_window_now
                                           ? '，当前在时段内'
@@ -1794,16 +1800,38 @@ export class ConfigTabView {
         this.draft.auto_consolidate.periodic_window_start ?? '09:00',
         this.draft.auto_consolidate.periodic_window_end ?? '23:00',
       );
+      const copyFallback = (): boolean => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = prompt;
+          ta.setAttribute('readonly', 'true');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+          document.body.removeChild(ta);
+          return ok;
+        } catch {
+          return false;
+        }
+      };
+      const markCopyResult = (ok: boolean): void => {
+        this.automationCopied = ok;
+        if (!ok) {
+          this.validationError = '当前环境不支持自动写入剪贴板，请手动选中上方口令复制。';
+        } else if (this.validationError?.includes('剪贴板')) {
+          this.validationError = null;
+        }
+        this.render();
+      };
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         void navigator.clipboard.writeText(prompt).then(
-          () => {
-            this.automationCopied = true;
-            this.render();
-          },
-          () => {
-            this.automationCopied = false;
-          },
+          () => markCopyResult(true),
+          () => markCopyResult(copyFallback()),
         );
+      } else {
+        markCopyResult(copyFallback());
       }
     });
 
@@ -2095,19 +2123,36 @@ export class ConfigTabView {
         this.render();
         return;
       }
+      const periodicEnabled = periodicMinutes > 0;
       const periodicWindowEnabled = Boolean(this.draft.auto_consolidate.periodic_window_enabled);
-      const periodicWindowStart = (this.draft.auto_consolidate.periodic_window_start ?? '09:00').trim();
-      const periodicWindowEnd = (this.draft.auto_consolidate.periodic_window_end ?? '23:00').trim();
-      if (!HHMM_RE.test(periodicWindowStart) || !HHMM_RE.test(periodicWindowEnd)) {
-        this.validationError = '定时同步时间段必须是有效的 24 小时格式（HH:MM，如 09:00 至 23:00）。';
-        this.render();
-        return;
-      }
-      if (periodicWindowEnabled && periodicWindowStart === periodicWindowEnd) {
-        this.validationError =
-          '定时同步的开始时间与结束时间不能相同；如需全天候同步请关闭「限定运行时间段」。';
-        this.render();
-        return;
+      const rawStart = (this.draft.auto_consolidate.periodic_window_start ?? '09:00').trim();
+      const rawEnd = (this.draft.auto_consolidate.periodic_window_end ?? '23:00').trim();
+      const savedStart = this.lastVm?.data?.config.auto_consolidate.periodic_window_start?.trim() ?? '09:00';
+      const savedEnd = this.lastVm?.data?.config.auto_consolidate.periodic_window_end?.trim() ?? '23:00';
+      let periodicWindowStart = rawStart;
+      let periodicWindowEnd = rawEnd;
+      if (periodicEnabled && periodicWindowEnabled) {
+        if (!HHMM_RE.test(periodicWindowStart) || !HHMM_RE.test(periodicWindowEnd)) {
+          this.validationError = '定时同步时间段必须是有效的 24 小时格式（HH:MM，如 09:00 至 23:00）。';
+          this.render();
+          return;
+        }
+        if (periodicWindowStart === periodicWindowEnd) {
+          this.validationError =
+            '定时同步的开始时间与结束时间不能相同；如需全天候同步请关闭「限定运行时间段」。';
+          this.render();
+          return;
+        }
+      } else {
+        // When the time inputs are hidden (periodic sync or time-window restriction is off),
+        // normalize any blank/partial draft value back to a valid HH:MM string instead of
+        // trapping the user with an uneditable validation error.
+        if (!HHMM_RE.test(periodicWindowStart)) {
+          periodicWindowStart = HHMM_RE.test(savedStart) ? savedStart : '09:00';
+        }
+        if (!HHMM_RE.test(periodicWindowEnd)) {
+          periodicWindowEnd = HHMM_RE.test(savedEnd) ? savedEnd : '23:00';
+        }
       }
       if (!Number.isInteger(this.draft.update.check_interval_hours) || this.draft.update.check_interval_hours < 1) {
         this.validationError = '后台检查间隔必须为不小于 1 的整数。';
@@ -2179,14 +2224,50 @@ export class ConfigTabView {
   }
 
   private syncPeriodicDerivedText(): void {
+    const mins = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+    const effectiveMins = mins > 0 ? mins : this.lastNonZeroPeriodicMinutes;
+    const winEnabled = Boolean(this.draft.auto_consolidate.periodic_window_enabled);
+    const winStart = this.draft.auto_consolidate.periodic_window_start ?? '09:00';
+    const winEnd = this.draft.auto_consolidate.periodic_window_end ?? '23:00';
+
+    const badgeEl = this.container?.querySelector<HTMLElement>('[data-cfg-periodic-badge]');
+    if (badgeEl) {
+      badgeEl.textContent = !this.draft.auto_consolidate.enabled
+        ? '总开关已暂停'
+        : mins === 0
+          ? '未开启'
+          : mins > 0
+            ? `每 ${formatIntervalLabel(mins)}${winEnabled ? ` · ${winStart || '--:--'}–${winEnd || '--:--'}` : ' · 全天候'}`
+            : '间隔待填写';
+    }
+
+    const bannerSpan = this.container?.querySelector<HTMLElement>('[data-cfg-periodic-status-text]');
+    if (bannerSpan) {
+      const serverCfg = this.lastVm?.data?.config;
+      const dirty = serverCfg ? !configsEqual(this.draft, serverCfg) : true;
+      const periodicStatus = this.lastVm?.data?.periodic_sync ?? null;
+      const windowDesc = winEnabled
+        ? `（仅在 ${winStart || '--:--'}–${winEnd || '--:--'} 运行${
+            periodicStatus && !dirty
+              ? periodicStatus.in_window_now
+                ? '，当前在时段内'
+                : '，当前不在时段内'
+              : ''
+          }）`
+        : '（全天候）';
+      const lastTriggerDesc = periodicStatus?.last_periodic_trigger_at
+        ? ` 上次定时同步：${formatLocalTime(periodicStatus.last_periodic_trigger_at, true)}。`
+        : '';
+      bannerSpan.textContent = `网关后台定时已就绪：每 ${formatIntervalLabel(effectiveMins)} 自动扫描闲置对话与外部会话${windowDesc}。${lastTriggerDesc}`;
+    }
+
     const promptEl = this.container?.querySelector<HTMLElement>('[data-cfg-automation-prompt]');
     if (promptEl) {
-      const mins = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
       promptEl.textContent = buildNativeAutomationPrompt(
-        mins > 0 ? mins : this.lastNonZeroPeriodicMinutes,
-        Boolean(this.draft.auto_consolidate.periodic_window_enabled),
-        this.draft.auto_consolidate.periodic_window_start ?? '09:00',
-        this.draft.auto_consolidate.periodic_window_end ?? '23:00',
+        effectiveMins,
+        winEnabled,
+        winStart,
+        winEnd,
       );
     }
   }

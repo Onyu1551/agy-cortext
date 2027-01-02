@@ -66,7 +66,7 @@ After restarting Antigravity, open **Cortext 记忆** from the left sidebar (or 
 | **HTTP LLM Gateway Mode** | Users running a local OpenAI/Anthropic-compatible proxy or using an external API | Gateway URL, protocol, model ID (and env var **name** holding the key for remote gateways) | Runs completely headless in the background without spawning chat subagents |
 
 - **Native mode**: No edits needed. By default, background consolidation runs automatically once **5 sessions accumulate or 24 hours pass** (with a **60-minute cooldown**).
-- **Gateway mode**: Open **Cortext 记忆 → 设置 (Settings)** → switch to Gateway mode → enter URL & optional API key env var name → **Save Config first** → click Probe / Fetch Models to pick an exact model ID → Save again.
+- **Gateway mode**: Open **Cortext 记忆 → 设置 (Settings)** → switch to Gateway mode → enter URL & optional API key env var name → click **Probe / Fetch Models** (remote URLs are auto-saved before probing) to pick an exact model ID → click **Save Config** at the bottom.
   > Saving before probing is an intentional SSRF protection so unsaved endpoints or arbitrary environment variables are never probed.
 
 ### Optional: Periodic Sync & Allowed Time Window

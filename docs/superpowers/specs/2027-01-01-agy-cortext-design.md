@@ -1,6 +1,6 @@
 # `agy-cortext` 设计文档（v0.1.0）
 
-> **目标仓库**：`https://github.com/Onyu1551/agy-cortext`（**Public** 公开仓库，本地路径：`f:\work\agy-cortext`）
+> **目标仓库**：`https://github.com/Onyu1551/agy-cortext`（**Public** 公开仓库）
 > **衍生溯源**：基于 [`sunstrikes/agy-memory`](https://github.com/sunstrikes/agy-memory) `v0.2.0`（`5e9dc64`，Apache-2.0）与 [`openai/codex`](https://github.com/openai/codex) `codex-rs/memories/` + `codex-rs/ext/memories/`（`f8cc658d`，Apache-2.0）
 > **发布目标**：全量完成 P0 + P1 改造并通过本地 Windows 与 GitHub Actions 三平台（Linux / macOS / Windows）CI 后，打 `v0.1.0` tag 自动发布预编译 Release。
 
@@ -130,7 +130,7 @@
 2. **远程网关安全探测策略**：采用严格的「先保存连接再探测」策略（放宽 `config.rs` 允许 `gateway_model` 为空时先保存 URL/Key 环境变量名），拦截云元数据/链路本地地址（`169.254.0.0/16`、`fe80::/10`），同时允许用户主动保存的局域网 RFC1918 网关（如 `192.168.x.x`）。
 3. **MCP App `postMessage` Origin 钉扎策略**：首次有效 `ui/initialize` 响应时动态钉住非 `"null"` 的 `event.origin`，仅在沙箱 `srcdoc`（`event.origin === "null"`）时回退 `targetOrigin = '*'`，兼顾安全与 Antigravity Webview 兼容性。
 4. **Windows 安装脚本与 `engram.exe` 定位**：`scripts/install.ps1` 默认从 GitHub Releases 自动下载并校验安装 `agy-cortext.exe` 与 `engram.exe` 到 `%LOCALAPPDATA%\agy-cortext\bin` 并加入用户 `PATH`，同时支持 `-FromSource` 本地编译安装。
-5. **文档入库位置**：本设计审批通过、初始化 `f:\work\agy-cortext` 仓库后，本设计文档将同步提交至 `docs/superpowers/specs/2027-01-01-agy-cortext-design.md`。
+5. **文档入库位置**：本设计审批通过、初始化仓库后，本设计文档将同步提交至 `docs/superpowers/specs/2027-01-01-agy-cortext-design.md`。
 
 ---
 
@@ -140,5 +140,5 @@
 1. `npm --prefix ui ci && npm --prefix ui run build`（0 TypeScript 错误）
 2. `cargo test --workspace`（在 Windows 本地 100% 通过，含针对每项 P0/P1 修复的新增回归测试）
 3. `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）
-4. `agy plugin validate --strict f:\work\agy-cortext`（严格模式通过）
+4. `agy plugin validate --strict .`（严格模式通过）
 5. GitHub Actions CI 在 `ubuntu-22.04`、`macos-26`、`windows-latest` 三平台全绿，随后打 `v0.1.0` tag 触发三平台预编译 Release 发布。

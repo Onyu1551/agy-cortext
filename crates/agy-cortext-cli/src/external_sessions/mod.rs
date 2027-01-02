@@ -36,6 +36,27 @@ pub const MAX_EXTERNAL_LINE_BYTES: usize = 1024 * 1024;
 /// Title character cap (matching `dsh-tui` `TITLE_MAX_CHARS`).
 pub const TITLE_MAX_CHARS: usize = 80;
 
+/// Returns true only for command-execution tools whose output may legitimately
+/// report git repository state (e.g. `git status` -> `On branch ...`).
+/// File-reading and memory/MCP tools are excluded so reading docs containing
+/// `git_branch: ...` never overrides a session's real branch.
+pub(super) fn is_shell_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "local_shell"
+            | "exec"
+            | "exec_command"
+            | "run_command"
+            | "terminal"
+            | "powershell"
+            | "cmd"
+            | "container.exec"
+    )
+}
+
 /// Origin of a session tracked by `agy-cortext`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

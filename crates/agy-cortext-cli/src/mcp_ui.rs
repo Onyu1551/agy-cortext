@@ -3,8 +3,8 @@
 //! Serves the single-file MCP App resource (`ui://agy-cortext/app.html`),
 //! registers the left-sidebar `global` entrypoint `open_cortext_dashboard`
 //! ("Cortext 记忆"), exposes 4 model-visible Codex V2 memory tools (`memory_list`,
-//! `memory_read`, `memory_search`, `memory_add_note`), and exposes 16 app-only
-//! (`visibility: ["app"]`) `ui_*` tools (21 tools total).
+//! `memory_read`, `memory_search`, `memory_add_note`), and exposes 19 app-only
+//! (`visibility: ["app"]`) `ui_*` tools (24 tools total).
 //!
 //! Protocol notes:
 //! - Standard MCP stdio uses newline-delimited JSON on stdin/stdout.

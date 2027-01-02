@@ -481,17 +481,23 @@ fn read_baseline_info(memory_root: &Path) -> Option<BaselineInfo> {
     if !memory_root.join(".git").exists() {
         return None;
     }
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.arg("-C")
         .arg(memory_root)
         .args(["log", "-1", "--format=%H%x1f%h%x1f%cI%x1f%s"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let text = crate::status::run_cmd_stdout_with_timeout(&mut cmd, Duration::from_secs(5))?;
     let line = text.lines().next()?.trim();
     let mut parts = line.splitn(4, '\u{1f}');
     let sha = parts.next()?.trim().to_string();
@@ -750,6 +756,17 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 }
             }
 
+            // Enforce Engram-first deletion (D2): delete paired Engram rows BEFORE removing the
+            // local rollout file or `stage1_outputs` so a failed Engram call leaves local state intact.
+            let mut engram_soft_deleted = 0usize;
+            if let Some(bin) = engram_bin {
+                for id in engram_ids {
+                    engram_delete(&bin, &ctx.engram_data_dir, id, false)
+                        .with_context(|| format!("engram delete #{id} (hard=false)"))?;
+                    engram_soft_deleted += 1;
+                }
+            }
+
             // Do NOT commit or reset git baseline here so the deletion stays visible in the
             // next Phase 2 `phase2_workspace_diff.md` and automatically cleans up stale references.
             fs::remove_file(&abs_path).with_context(|| format!("delete {normalized}"))?;
@@ -759,15 +776,6 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 && let Ok(db) = StateDb::open_with_timeout(&ctx.state_db_path(), Duration::from_millis(ENGRAM_WRITE_TIMEOUT_MS))
             {
                 stage1_deleted = db.delete_stage1_by_stem(&scope, &stem).unwrap_or(0);
-            }
-
-            let mut engram_soft_deleted = 0usize;
-            if let Some(bin) = engram_bin {
-                for id in engram_ids {
-                    engram_delete(&bin, &ctx.engram_data_dir, id, false)
-                        .with_context(|| format!("engram delete #{id} (hard=false)"))?;
-                    engram_soft_deleted += 1;
-                }
             }
 
             Ok(MutateHandbookResponse {

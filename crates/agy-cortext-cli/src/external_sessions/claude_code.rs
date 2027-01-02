@@ -581,14 +581,16 @@ pub fn parse_full(path: &Path) -> Result<ParsedExternalSession> {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let is_err = obj.get("is_error").and_then(Value::as_bool) == Some(true);
-                        let raw_out = extract_tool_result_text(obj.get("content"));
-                        if let Some(b) = extract_git_branch(&raw_out) {
-                            transcript.git_branch = Some(b);
-                        }
                         let tool_name = tool_names
                             .get(call_id)
                             .map(String::as_str)
                             .unwrap_or("tool");
+                        let raw_out = extract_tool_result_text(obj.get("content"));
+                        if super::is_shell_tool_name(tool_name)
+                            && let Some(b) = extract_git_branch(&raw_out)
+                        {
+                            transcript.git_branch = Some(b);
+                        }
                         let clipped = if is_err {
                             sanitize_and_clip(&raw_out, TOOL_ERROR_MAX_CHARS)
                         } else {

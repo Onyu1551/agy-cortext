@@ -4,11 +4,11 @@
 
 **Goal:** Build and publish `Onyu1551/agy-cortext` (`v0.1.0`) — an independently branded, Apache-2.0 compliant, security-hardened, first-class Windows/macOS/Linux dual-layer persistent memory plugin for Antigravity derived from `sunstrikes/agy-memory@5e9dc64` and `openai/codex@f8cc658d`.
 
-**Architecture:** Clean standalone Git repository at `f:\work\agy-cortext` preserving `crates/codex-memory-core` for upstream Codex tracking while renaming the CLI crate/binary to `crates/agy-cortext-cli` (`agy-cortext`), isolating plugin/MCP/hook/skill/env/data namespaces (`~/.agy-cortext/`, `AGY_CORTEXT_*`, `<agy-cortext-context>`, `agy-cortext-ui`, `agy-cortext-engram`, `/cortext-consolidate`), sharing `~/.engram/engram.db`, and fixing all P0 + P1 audit findings across Rust core, CLI runtime, embedded Vite UI, and 3-OS GitHub Actions CI/Release.
+**Architecture:** Clean standalone Git repository (`<repo-root>`) preserving `crates/codex-memory-core` for upstream Codex tracking while renaming the CLI crate/binary to `crates/agy-cortext-cli` (`agy-cortext`), isolating plugin/MCP/hook/skill/env/data namespaces (`~/.agy-cortext/`, `AGY_CORTEXT_*`, `<agy-cortext-context>`, `agy-cortext-ui`, `agy-cortext-engram`, `/cortext-consolidate`), sharing `~/.engram/engram.db`, and fixing all P0 + P1 audit findings across Rust core, CLI runtime, embedded Vite UI, and 3-OS GitHub Actions CI/Release.
 
 **Tech Stack:** Rust stable (Edition 2024, `rusqlite` bundled, `regex`, `zstd`, `flate2`, `tar`, `zip`, `tempfile`, `clap`, `serde`), TypeScript + Vite single-file UI (Node 22/24), PowerShell 5.1/7 (`scripts/install.ps1`), GitHub Actions (`ubuntu-22.04`, `macos-26`, `windows-latest`), `agy` CLI (`1.5.31`).
 
-**Spec:** [agy-cortext-design.md](file:///C:/Users/Administrator/.gemini/antigravity/brain/cb0b58cc-f032-4cf9-ac82-d772ef9a9156/agy-cortext-design.md) (copied to `docs/superpowers/specs/2027-01-01-agy-cortext-design.md` in Task 1).
+**Spec:** [2027-01-01-agy-cortext-design.md](../specs/2027-01-01-agy-cortext-design.md).
 
 ## Global Constraints
 
@@ -17,7 +17,7 @@
 - **No hardcoded `/usr/local/bin/`:** Root & release `hooks.json` and `mcp_config.json` invoke bare `agy-cortext` and `engram` resolved from `PATH`.
 - **Antigravity manifest compliance:** `plugin.json` contains only officially supported fields (`name`, `displayName`, `version`, `description`, `author`, `homepage`, `repository`, `suggestedPrompts`); no `$schema`, `license`, or `keywords`.
 - **Scope boundary (`v0.1.0`):** Fix all P0 + P1 issues; defer monolith submodule splitting, pure-Rust `ureq` replacement of `curl`, and `memory-bench` methodology overhaul to `v0.2.0`.
-- **Release gate:** `npm --prefix ui ci && npm --prefix ui run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `agy plugin validate --strict f:\work\agy-cortext`, and 3-OS GitHub Actions CI must all pass before tagging `v0.1.0`.
+- **Release gate:** `npm --prefix ui ci && npm --prefix ui run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `agy plugin validate --strict .`, and 3-OS GitHub Actions CI must all pass before tagging `v0.1.0`.
 
 ## Review Focus
 
@@ -32,7 +32,7 @@
 ### Task 1: Repository Bootstrap, Rebranding, Apache-2.0 Compliance & Plugin Manifest
 
 **Files:**
-- Create: `f:\work\agy-cortext\` (bootstrapped from scratch copy of `sunstrikes/agy-memory@5e9dc64`), `NOTICE`, `CHANGELOG.md`, `docs/superpowers/specs/2027-01-01-agy-cortext-design.md`, `docs/superpowers/plans/2027-01-01-agy-cortext-v0.1.0.md`
+- Create: `<repo-root>/` (bootstrapped from scratch copy of `sunstrikes/agy-memory@5e9dc64`), `NOTICE`, `CHANGELOG.md`, `docs/superpowers/specs/2027-01-01-agy-cortext-design.md`, `docs/superpowers/plans/2027-01-01-agy-cortext-v0.1.0.md`
 - Rename: `crates/agy-memory-cli/` -> `crates/agy-cortext-cli/`, `agents/agy-memory-phase1-extractor.md` -> `agents/agy-cortext-phase1-extractor.md`, `agents/agy-memory-phase2-consolidator.md` -> `agents/agy-cortext-phase2-consolidator.md`, `skills/consolidate-memory/` -> `skills/cortext-consolidate/`
 - Modify: `Cargo.toml`, `crates/agy-cortext-cli/Cargo.toml`, `crates/memory-bench/Cargo.toml`, `crates/memory-bench/src/*.rs`, `plugin.json`, `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `crates/codex-memory-core/src/{redact.rs,workspace_lock.rs,prompts.rs}`, `crates/agy-cortext-cli/src/*.rs`, `crates/agy-cortext-cli/tests/cli_e2e.rs`
 
@@ -40,7 +40,7 @@
 - Produces: Clean compiling workspace `agy-cortext` (`v0.1.0`), crate `agy_cortext_cli`, binary `agy-cortext`, env prefix `AGY_CORTEXT_*`, default data dir `~/.agy-cortext/`, XML tag `<agy-cortext-context>`, MCP servers `agy-cortext-ui` / `agy-cortext-engram`, sidebar tool `open_cortext_dashboard`.
 
 - [ ] **Step 1: Bootstrap git repo and copy upstream snapshot + spec/plan docs**
-  Copy all non-`.git` files from `C:\Users\Administrator\.gemini\antigravity\brain\cb0b58cc-f032-4cf9-ac82-d772ef9a9156\scratch\agy-memory` into `f:\work\agy-cortext`, run `git init -b main` with `core.autocrlf=false`, and copy the approved design doc and this plan to `docs/superpowers/specs/2027-01-01-agy-cortext-design.md` and `docs/superpowers/plans/2027-01-01-agy-cortext-v0.1.0.md`.
+  Copy all non-`.git` files from `<upstream-snapshot>` into `<repo-root>`, run `git init -b main` with `core.autocrlf=false`, and copy the approved design doc and this plan to `docs/superpowers/specs/2027-01-01-agy-cortext-design.md` and `docs/superpowers/plans/2027-01-01-agy-cortext-v0.1.0.md`.
 - [ ] **Step 2: Add Apache-2.0 `NOTICE` and initial `CHANGELOG.md`**
   Write `NOTICE` attributing `sunstrikes/agy-memory` (`v0.2.0` @ `5e9dc64`, Apache-2.0) and `openai/codex` (`f8cc658d`, Apache-2.0). Keep `LICENSE` intact.
 - [ ] **Step 3: Rename crates, plugin files, agents, skill, and namespace constants**
@@ -52,7 +52,7 @@
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
   cargo test --workspace
-  agy plugin validate --strict f:\work\agy-cortext
+  agy plugin validate --strict .
   ```
   Expected: All existing workspace tests PASS and `agy plugin validate --strict` succeeds.
 - [ ] **Step 5: Commit baseline rebrand**
@@ -303,9 +303,9 @@
 - [ ] **Step 5: Build UI & verify zero TypeScript errors and clean Rust embed**
   Run:
   ```powershell
-  npm --prefix f:\work\agy-cortext\ui install --package-lock-only
-  npm --prefix f:\work\agy-cortext\ui ci
-  npm --prefix f:\work\agy-cortext\ui run build
+  npm --prefix ui install --package-lock-only
+  npm --prefix ui ci
+  npm --prefix ui run build
   cargo test -p agy-cortext-cli --lib mcp_ui
   ```
   Expected: 0 TS errors, clean `ui/dist/index.html`, `mcp_ui` tests PASS.
@@ -337,11 +337,11 @@
   Run:
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  npm --prefix f:\work\agy-cortext\ui run build
+  npm --prefix ui run build
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   cargo build --release -p agy-cortext-cli
-  agy plugin validate --strict f:\work\agy-cortext
+  agy plugin validate --strict .
   ```
   Expected: All 5 commands exit 0 with 0 warnings and 100% tests passing.
 - [ ] **Step 6: Commit, create Public GitHub repo `Onyu1551/agy-cortext`, push `main`, verify 3-OS CI, and release `v0.1.0`**

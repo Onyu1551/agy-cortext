@@ -752,7 +752,9 @@ pub fn parse_full(path: &Path) -> Result<ParsedExternalSession> {
                 let is_err = msg.get("isError").and_then(Value::as_bool) == Some(true);
                 let name = call_names.get(cid).map(String::as_str).unwrap_or("tool");
                 let raw_out = extract_dsh_content_text(msg.get("content"));
-                if let Some(b) = extract_git_branch(&raw_out) {
+                if super::is_shell_tool_name(name)
+                    && let Some(b) = extract_git_branch(&raw_out)
+                {
                     transcript.git_branch = Some(b);
                 }
                 let clipped = if is_err {

@@ -562,8 +562,8 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
             observation_select_sql(&cols)
         );
         let mut page_params = sql_params;
-        page_params.push(rusqlite::types::Value::Integer(limit as i64));
-        page_params.push(rusqlite::types::Value::Integer(offset as i64));
+        page_params.push(rusqlite::types::Value::Integer(limit.min(i64::MAX as usize) as i64));
+        page_params.push(rusqlite::types::Value::Integer(offset.min(i64::MAX as usize) as i64));
         let mut stmt = conn.prepare(&page_sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(page_params.iter()), observation_from_row)?
