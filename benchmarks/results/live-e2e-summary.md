@@ -1,6 +1,6 @@
 # Live E2E Multi-Model Benchmark Summary
 
-- Generated at: `2027-01-02T05:28:34.315508+00:00`
+- Generated at: `2027-01-02T05:47:18.448912+00:00`
 - Questions: `24` (6 categories × 4, EN/ZH bilingual)
 - Corpus: `120` structured dual-project records + `880` deterministic filler = `1,000` Engram rows
 - Manual re-brief reference size: `~4460` estimated tokens (measured from fixture runbook)

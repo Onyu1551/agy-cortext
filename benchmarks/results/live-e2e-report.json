@@ -1,6 +1,6 @@
 {
   "benchmark_version": "v1",
-  "generated_at": "2027-01-02T05:28:34.315508+00:00",
+  "generated_at": "2027-01-02T05:47:18.448912+00:00",
   "questions_count": 24,
   "manual_rebrief_reference_tokens": 4460,
   "disclosure": {
@@ -13,7 +13,9 @@
     "attempted": 0,
     "succeeded": 0,
     "failed": 0,
-    "failed_ids": []
+    "failed_ids": [],
+    "cached_reused": 146,
+    "note": "All agy_cli evaluations in this invocation were served from .cache/; original live invocations auto-cleaned temporary conversations via `agy conversations clean --yes <id>`."
   },
   "models": [
     {

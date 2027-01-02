@@ -319,8 +319,30 @@ class RenderBenchChartsTest(unittest.TestCase):
                 "1.25",
                 "0.184 ms",
                 "10,000",
+                "3 rows returned vs 10,000 in RAM",
             ):
                 self.assertIn(expected, recall_text)
+            self.assertNotIn("rows scanned", recall_text)
+
+            # Verify token-savings highlight pill renders after all bars and does not clip next bar.
+            ts_elems = list(ET.parse(out_dir / "token-savings.svg").getroot().iter())
+            bar_indices = [
+                i
+                for i, el in enumerate(ts_elems)
+                if el.tag.endswith("rect") and el.attrib.get("class") == "bench-bar"
+            ]
+            pill_indices = [
+                i
+                for i, el in enumerate(ts_elems)
+                if el.tag.endswith("rect") and el.attrib.get("class") == "highlight-pill"
+            ]
+            self.assertEqual(len(pill_indices), 1)
+            self.assertGreater(pill_indices[0], max(bar_indices))
+            pill_el = ts_elems[pill_indices[0]]
+            pill_right = float(pill_el.attrib["x"]) + float(pill_el.attrib["width"])
+            next_bar_el = ts_elems[bar_indices[-1]]
+            next_bar_left = float(next_bar_el.attrib["x"])
+            self.assertLess(pill_right + 0.5, next_bar_left)
 
             e2e_text = _svg_text(out_dir / "multi-model-e2e.svg")
             for expected in (

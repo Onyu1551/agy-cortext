@@ -18,7 +18,7 @@
 | **1. 到底能不能省 Token？** | **能——主对话旗舰模型 Token 节省 `-51.7%`**（100 轮累计 `217.5k` vs `450.0k`）。若连同每 `5` 轮一次的轻量后台整理一并计入：**Gateway Scoped Patch 全口径 `432.2k`（`-4.0%`，`4.6` 轮回本）**；原生模式全口径 `461.5k`（`+2.6%`）。 | 保守假设无记忆基线每轮重读 `4,500` tok（与 Part 2 实测人工速查手册 `4,460` tok 基本一致）。 |
 | **2. 对话多到 1,000 次以后，老记忆还找得到吗？** | **Hit@5 `100.0%`**（Hit@1 `94.1%`，MRR `0.971`），**超过 30 天的冷记忆 Hit@5 `100.0%`**，**1–2 字中文短词 Hit@5 `100.0%`**。 | 对比 `codex-v2`（30 天 / 64 条上限）：Hit@5 `73.5%`、冷记忆 `0.0%`、短中文 `83.3%`；对比无 `LIKE` 回退的 `engram-trigram-raw`：短中文 `0.0%`。 |
 | **3. 会不会把 A 项目的记忆串台到 B 项目？** | **不会——跨项目串台率 `0.0%`、Prompt 外部记录暴露率 `0.0%`**（Part 1 离线 8 题及 Part 2 两大旗舰模型实测均如此）。 | 对比 `codex-v2`：两大模型上 **Prompt 外部暴露率均为 `100.0%`**，其中 `Claude Opus 5.5 (High)` 直接将外部项目数值泄入回答（泄漏率 **`100.0%`**）。 |
-| **4. 和原版 `agy-memory v0.2.0` 相比快多少、准多少？** | **召回准确率持平（均为 `100.0%` Hit@5）**，但热路径与 UI 检索更快、且补齐了 6 架构 Windows 原生与安全能力：**`PostToolUse` 快 `2.31×`**、**1 KiB 头部扫描快 `2.83×`**、**短中文 UI 搜索快 `1.11×`（1k）/ `1.25×`（10k，仅扫 `3` 行 vs 全表加载内存）**。 | 另有纯 Rust `ureq 3` SSRF 防护、只读 `doctor` 体检与内置轻量定时同步。 |
+| **4. 和原版 `agy-memory v0.2.0` 相比快多少、准多少？** | **召回准确率持平（均为 `100.0%` Hit@5）**，但热路径与 UI 检索更快、且补齐了 6 架构 Windows 原生与安全能力：**`PostToolUse` 快 `2.31×`**、**1 KiB 头部扫描快 `2.83×`**、**短中文 UI 搜索快 `1.11×`（1k）/ `1.25×`（10k，仅返回 `3` 行 vs 全表 `1,000` / `10,000` 行加载进内存）**。 | 另有纯 Rust `ureq 3` SSRF 防护、只读 `doctor` 体检与内置轻量定时同步。 |
 
 **真实旗舰模型端到端实测速览（24 道中英双语题 × 3 组对照）：**
 - **`Gemini Neon (High)`（`gemini-4-neon-high`）：** 准确率 **`16.7%` → `100.0%`**（`24/24`，高于 `codex-v2` 的 `62.5%`），上下文 Token 比 `codex-v2` 少 **`-41.7%`**（`2,040` vs `3,498`），暴露与泄漏均为 **`0.0%`**。
@@ -42,12 +42,12 @@
 | Rust 工具链 | `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` |
 | 本机 Engram 版本 | `engram 3.10.0`（兼容 Engram `v3.9.0+`） |
 | Part 1 语料（`builtin.json` `v3`） | `1,000` 条记录，`reference_now = 2026-12-24T00:00:00Z`，`46` 道查询（`34` 正样本、`13` 含过期旧值、`12` 负样本；英文 `25` / 中文 `21`），生成于 `2027-01-02T05:04:29Z` |
-| Part 2 语料（`live-e2e-report.json` `v1`） | `120` 条双项目结构化记忆（`cloud-orders` + `edge-vision` + 全局偏好）+ `880` 条背景填充 = `1,000` 行；`24` 道中英双语题（`6` 类 × `4`），生成于 `2027-01-02T05:28:34Z` |
+| Part 2 语料（`live-e2e-report.json` `v1`） | `120` 条双项目结构化记忆（`cloud-orders` + `edge-vision` + 全局偏好）+ `880` 条背景填充 = `1,000` 行；`24` 道中英双语题（`6` 类 × `4`），生成于 `2027-01-02T05:47:18Z` |
 | Part 2 隔离方式 | 零插件 `bench-clean` 代理经 `agy_cli` 执行；独立临时 `~/.agy-cortext` 与 `~/.engram`；测试会话自动清理 |
 | 第一波实测模型 | `gemini-4-neon-high`（`Gemini Neon (High)`，`harness_base_tokens = 557`）、`claude-opus-5-5-high`（`Claude Opus 5.5 (High)`，`harness_base_tokens = 1,060`） |
 | 可插拔模板（尚未跑分） | [`models.example.json`](../benchmarks/live-e2e/models.example.json) 中的 `gpt-6.3`（`openai_compat`）与 `astra`（`anthropic`），默认 `enabled: false`，本轮**未运行** |
 
-### 严格区分 4 组基线（拒绝稻草人对比）
+### 严格区分四个基线外加一项消融实验（拒绝稻草人对比）
 
 1. **`no-memory`**：无持久化记忆。Part 1 采用透明且保守的假设 **`--no-memory-reread-tokens=4500`**（每轮重读仓库背景、历史决策与偏好）；Part 2 单独实测同一份人工速查手册体积为 **`manual_rebrief_reference_tokens = 4,460`** 估算 Token。
 2. **`codex-v2`**：复刻 `openai/codex@52baeae2` Memory v2——单层扁平 `30 天` / `64 条`上限 Markdown 规则、无项目过滤、无置顶/引用豁免、无 Engram 冷库，并使用原版 Prompt 模板（`3153 B` / `939 B` / `3128 B`）。同时单独列出 `codex-v2-unbounded-grep`（无 64 条上限的全量扫描）以区分「容量限制」与「项目隔离缺失」。
@@ -139,8 +139,8 @@
 |---|---:|---:|---:|---|
 | `post_tool_use`（256 KiB 负载） | 0.0478 ms (0.1513) | **0.0207 ms (0.0297)** | **`2.31×`** | `LeanHookPayload` + 零 `config.json` 磁盘 I/O |
 | `rollout_head_scan`（64 个文件） | 2.9233 ms (6.5445) | **1.0316 ms (2.4577)** | **`2.83×`** | `1,024 B` 头部截断读（`65,536 B` vs `372,864 B` 全文读） |
-| `ui_search_short_cjk_1000`（4 次查询） | 0.6852 ms (2.0579) | **0.6162 ms (1.5474)** | **`1.11×`** | SQLite 参数化 `LIKE LIMIT 25`（扫 `3` 行 vs 全表 `1,000` 行进内存） |
-| `ui_search_short_cjk_10000`（4 次查询） | 12.8940 ms (17.5085) | **10.3242 ms (22.2255)** | **`1.25×`** | SQLite 参数化 `LIKE LIMIT 25`（扫 `3` 行 vs 全表 `10,000` 行进内存） |
+| `ui_search_short_cjk_1000`（4 次查询） | 0.6852 ms (2.0579) | **0.6162 ms (1.5474)** | **`1.11×`** | SQLite 参数化 `LIKE LIMIT 25`（仅返回 `3` 行 vs 全表 `1,000` 行加载进内存） |
+| `ui_search_short_cjk_10000`（4 次查询） | 12.8940 ms (17.5085) | **10.3242 ms (22.2255)** | **`1.25×`** | SQLite 参数化 `LIKE LIMIT 25`（仅返回 `3` 行 vs 全表 `10,000` 行加载进内存） |
 
 ---
 
@@ -223,6 +223,8 @@ cargo run --release -p memory-bench -- \
 ### Part 2 — 真实多模型端到端套件（可插拔 HTTP 模板）
 
 将 [`benchmarks/live-e2e/models.example.json`](../benchmarks/live-e2e/models.example.json) 复制为 `benchmarks/live-e2e/models.local.json`（已加入 `.gitignore`），按需将 **`gpt-6.3`**、**`astra`** 或任意 OpenAI / Anthropic 兼容端点的 `"enabled"` 改为 `true`，并通过**环境变量名**传递 API Key（切勿将真实密钥写入仓库）：
+
+> **前置依赖：** `--dry-run` 需要本机存在 `engram` 可执行文件（`v3.9.0+`，位于 `PATH`、`ENGRAM_BIN` 或 `%LOCALAPPDATA%\agy-cortext\bin\engram.exe`）；`gemini-4-neon-high`/`claude-opus-5-5-high` 的真实评测需要已登录的 `agy` CLI（而 `gpt-6.3`/`astra` 使用 HTTP API 环境变量）。
 
 **先做零费用 Dry-Run 校验提示词与检索：**
 

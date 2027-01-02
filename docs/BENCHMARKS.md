@@ -18,7 +18,7 @@ Here are direct answers to the four questions every developer asks before instal
 | **1. Does it actually save tokens?** | **Yes — `-51.7%` main-chat flagship tokens** over 100 sessions (`217.5k` vs `450.0k`). Including `min_sessions = 5` background consolidation on lightweight models: **Gateway Scoped Patch all-in is `432.2k` (`-4.0%`, breaks even in `4.6` sessions)**; Native all-in is `461.5k` (`+2.6%`). | Conservative `no-memory` re-read baseline: `4,500` tok/session (aligned with Part 2's measured `4,460`-tok manual runbook). |
 | **2. Can it still find old memories after 1,000 records?** | **`100.0%` Hit@5** (`94.1%` Hit@1, MRR `0.971`), **`100.0%` cold `>30d` Hit@5**, and **`100.0%` short 1–2 char CJK Hit@5**. | vs `codex-v2` flat 30d/64cap: `73.5%` Hit@5, `0.0%` cold `>30d`, `83.3%` short CJK. vs `engram-trigram-raw` (no `LIKE` fallback): `0.0%` short CJK. |
 | **3. Does it leak memories across different projects?** | **`0.0%` cross-project leakage** and **`0.0%` prompt foreign exposure** in both Part 1 (`8` isolation queries) and Part 2 live E2E (`Gemini Neon (High)` & `Claude Opus 5.5 (High)`). | vs `codex-v2`: **`100.0%` prompt foreign exposure** on both models (`100.0%` response leakage on `Claude Opus 5.5 (High)`). |
-| **4. How does it compare to upstream `agy-memory v0.2.0`?** | **Tied `100.0%` recall**, with faster hot paths and full Windows/security parity: **`2.31×`** faster `PostToolUse`, **`2.83×`** faster rollout head-scan, **`1.11×` / `1.25×`** faster short-CJK UI search (1k / 10k rows, scanning `3` rows vs `1,000`/`10,000` in RAM). | Plus 6-arch Windows native releases, pure-Rust `ureq 3` SSRF-hardened HTTP, read-only `doctor`, and periodic sync. |
+| **4. How does it compare to upstream `agy-memory v0.2.0`?** | **Tied `100.0%` recall**, with faster hot paths and full Windows/security parity: **`2.31×`** faster `PostToolUse`, **`2.83×`** faster rollout head-scan, **`1.11×` / `1.25×`** faster short-CJK UI search (1k / 10k rows, returning/materializing `3` rows vs loading all `1,000`/`10,000` rows into RAM). | Plus 6-arch Windows native releases, pure-Rust `ureq 3` SSRF-hardened HTTP, read-only `doctor`, and periodic sync. |
 
 **Live Flagship Multi-Model E2E Snapshot (24 bilingual tasks × 3 conditions each):**
 - **`Gemini Neon (High)` (`gemini-4-neon-high`):** Accuracy **`16.7%` → `100.0%`** (`24/24`, vs `62.5%` on `codex-v2`), **`-41.7%`** fewer context tokens than `codex-v2` (`2,040` vs `3,498`), **`0.0%`** foreign exposure & leakage.
@@ -42,18 +42,18 @@ Here are direct answers to the four questions every developer asks before instal
 | Rust Toolchain | `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` |
 | Local Engram Binary | `engram 3.10.0` (compatible with Engram `v3.9.0+`) |
 | Part 1 Corpus (`builtin.json` `v3`) | `1,000` records, `reference_now = 2026-12-24T00:00:00Z`, `46` queries (`34` positive, `13` with stale versions, `12` negative; `25` EN / `21` ZH), generated `2027-01-02T05:04:29Z` |
-| Part 2 Corpus (`live-e2e-report.json` `v1`) | `120` structured dual-project records (`cloud-orders` + `edge-vision` + global) + `880` filler = `1,000` Engram rows; `24` bilingual questions (`6` categories × `4`), generated `2027-01-02T05:28:34Z` |
+| Part 2 Corpus (`live-e2e-report.json` `v1`) | `120` structured dual-project records (`cloud-orders` + `edge-vision` + global) + `880` filler = `1,000` Engram rows; `24` bilingual questions (`6` categories × `4`), generated `2027-01-02T05:47:18Z` |
 | Part 2 Isolation | Zero-plugin `bench-clean` agent via `agy_cli`; isolated temp `~/.agy-cortext` & `~/.engram`; conversations auto-cleaned |
 | Verified Live Models (Wave 1) | `gemini-4-neon-high` (`Gemini Neon (High)`, `harness_base_tokens = 557`), `claude-opus-5-5-high` (`Claude Opus 5.5 (High)`, `harness_base_tokens = 1,060`) |
 | Pluggable Templates (Not Yet Run) | `gpt-6.3` (`openai_compat`) and `astra` (`anthropic`) in [`models.example.json`](../benchmarks/live-e2e/models.example.json) (`enabled: false`, NOT executed in Wave 1) |
 
 ### Exact Baseline Separation (No Straw-Man Comparisons)
 
-We intentionally keep all four baselines distinct instead of blending them together:
+We intentionally keep all four baselines plus one ablation distinct instead of blending them together:
 
 1. **`no-memory`**: Zero persistent memory. Part 1 assumes **`--no-memory-reread-tokens=4500`** per session as a transparent conservative baseline (re-reading repo context, past fixes, and preferences). For reference, Part 2 independently measured the realistic fixture runbook at **`manual_rebrief_reference_tokens = 4,460`** estimated tokens.
 2. **`codex-v2`**: Replicates `openai/codex@52baeae2` Memory v2 — flat single-layer `30d` / `64`-slot Markdown rules, no project filter, no pin/citation exemption, no Engram cold archive, and v2 prompt templates (`3153 B` / `939 B` / `3128 B`). We also report `codex-v2-unbounded-grep` (scanning all 1,000 Markdown entries without the 64-slot cap) to show what changes solely from capacity vs scoping.
-3. **`agy-memory-v0.2`**: Replicates upstream `sunstrikes/agy-memory@5e9dc64`. Because it shares the same dual-layer + Engram core, **its recall is faithfully tied with `agy-cortext` (`100.0%` Hit@5, `100.0%` short-CJK Hit@5)** — we never claim upstream `agy-memory v0.2.0` has `0%` short-CJK recall. Its measured difference is hot-path latency, RAM rows scanned (`load_all_observations` full-table scan vs SQLite parameterized `LIKE`), 6-arch Windows support, HTTP/SSRF hardening, `doctor`, and periodic sync.
+3. **`agy-memory-v0.2`**: Replicates upstream `sunstrikes/agy-memory@5e9dc64`. Because it shares the same dual-layer + Engram core, **its recall is faithfully tied with `agy-cortext` (`100.0%` Hit@5, `100.0%` short-CJK Hit@5)** — we never claim upstream `agy-memory v0.2.0` has `0%` short-CJK recall. Its measured difference is hot-path latency, rows materialized in RAM (`load_all_observations` loading all rows into RAM vs SQLite parameterized `LIKE` returning only matching rows), 6-arch Windows support, HTTP/SSRF hardening, `doctor`, and periodic sync.
 4. **`agy-cortext` (`v0.3.0`)**: Slim dual-layer (no `raw_memories.md`), `CitedSelectionPolicy` (`90d` cited / `30d` uncited project, `365d` cited / `180d` uncited global, `cap = 64`/scope), pin exemption, isolated `Ctx::for_home` `SessionStart`, zero-config-I/O `PostToolUse`, Gateway Scoped Patch Phase 2, and scoped Engram FTS5/MCP with `<3`-char SQLite `LIKE` fallback.
 5. **`engram-trigram-raw` (ablation only)**: Isolates raw SQLite FTS5 trigram tokenization *without* the `<3`-char `LIKE` fallback (`0.0%` short-CJK Hit@5 vs `100.0%` with the fallback).
 
@@ -141,8 +141,8 @@ We intentionally keep all four baselines distinct instead of blending them toget
 |---|---:|---:|---:|---|
 | `post_tool_use` (256 KiB payload) | 0.0478 ms (0.1513) | **0.0207 ms (0.0297)** | **`2.31×`** | `LeanHookPayload` + zero `config.json` disk I/O |
 | `rollout_head_scan` (64 files) | 2.9233 ms (6.5445) | **1.0316 ms (2.4577)** | **`2.83×`** | `1,024 B` head cap (`65,536 B` vs `372,864 B` full read) |
-| `ui_search_short_cjk_1000` (4 queries) | 0.6852 ms (2.0579) | **0.6162 ms (1.5474)** | **`1.11×`** | SQLite parameterized `LIKE LIMIT 25` (`3` rows vs `1,000` in RAM) |
-| `ui_search_short_cjk_10000` (4 queries) | 12.8940 ms (17.5085) | **10.3242 ms (22.2255)** | **`1.25×`** | SQLite parameterized `LIKE LIMIT 25` (`3` rows vs `10,000` in RAM) |
+| `ui_search_short_cjk_1000` (4 queries) | 0.6852 ms (2.0579) | **0.6162 ms (1.5474)** | **`1.11×`** | SQLite parameterized `LIKE LIMIT 25` (returning `3` rows vs loading all `1,000` rows into RAM) |
+| `ui_search_short_cjk_10000` (4 queries) | 12.8940 ms (17.5085) | **10.3242 ms (22.2255)** | **`1.25×`** | SQLite parameterized `LIKE LIMIT 25` (returning `3` rows vs loading all `10,000` rows into RAM) |
 
 ---
 
@@ -225,6 +225,8 @@ cargo run --release -p memory-bench -- \
 ### Part 2 — Live Multi-Model E2E Suite (Pluggable HTTP Templates)
 
 Copy [`benchmarks/live-e2e/models.example.json`](../benchmarks/live-e2e/models.example.json) to `benchmarks/live-e2e/models.local.json` (git-ignored), flip `"enabled": true` for **`gpt-6.3`**, **`astra`**, or any OpenAI-/Anthropic-compatible endpoint, and supply API keys **only via environment variables** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc. — never commit raw keys):
+
+> **Prerequisites:** `--dry-run` requires a local `engram` binary (`v3.9.0+` in `PATH`, `ENGRAM_BIN`, or `%LOCALAPPDATA%\agy-cortext\bin\engram.exe`); live runs for `gemini-4-neon-high`/`claude-opus-5-5-high` require an authenticated `agy` CLI (while `gpt-6.3`/`astra` use HTTP API env vars).
 
 **Dry-run first (zero LLM cost, validates retrieval & prompts):**
 

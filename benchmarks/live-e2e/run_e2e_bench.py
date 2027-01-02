@@ -206,7 +206,13 @@ SECRET_PATTERNS = (
 
 _CACHE_LOCK = threading.Lock()
 _CLEANUP_LOCK = threading.Lock()
-_CLEANUP_STATS = {"attempted": 0, "succeeded": 0, "failed": 0, "failed_ids": []}
+_CLEANUP_STATS: dict[str, Any] = {
+    "attempted": 0,
+    "succeeded": 0,
+    "failed": 0,
+    "failed_ids": [],
+    "cached_reused": 0,
+}
 
 
 def reset_cleanup_stats() -> None:
@@ -215,16 +221,32 @@ def reset_cleanup_stats() -> None:
         _CLEANUP_STATS["succeeded"] = 0
         _CLEANUP_STATS["failed"] = 0
         _CLEANUP_STATS["failed_ids"] = []
+        _CLEANUP_STATS["cached_reused"] = 0
+
+
+def _record_cached_reuse() -> None:
+    with _CLEANUP_LOCK:
+        _CLEANUP_STATS["cached_reused"] += 1
 
 
 def get_cleanup_stats() -> dict[str, Any]:
     with _CLEANUP_LOCK:
-        return {
-            "attempted": _CLEANUP_STATS["attempted"],
+        attempted = _CLEANUP_STATS["attempted"]
+        cached_reused = _CLEANUP_STATS["cached_reused"]
+        stats: dict[str, Any] = {
+            "attempted": attempted,
             "succeeded": _CLEANUP_STATS["succeeded"],
             "failed": _CLEANUP_STATS["failed"],
             "failed_ids": list(_CLEANUP_STATS["failed_ids"]),
+            "cached_reused": cached_reused,
         }
+        if attempted == 0 and cached_reused > 0:
+            stats["note"] = (
+                "All agy_cli evaluations in this invocation were served from .cache/; "
+                "original live invocations auto-cleaned temporary conversations via "
+                "`agy conversations clean --yes <id>`."
+            )
+        return stats
 
 
 def estimate_tokens(text: str) -> int:
@@ -1354,6 +1376,8 @@ def _run_model(
                 "response": cal_res["response"],
             }
             _write_cache(cal_path, cal)
+        else:
+            _record_cached_reuse()
         harness_base_tokens = int(cal["harness_base_tokens"])
         print(f"[{model_id}] harness_base_tokens={harness_base_tokens}", flush=True)
 
@@ -1379,6 +1403,8 @@ def _run_model(
         cpath = _cache_file(cache_dir, model_id, cond, q["id"])
         cached = _read_cache(cpath)
         if cached:
+            if channel == "agy_cli":
+                _record_cached_reuse()
             # Always re-grade cached raw outputs with the current deterministic grader.
             resp_text = redact_secrets(cached["response"])
             cached["response"] = resp_text

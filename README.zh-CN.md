@@ -31,8 +31,8 @@
 |---|---|---|
 | **Token 节省** | **主对话旗舰模型 `-51.7%`**（100 轮 `217.5k` vs `450.0k`） | 若连同每 `5` 轮一次的后台轻量整理一并计入：**Gateway Scoped Patch 全口径 `432.2k`（`-4.0%`，`4.6` 轮回本）**；原生模式全口径 `461.5k`（`+2.6%`）。保守假设无记忆每轮重读 `4,500` tok（Part 2 实测人工速查手册 `4,460` tok）。 |
 | **1,000 次对话找回率** | **`100.0%` Hit@5**（冷记忆 `>30d` `100.0%`、1–2 字短中文 `100.0%`） | 对比 `codex-v2`（30 天 / 64 条上限）：Hit@5 `73.5%`、冷记忆 `0.0%`、短中文 `83.3%`；对比无 `LIKE` 回退的纯 FTS5 trigram：短中文 `0.0%`。 |
-| **跨项目隔离防串台** | **`0.0%` 泄漏与 `0.0%` Prompt 外部暴露** | 对比 `codex-v2`：两大旗舰模型上 Prompt 外部暴露率均为 `100.0%`（`Claude Opus 5.5 (High)` 直接将外部参数泄入回答，泄漏率 **`100.0%`**）。 |
-| **对比原版 `agy-memory v0.2.0`** | **召回准确率持平（`100.0%`）**，热路径更快：**`2.31×`** `PostToolUse`、**`2.83×`** 头部扫描、**`1.11×` / `1.25×`** 短中文 UI 搜索（1k / 10k 行） | 用 SQLite 参数化 `LIKE LIMIT 25`（仅扫 `3` 行）替代 `load_all_observations` 全表加载内存，并补齐 6 架构 Windows 原生支持、`ureq 3` SSRF 防护、`doctor` 体检与定时同步。 |
+| **跨项目隔离防串台** | **`0.0%` 泄漏与 `0.0%` Prompt 外部暴露** | 对比 `codex-v2`：两大旗舰模型上 Prompt 外部暴露率均为 `100.0%`（Gemini Neon 回答泄漏率 `0.0%`；Claude Opus 5.5 原样复述外部配置，泄漏率 **`100.0%`**）。 |
+| **对比原版 `agy-memory v0.2.0`** | **召回准确率持平（`100.0%`）**，热路径更快：**`2.31×`** `PostToolUse`、**`2.83×`** 头部扫描、**`1.11×` / `1.25×`** 短中文 UI 搜索（1k / 10k 行） | 用 SQLite 参数化 `LIKE LIMIT 25`（仅返回 `3` 行，避免全表加载进内存）替代 `load_all_observations`，并补齐 6 架构 Windows 原生支持、`ureq 3` SSRF 防护、`doctor` 体检与定时同步。 |
 
 > **真实旗舰模型端到端实测（24 道中英双语题 × 3 组对照，零插件 `bench-clean` 隔离代理）：**
 > - **`Gemini Neon (High)`（`gemini-4-neon-high`）：** **`16.7%` → `100.0%`**（`24/24`，高于 `codex-v2` 的 `62.5%`），上下文 Token 比 `codex-v2` 少 **`-41.7%`**（`2,040` vs `3,498`），暴露与泄漏均为 **`0.0%`**。
@@ -145,7 +145,7 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ## 兼容性与常见问题
 
 **Q：和 `agy-dart` 冲突吗？**  
-**完全不冲突，而且高度互补。** `agy-cortext` 负责**跨会话持久化记忆**（双层手册 + Engram 召回），`agy-dart` 负责**会话内的批量检索、编辑与上下文过滤**。两者拥有完全独立的 MCP 服务名（`agy-cortext-ui` / `cortext-engram` vs `agy-dart_*`）、独立数据目录，以及**互不重叠的 `PreToolUse` 钩子匹配规则**（`call_mcp_tool|mcp_.*|engram.*|mem_.*|memory_(list|read|search)` vs `run_command|read_file|view_file`）。`agy-cortext` 的 `PostToolUse` 钩子甚至原生支持追踪 `agy-dart` 的 `fast_read_slices` 与 `fast_batch_search` 记忆召回热度。
+**完全不冲突，而且高度互补。** `agy-cortext` 负责**跨会话持久化记忆**（双层手册 + Engram 召回），`agy-dart` 负责**会话内的批量检索、编辑与上下文过滤**。两者拥有完全独立的 MCP 服务名（`agy-cortext-ui` / `cortext-engram` vs `agy-dart_*`）、独立数据目录，以及**互不重叠的 `PreToolUse` 钩子匹配规则**（`call_mcp_tool|mcp_.*|engram.*|mem_.*|memory_(list|read|search)` vs `run_command|read_file|view_file`）。`agy-cortext` 的 `PostToolUse` 钩子甚至原生支持在通过 `call_mcp_tool` 调用时追踪 `agy-dart` 的 `fast_read_slices` 与 `fast_batch_search` 记忆召回热度。
 
 **Q：可以和原版 `agy-memory` 同时开着吗？**  
 **请不要同时启用。** 虽然 `agy-cortext` 的手册目录（`~/.agy-cortext/`）与环境变量前缀（`AGY_CORTEXT_*`）完全独立，但两者默认共享 `~/.engram/engram.db` 以便直接检索既有实时记忆。启用 `agy-cortext` 前请先禁用或卸载原版 `agy-memory`；如需彻底隔离数据库，可设置 `ENGRAM_DATA_DIR`。

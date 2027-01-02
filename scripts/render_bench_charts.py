@@ -330,6 +330,7 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
         ("cortext_gateway_all_in_tokens", C_TRIGRAM, C_VIOLET_TEXT),
     ]
 
+    deferred_overlays: list[str] = []
     for g_idx, r in enumerate(rows):
         gx = plot_x + g_idx * group_w
         start_x = gx + (group_w - total_bars_w) / 2.0
@@ -352,18 +353,22 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
                 f'font-size="9" font-weight="600" fill="{lbl_color}">'
                 f"{esc(fmt_tokens_bar(val))}</text>"
             )
-            # Highlight savings pill above agy-cortext main-chat bar at the largest horizon.
+            # Defer highlight pill above agy-cortext main-chat bar so bars never paint over it.
             if is_last and key == "cortext_main_tokens":
-                pill_w, pill_h = 54.0, 18.0
+                pill_w, pill_h = 48.0, 18.0
                 pill_x = bcx - pill_w / 2.0
+                if s_idx + 1 < len(series):
+                    next_bar_x = start_x + (s_idx + 1) * (bar_w + bar_gap)
+                    pill_x = min(pill_x, next_bar_x - pill_w - 3.0)
+                pill_cx = pill_x + pill_w / 2.0
                 pill_y = by - 39.0
-                lines.append(
-                    f'    <rect x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" '
+                deferred_overlays.append(
+                    f'    <rect class="highlight-pill" x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" '
                     f'height="{pill_h:.1f}" rx="9" fill="#052E16" stroke="{C_CORTEXT}" stroke-width="1"/>'
                 )
-                lines.append(
-                    f'    <text x="{bcx:.1f}" y="{pill_y + 12.5:.1f}" text-anchor="middle" '
-                    f'font-size="9.5" font-weight="700" fill="{C_OK_TEXT}">'
+                deferred_overlays.append(
+                    f'    <text x="{pill_cx:.1f}" y="{pill_y + 12.2:.1f}" text-anchor="middle" '
+                    f'font-size="9" font-weight="700" fill="{C_OK_TEXT}">'
                     f"{esc(fmt_signed_pct(main_delta))}</text>"
                 )
 
@@ -378,6 +383,8 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
             f'    <text x="{gcx:.1f}" y="{base_y + 34}" text-anchor="middle" '
             f'font-size="9.5" fill="{C_DIM}">{esc(cyc_label)}</text>'
         )
+
+    lines += deferred_overlays
 
     # Bottom callout pills (exact integer accounting)
     pills = [
@@ -612,7 +619,7 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
             "Short-CJK UI Search (10k)",
             f"{float(ui_cur['speedup_vs_baseline']):.2f}× faster",
             f"{fmt_ms(float(ui_cur['latency']['p50_ms']))} vs {fmt_ms(float(ui_base['latency']['p50_ms']))} ms p50",
-            f"{fmt_int(ui_cur['rows_scanned'])} vs {fmt_int(ui_base['rows_scanned'])} rows scanned",
+            f"{fmt_int(ui_cur['rows_scanned'])} rows returned vs {fmt_int(ui_base['rows_scanned'])} in RAM",
         ),
         (
             C_TRIGRAM,

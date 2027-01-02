@@ -389,6 +389,29 @@ class TestLiveE2EBench(unittest.TestCase):
         self.assertNotIn("conditions", merged["live_e2e"]["models"][0])
         self.assertEqual(merged["featured_comparisons"], [])
 
+    def test_7_cleanup_stats_cached_reused(self) -> None:
+        bench.reset_cleanup_stats()
+        stats_empty = bench.get_cleanup_stats()
+        self.assertEqual(stats_empty["cached_reused"], 0)
+        self.assertNotIn("note", stats_empty)
+
+        bench._record_cached_reuse()
+        bench._record_cached_reuse()
+        stats_cached = bench.get_cleanup_stats()
+        self.assertEqual(stats_cached["attempted"], 0)
+        self.assertEqual(stats_cached["cached_reused"], 2)
+        self.assertIn("note", stats_cached)
+        self.assertIn(".cache/", stats_cached["note"])
+        self.assertIn("agy conversations clean --yes <id>", stats_cached["note"])
+
+        with bench._CLEANUP_LOCK:
+            bench._CLEANUP_STATS["attempted"] = 1
+        stats_live = bench.get_cleanup_stats()
+        self.assertEqual(stats_live["attempted"], 1)
+        self.assertEqual(stats_live["cached_reused"], 2)
+        self.assertNotIn("note", stats_live)
+        bench.reset_cleanup_stats()
+
 
 if __name__ == "__main__":
     unittest.main()
