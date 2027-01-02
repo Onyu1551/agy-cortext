@@ -414,6 +414,10 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
         );
         let _ = writeln!(
             out,
+            "Note: `break_even_no_mem` compares one consolidation batch against per-session savings vs `no_memory_reread_tokens` — at `min_sessions = 5`, values `< 5` break even in steady state (net saving vs `no-memory`), whereas values `> 5` trade slightly more cheap background tokens to reduce flagship main-chat tokens. `amort_vs_codex` compares full per-session main tokens (`session_start_tok + q_tok_p50`) and prints `n/a` when `agy-cortext` main tokens >= `codex-v2`.\n"
+        );
+        let _ = writeln!(
+            out,
             "| sessions | cycles | no_memory | codex_v2_main | codex_v2_all_in | cortext_main | cortext_gw_all_in | cortext_native_all_in |"
         );
         let _ = writeln!(

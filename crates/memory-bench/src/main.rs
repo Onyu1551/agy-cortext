@@ -308,6 +308,7 @@ mod tests {
             rank: Some(1),
             contaminated_top5: false,
             returned_any: true,
+            leaked_cross_project: false,
             reply_tokens: 40,
             latency_ms: 0.5,
         }];

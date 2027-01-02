@@ -139,6 +139,8 @@ pub struct QueryEval {
     pub rank: Option<usize>,
     pub contaminated_top5: bool,
     pub returned_any: bool,
+    #[serde(default)]
+    pub leaked_cross_project: bool,
     pub reply_tokens: usize,
     pub latency_ms: f64,
 }
@@ -235,11 +237,14 @@ pub fn aggregate_recall(
     let lats: Vec<f64> = evals.iter().map(|e| e.latency_ms).collect();
     let by_category = group_breakdowns(evals, |e| e.category.as_str());
     let by_language = group_breakdowns(evals, |e| e.language.as_str());
-    let cross_project_leakage = by_category
+    let iso_evals: Vec<&QueryEval> = evals
         .iter()
-        .find(|c| c.category == "cross_project_isolation")
-        .and_then(|c| c.abstention_acc)
-        .map(|a| 1.0 - a);
+        .filter(|e| e.category == "cross_project_isolation")
+        .collect();
+    let cross_project_leakage = opt_ratio(
+        iso_evals.iter().filter(|e| e.leaked_cross_project).count(),
+        iso_evals.len(),
+    );
     let short_cjk_hit_at_5 = by_category
         .iter()
         .find(|c| c.category == "short_cjk" && c.queries_positive > 0)
@@ -391,6 +396,7 @@ mod tests {
                 rank: Some(1),
                 contaminated_top5: false,
                 returned_any: true,
+                leaked_cross_project: false,
                 reply_tokens: 120,
                 latency_ms: 1.0,
             },
@@ -402,6 +408,7 @@ mod tests {
                 rank: Some(2),
                 contaminated_top5: true,
                 returned_any: true,
+                leaked_cross_project: false,
                 reply_tokens: 200,
                 latency_ms: 3.0,
             },
@@ -413,6 +420,7 @@ mod tests {
                 rank: None,
                 contaminated_top5: false,
                 returned_any: false,
+                leaked_cross_project: false,
                 reply_tokens: 10,
                 latency_ms: 0.5,
             },
@@ -451,6 +459,7 @@ mod tests {
                 rank: None,
                 contaminated_top5: false,
                 returned_any: true,
+                leaked_cross_project: true,
                 reply_tokens: 50,
                 latency_ms: 1.0,
             },
@@ -461,7 +470,8 @@ mod tests {
                 has_stale_candidates: false,
                 rank: None,
                 contaminated_top5: false,
-                returned_any: false,
+                returned_any: true,
+                leaked_cross_project: false,
                 reply_tokens: 0,
                 latency_ms: 0.8,
             },
@@ -473,6 +483,7 @@ mod tests {
                 rank: Some(1),
                 contaminated_top5: false,
                 returned_any: true,
+                leaked_cross_project: false,
                 reply_tokens: 40,
                 latency_ms: 1.2,
             },
@@ -484,13 +495,17 @@ mod tests {
                 rank: Some(2),
                 contaminated_top5: false,
                 returned_any: true,
+                leaked_cross_project: false,
                 reply_tokens: 60,
                 latency_ms: 1.1,
             },
         ];
 
         let m = aggregate_recall("agy-cortext", "engram-fts5-direct", 1000, &evals);
+        // 1 true foreign-project leak + 1 same-project false positive:
+        // leakage = 1/2 (0.5), strict empty-result abstention = 0/2 (0.0).
         assert_eq!(m.cross_project_leakage, Some(0.5));
+        assert_eq!(m.abstention_acc, Some(0.0));
         assert_eq!(m.short_cjk_hit_at_5, Some(1.0));
         assert_eq!(m.cold_archived_hit_at_5, Some(1.0));
 
@@ -502,6 +517,7 @@ mod tests {
             rank: Some(1),
             contaminated_top5: false,
             returned_any: true,
+            leaked_cross_project: false,
             reply_tokens: 30,
             latency_ms: 0.5,
         }];

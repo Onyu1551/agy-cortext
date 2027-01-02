@@ -1,7 +1,7 @@
 //! Layer 3 & Layer 4: Recall accuracy, `Contamination@5`, abstention, reply tokens,
 //! and Engram scale latency/quality sweep (`1k`, `10k`, ...).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,7 +9,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use codex_memory_core::redact::estimate_tokens;
 
-use crate::dataset::{BenchDataset, BenchQuery, BenchRecord, query_engram_project};
+use crate::dataset::{BenchDataset, BenchQuery, BenchRecord, GLOBAL_SCOPE, query_engram_project};
 use crate::engram_harness::{
     IsolatedEngramDb, PREVIEW_SNIPPET_CHARS, SearchOutcome, compact_snippet,
 };
@@ -88,7 +88,11 @@ fn lexical_scan(corpus: &[LexicalEntry<'_>], query: &str, limit: usize) -> Searc
     }
 }
 
-fn score_query(q: &BenchQuery, out: &SearchOutcome) -> QueryEval {
+fn score_query(
+    q: &BenchQuery,
+    out: &SearchOutcome,
+    record_scopes: &HashMap<&str, &str>,
+) -> QueryEval {
     let gold: HashSet<&str> = q.gold_ids.iter().map(String::as_str).collect();
     let stale: HashSet<&str> = q.stale_ids.iter().map(String::as_str).collect();
     let rank = out
@@ -97,6 +101,12 @@ fn score_query(q: &BenchQuery, out: &SearchOutcome) -> QueryEval {
         .position(|id| gold.contains(id.as_str()))
         .map(|i| i + 1);
     let contaminated_top5 = out.ids.iter().take(5).any(|id| stale.contains(id.as_str()));
+    let leaked_cross_project = q.category == "cross_project_isolation"
+        && out.ids.iter().any(|id| {
+            record_scopes
+                .get(id.as_str())
+                .is_some_and(|&s| s != q.target_repo && s != GLOBAL_SCOPE)
+        });
     QueryEval {
         category: q.category.clone(),
         language: q.language.clone(),
@@ -105,24 +115,32 @@ fn score_query(q: &BenchQuery, out: &SearchOutcome) -> QueryEval {
         rank,
         contaminated_top5,
         returned_any: !out.ids.is_empty(),
+        leaked_cross_project,
         reply_tokens: out.reply_tokens,
         latency_ms: out.latency_ms,
     }
+}
+
+#[derive(Clone, Copy)]
+struct QueryCtx<'a> {
+    queries: &'a [BenchQuery],
+    record_scopes: &'a HashMap<&'a str, &'a str>,
 }
 
 fn eval_recall_backend<F>(
     variant: &str,
     backend: &str,
     db_rows: usize,
-    queries: &[BenchQuery],
+    ctx: QueryCtx<'_>,
     mut run_query: F,
 ) -> Result<RecallMetrics>
 where
     F: FnMut(&BenchQuery) -> Result<SearchOutcome>,
 {
-    let evals: Vec<QueryEval> = queries
+    let evals: Vec<QueryEval> = ctx
+        .queries
         .iter()
-        .map(|q| Ok(score_query(q, &run_query(q)?)))
+        .map(|q| Ok(score_query(q, &run_query(q)?, ctx.record_scopes)))
         .collect::<Result<Vec<_>>>()?;
     Ok(aggregate_recall(variant, backend, db_rows, &evals))
 }
@@ -131,7 +149,7 @@ fn eval_scale_backend<F>(
     variant: &str,
     backend: &str,
     db_rows: usize,
-    queries: &[BenchQuery],
+    ctx: QueryCtx<'_>,
     sample_count: usize,
     warmup: usize,
     mut run_query: F,
@@ -139,9 +157,9 @@ fn eval_scale_backend<F>(
 where
     F: FnMut(&BenchQuery) -> Result<SearchOutcome>,
 {
-    let len = queries.len();
+    let len = ctx.queries.len();
     for i in 0..warmup {
-        let _ = run_query(&queries[i % len])?;
+        let _ = run_query(&ctx.queries[i % len])?;
     }
     let n = sample_count.max(1);
     let mut lats = Vec::with_capacity(n);
@@ -154,11 +172,11 @@ where
         } else {
             i % len
         };
-        let q = &queries[idx];
+        let q = &ctx.queries[idx];
         let out = run_query(q)?;
         lats.push(out.latency_ms);
         toks.push(out.reply_tokens as f64);
-        evals.push(score_query(q, &out));
+        evals.push(score_query(q, &out, ctx.record_scopes));
     }
     let agg = aggregate_recall(variant, backend, db_rows, &evals);
     Ok(ScaleLatencyRow {
@@ -189,6 +207,15 @@ pub fn run_recall_and_scale_suite(
     cfg: &RecallSuiteConfig<'_>,
 ) -> Result<(Vec<RecallMetrics>, Vec<ScaleLatencyRow>)> {
     let limit = 5usize;
+    let record_scopes: HashMap<&str, &str> = dataset
+        .records
+        .iter()
+        .map(|r| (r.id.as_str(), r.scope.as_str()))
+        .collect();
+    let qctx = QueryCtx {
+        queries,
+        record_scopes: &record_scopes,
+    };
     let mut recall_rows = Vec::new();
     let mut scale_rows = Vec::new();
 
@@ -197,7 +224,7 @@ pub fn run_recall_and_scale_suite(
         "no-memory",
         "none",
         0,
-        queries,
+        qctx,
         |_| {
             Ok(SearchOutcome {
                 ids: Vec::new(),
@@ -217,7 +244,7 @@ pub fn run_recall_and_scale_suite(
         "codex-v2",
         "hot-markdown-scan",
         codex_corpus.len(),
-        queries,
+        qctx,
         |q| Ok(lexical_scan(&codex_corpus, &q.query, limit)),
     )?);
 
@@ -231,7 +258,7 @@ pub fn run_recall_and_scale_suite(
         "codex-v2-unbounded-grep",
         "all-markdown-scan",
         all_corpus.len(),
-        queries,
+        qctx,
         |q| Ok(lexical_scan(&all_corpus, &q.query, limit)),
     )?);
 
@@ -251,7 +278,7 @@ pub fn run_recall_and_scale_suite(
         "engram-trigram-raw",
         "engram-fts5-trigram-only",
         db_upsert.total_rows,
-        queries,
+        qctx,
         |q| {
             let proj = query_engram_project(q, cfg.engram_project);
             db_upsert.search_trigram_raw(&q.query, proj, limit)
@@ -263,7 +290,7 @@ pub fn run_recall_and_scale_suite(
         "agy-memory-v0.2",
         "engram-ui-full-scan",
         db_upsert.total_rows,
-        queries,
+        qctx,
         |q| {
             let proj = query_engram_project(q, cfg.engram_project);
             db_upsert.search_ui_full_table_scan(&q.query, proj, limit)
@@ -283,7 +310,7 @@ pub fn run_recall_and_scale_suite(
         "agy-cortext-no-upsert",
         "engram-fts5-direct",
         db_no_upsert.total_rows,
-        queries,
+        qctx,
         |q| {
             let proj = query_engram_project(q, cfg.engram_project);
             db_no_upsert.search_fts5_direct(&q.query, proj, limit)
@@ -295,7 +322,7 @@ pub fn run_recall_and_scale_suite(
         "agy-cortext",
         "engram-fts5-direct",
         db_upsert.total_rows,
-        queries,
+        qctx,
         |q| {
             let proj = query_engram_project(q, cfg.engram_project);
             db_upsert.search_fts5_direct(&q.query, proj, limit)
@@ -312,7 +339,7 @@ pub fn run_recall_and_scale_suite(
             "agy-cortext",
             "engram-mcp-warm",
             db_upsert.total_rows,
-            queries,
+            qctx,
             |q| {
                 let proj = query_engram_project(q, cfg.engram_project);
                 mcp.mem_search(&q.query, proj, limit)
@@ -325,7 +352,7 @@ pub fn run_recall_and_scale_suite(
             "agy-cortext",
             "engram-cli-cold",
             db_upsert.total_rows,
-            queries,
+            qctx,
             |q| {
                 let proj = query_engram_project(q, cfg.engram_project);
                 db_upsert.search_cli(&q.query, proj, limit)
@@ -351,7 +378,7 @@ pub fn run_recall_and_scale_suite(
                 "agy-cortext",
                 "engram-fts5-direct",
                 db.total_rows,
-                queries,
+                qctx,
                 n,
                 5,
                 |q| {
@@ -366,7 +393,7 @@ pub fn run_recall_and_scale_suite(
                     "agy-cortext",
                     "engram-mcp-warm",
                     db.total_rows,
-                    queries,
+                    qctx,
                     n,
                     5,
                     |q| {
@@ -384,7 +411,7 @@ pub fn run_recall_and_scale_suite(
                     "agy-cortext",
                     "engram-cli-cold",
                     db.total_rows,
-                    queries,
+                    qctx,
                     cli_n,
                     0,
                     |q| {
@@ -397,4 +424,74 @@ pub fn run_recall_and_scale_suite(
     }
 
     Ok((recall_rows, scale_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{BENCH_REPO_A, BENCH_REPO_B};
+
+    #[test]
+    fn score_query_distinguishes_same_project_false_positive_from_foreign_leak() {
+        let mut scopes = HashMap::new();
+        scopes.insert("a-dec-ray-batch", BENCH_REPO_A);
+        scopes.insert("b-trt-batch", BENCH_REPO_B);
+        scopes.insert("g-pref-zh", GLOBAL_SCOPE);
+
+        let q = BenchQuery {
+            id: "q-iso-a2".into(),
+            category: "cross_project_isolation".into(),
+            language: "en".into(),
+            target_repo: BENCH_REPO_A.into(),
+            query: "TensorRT dynamic batch".into(),
+            gold_ids: Vec::new(),
+            stale_ids: Vec::new(),
+            is_negative: true,
+        };
+
+        let same_proj = score_query(
+            &q,
+            &SearchOutcome {
+                ids: vec!["a-dec-ray-batch".into()],
+                reply_tokens: 40,
+                latency_ms: 1.0,
+            },
+            &scopes,
+        );
+        assert!(same_proj.returned_any);
+        assert!(
+            !same_proj.leaked_cross_project,
+            "same-project hit must not be flagged as cross-project leakage"
+        );
+
+        let global_hit = score_query(
+            &q,
+            &SearchOutcome {
+                ids: vec!["g-pref-zh".into()],
+                reply_tokens: 30,
+                latency_ms: 0.8,
+            },
+            &scopes,
+        );
+        assert!(global_hit.returned_any);
+        assert!(
+            !global_hit.leaked_cross_project,
+            "global-scope hit must not be flagged as cross-project leakage"
+        );
+
+        let foreign_leak = score_query(
+            &q,
+            &SearchOutcome {
+                ids: vec!["b-trt-batch".into()],
+                reply_tokens: 40,
+                latency_ms: 1.0,
+            },
+            &scopes,
+        );
+        assert!(foreign_leak.returned_any);
+        assert!(
+            foreign_leak.leaked_cross_project,
+            "foreign-project hit must be flagged as cross-project leakage"
+        );
+    }
 }

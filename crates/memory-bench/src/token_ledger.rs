@@ -312,6 +312,8 @@ pub fn run_token_ledger_suite(
     let q_codex_p95 = q_codex.map(|r| r.reply_tokens_p95).unwrap_or(0.0);
     let q_agy_p50 = q_agy.map(|r| r.reply_tokens_p50).unwrap_or(0.0);
     let q_agy_p95 = q_agy.map(|r| r.reply_tokens_p95).unwrap_or(0.0);
+    let codex_main_per_session = ss_codex + q_codex_p50.round() as usize;
+    let agy_main_per_session = ss_agy + q_agy_p50.round() as usize;
 
     let ledger = vec![
         TokenLedger {
@@ -355,8 +357,8 @@ pub fn run_token_ledger_suite(
             amortization_sessions_vs_codex: amortization_sessions(
                 consol_agy_native,
                 consol_codex,
-                ss_agy,
-                ss_codex,
+                agy_main_per_session,
+                codex_main_per_session,
             ),
             break_even_sessions_vs_no_memory: break_even_vs_no_memory(
                 consol_agy_native,
@@ -377,8 +379,8 @@ pub fn run_token_ledger_suite(
             amortization_sessions_vs_codex: amortization_sessions(
                 consol_agy_patch,
                 consol_codex,
-                ss_agy,
-                ss_codex,
+                agy_main_per_session,
+                codex_main_per_session,
             ),
             break_even_sessions_vs_no_memory: break_even_vs_no_memory(
                 consol_agy_patch,
@@ -462,5 +464,93 @@ mod tests {
             .find(|t| t.variant == "agy-cortext-gateway-patch")
             .unwrap();
         assert_eq!(tight_gw.break_even_sessions_vs_no_memory, None);
+    }
+
+    #[test]
+    fn amortization_vs_codex_includes_recall_reply_tokens_p50() {
+        let ds = build_default_dataset();
+        let now = reference_now();
+        let ss = run_session_start_suite(&ds, now, 0, 1).unwrap();
+        let ss_codex = ss
+            .metrics
+            .iter()
+            .find(|s| s.variant == "codex-v2")
+            .unwrap()
+            .injected_tokens;
+        let ss_agy = ss
+            .metrics
+            .iter()
+            .find(|s| s.variant == "agy-cortext")
+            .unwrap()
+            .injected_tokens;
+        assert!(
+            ss_agy < ss_codex,
+            "fixture precondition: expected ss_agy ({ss_agy}) < ss_codex ({ss_codex})"
+        );
+
+        // Case 1: MCP reply tokens erase the SessionStart saving => must return None (n/a).
+        let offset_recall = vec![
+            RecallMetrics {
+                variant: "codex-v2".into(),
+                backend: "hot-markdown-scan".into(),
+                reply_tokens_p50: 59.0,
+                ..Default::default()
+            },
+            RecallMetrics {
+                variant: "agy-cortext".into(),
+                backend: "engram-mcp-warm".into(),
+                reply_tokens_p50: (ss_codex - ss_agy + 61) as f64,
+                ..Default::default()
+            },
+        ];
+        let (ledger_off, _) = run_token_ledger_suite(&ds, now, &ss, &offset_recall, 4500);
+        assert_eq!(
+            ledger_off
+                .iter()
+                .find(|t| t.variant == "agy-cortext")
+                .unwrap()
+                .amortization_sessions_vs_codex,
+            None
+        );
+        assert_eq!(
+            ledger_off
+                .iter()
+                .find(|t| t.variant == "agy-cortext-gateway-patch")
+                .unwrap()
+                .amortization_sessions_vs_codex,
+            None
+        );
+
+        // Case 2: Net main-token saving remains positive => uses (ss + q_tok_p50) delta.
+        let saving_recall = vec![
+            RecallMetrics {
+                variant: "codex-v2".into(),
+                backend: "hot-markdown-scan".into(),
+                reply_tokens_p50: 80.0,
+                ..Default::default()
+            },
+            RecallMetrics {
+                variant: "agy-cortext".into(),
+                backend: "engram-mcp-warm".into(),
+                reply_tokens_p50: 40.0,
+                ..Default::default()
+            },
+        ];
+        let (ledger_sav, _) = run_token_ledger_suite(&ds, now, &ss, &saving_recall, 4500);
+        let codex = ledger_sav.iter().find(|t| t.variant == "codex-v2").unwrap();
+        let gw = ledger_sav
+            .iter()
+            .find(|t| t.variant == "agy-cortext-gateway-patch")
+            .unwrap();
+        let expected_saved =
+            (codex.session_start_tokens + 80) as f64 - (gw.session_start_tokens + 40) as f64;
+        let expected =
+            (gw.consolidation_total_tokens - codex.consolidation_total_tokens) as f64
+                / expected_saved;
+        assert!(
+            (gw.amortization_sessions_vs_codex.unwrap() - expected).abs() < 1e-6,
+            "expected amortization {expected}, got {:?}",
+            gw.amortization_sessions_vs_codex
+        );
     }
 }
