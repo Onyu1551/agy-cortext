@@ -5,6 +5,17 @@ All notable changes to `agy-cortext` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2027-01-02
+
+### Security
+- Hardened `agy-cortext doctor` environment diagnostics (`crates/agy-cortext-cli/src/doctor.rs`): unconditionally masks `env_overrides` and `invalid_env_overrides` values to `[REDACTED]` whenever the variable name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, or `CREDENTIAL`, or matches configured `gateway_api_key_env`, while explicitly exempting the meta-setting `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV` (which holds a variable name, still falling back to `redact_text` if a raw secret is accidentally entered).
+- Aligned `gateway/ssrf.rs` with `http_client.rs` always-blocked and loopback rules: `is_blocked_metadata_or_link_local` now reuses `http_client` to block Alibaba Cloud metadata (`100.100.100.200`), full `0.0.0.0/8`, NAT64 / IPv4-compatible / IPv4-mapped blocked IPv6 literals, and reserved/multicast ranges while preserving explicit user-configured loopback and RFC1918/ULA LAN gateways; `is_loopback_url` reuses `http_client::is_loopback_url_host` (covering `localhost.` and `127.0.0.0/8` while excluding NAT64-wrapped loopback from local loopback trust).
+
+### Fixed
+- Fixed Windows case-insensitive environment variable detection in `doctor.rs`: `env_map` keys and lookups are normalized case-insensitively on Windows (`cfg!(windows)`), preventing lowercase or mixed-case `$env:agy_cortext_*` / gateway key env vars from being missed while keeping POSIX case-sensitivity on Unix.
+- Fixed `http_client::resolve_redirect_target` misclassifying relative redirects whose query string, path, or fragment contains `://` (e.g. `Location: /auth?next=https://example.com`) as absolute URLs by verifying no `/`, `?`, or `#` precedes `://`, and added RFC 3986 `#fragment` relative resolution.
+- Fixed `hooks::evaluate_auto_consolidate_for_repo` treating `auto_consolidate.max_hours = 0` as an immediately elapsed `0h` deadline instead of disabling time-based triggers as documented in the Settings UI.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

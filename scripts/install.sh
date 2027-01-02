@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-USER_AGENT="agy-cortext-installer/0.2.0"
+USER_AGENT="agy-cortext-installer/0.2.1"
 FROM_SOURCE=0
 SKIP_ENGRAM=0
 VERSION="latest"

@@ -29,7 +29,7 @@
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.2.0`）：
+或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.2.1`）：
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.2.0`、`--bin-dir ~/.local/bin`）：
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.2.1`、`--bin-dir ~/.local/bin`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.1
 ```
 
 或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
@@ -76,6 +76,12 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 安装完成后，`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+
+## `v0.2.1` 核心改进
+
+- **`doctor` 敏感变量强制脱敏与 Windows 大小写对齐**：对 `env_overrides` 与 `invalid_env_overrides` 中含 `KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`AUTH`/`CREDENTIAL` 或等于 `gateway_api_key_env` 的变量值强制脱敏为 `[REDACTED]`，显式豁免存放变量名的 `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV`；在 Windows 下按大小写无关归一化环境变量查询，消除小写变量漏检。
+- **重定向与网关 SSRF 规则统一**：修复 `resolve_redirect_target` 将含 `://` 查询串的相对重定向（如 `/auth?next=https://example.com`）误判为绝对 URL 的问题；`gateway/ssrf.rs` 复用 `http_client.rs` 始终阻断与回环规则（覆盖 `100.100.100.200`、完整 `0.0.0.0/8`、NAT64/IPv4-compatible IPv6 与 `localhost.`/`127.0.0.2`，同时严格放行用户配置的回环与 RFC1918/ULA 局域网网关）。
+- **修复 `max_hours = 0` 触发语义**：`auto_consolidate.max_hours` 设为 `0` 时正确关闭按时间触发，与设置页说明一致，同时保留按会话条数触发。
 
 ## `v0.2.0` 核心改进
 

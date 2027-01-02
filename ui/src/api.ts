@@ -341,7 +341,7 @@ export class MemoryApiBridge {
     try {
       const initResult = (await this.sendRequest('ui/initialize', {
         appCapabilities: {},
-        appInfo: { name: 'agy-cortext', version: '0.2.0' },
+        appInfo: { name: 'agy-cortext', version: '0.2.1' },
         protocolVersion: PROTOCOL_VERSION,
       })) as { hostContext?: HostContextLike } | undefined;
 

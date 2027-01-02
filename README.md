@@ -29,7 +29,7 @@ Automatically detects `x86_64` (`AMD64`) or `arm64` (`ARM64`), downloads the mat
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.2.0`):
+Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.2.1`):
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ Downloads the latest `agy-cortext` (`linux-x86_64`, `linux-arm64`, `darwin-arm64
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-Pass installer flags (such as `--skip-engram`, `--version v0.2.0`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
+Pass installer flags (such as `--skip-engram`, `--version v0.2.1`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.1
 ```
 
 Or run the local script from a cloned checkout (supports `--from-source`, `--skip-engram`, `--version`, `--bin-dir`):
@@ -76,6 +76,12 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 After installation, `agy plugin list` should show `agy-cortext` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+## What's New in `v0.2.1`
+
+- **`doctor` secret redaction & Windows env parity**: Unconditionally redacts opaque secrets in `env_overrides` / `invalid_env_overrides` by sensitive variable name (`KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`AUTH`/`CREDENTIAL` or configured `gateway_api_key_env`), explicitly exempts `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV`, and normalizes Windows env keys case-insensitively.
+- **Redirect & SSRF alignment**: Fixed `resolve_redirect_target` handling of relative `Location` headers containing `://` in query/path/fragment (e.g. `/auth?next=https://example.com`); unified `gateway/ssrf.rs` with `http_client.rs` to block `100.100.100.200`, `0.0.0.0/8`, and NAT64/IPv4-compatible metadata/loopback bypasses while keeping loopback (`localhost.`, `127.0.0.2`) and RFC1918/ULA LAN gateways working.
+- **Auto-consolidate `max_hours = 0` fix**: Setting `max_hours = 0` now properly disables time-based auto-consolidation triggers while retaining session-count (`min_sessions`) triggers.
 
 ## What's New in `v0.2.0`
 
