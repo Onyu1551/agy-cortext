@@ -486,13 +486,22 @@ pub fn bench_short_cjk_ui_search(
     warmup: usize,
     iters: usize,
 ) -> Result<Vec<HotPathRow>> {
+    bench_short_cjk_ui_search_inner(Some(engram_bin), scales, warmup, iters)
+}
+
+fn bench_short_cjk_ui_search_inner(
+    engram_bin: Option<&Path>,
+    scales: &[usize],
+    warmup: usize,
+    iters: usize,
+) -> Result<Vec<HotPathRow>> {
     ensure!(iters > 0, "iters must be > 0");
     let seed = short_cjk_seed_records();
     let now = reference_now();
     let mut out = Vec::with_capacity(scales.len() * 2);
 
     for &scale in scales {
-        let db = IsolatedEngramDb::build(
+        let db = IsolatedEngramDb::build_with_optional_engram(
             engram_bin,
             &seed,
             now,
@@ -645,39 +654,6 @@ pub fn run_hook_hotpath_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    use crate::engram_harness::resolve_engram_bin;
-
-    fn test_engram_bin() -> PathBuf {
-        let candidate = resolve_engram_bin();
-        if candidate.is_file() || which_in_path(&candidate) {
-            return candidate;
-        }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let fallback = PathBuf::from(local_app_data)
-                .join("agy-cortext")
-                .join("bin")
-                .join("engram.exe");
-            if fallback.is_file() {
-                return fallback;
-            }
-        }
-        candidate
-    }
-
-    fn which_in_path(bin: &Path) -> bool {
-        if bin.components().count() > 1 {
-            return bin.is_file();
-        }
-        let Some(paths) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&paths).any(|dir| {
-            let p = dir.join(bin);
-            p.is_file() || dir.join(format!("{}.exe", bin.display())).is_file()
-        })
-    }
 
     #[test]
     fn post_tool_use_hotpath_skips_config_io_and_beats_full_dom_baseline() {
@@ -713,8 +689,7 @@ mod tests {
 
     #[test]
     fn short_cjk_ui_search_compares_full_table_ram_scan_vs_sqlite_like() {
-        let bin = test_engram_bin();
-        let rows = bench_short_cjk_ui_search(&bin, &[200], 1, 5).unwrap();
+        let rows = bench_short_cjk_ui_search_inner(None, &[200], 1, 5).unwrap();
         let v02 = rows
             .iter()
             .find(|r| r.variant == "agy-memory-v0.2")

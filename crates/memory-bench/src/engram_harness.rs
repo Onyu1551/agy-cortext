@@ -90,6 +90,84 @@ pub struct IsolatedEngramDb {
     read_conn: Connection,
 }
 
+fn bootstrap_inline_schema(conn: &Connection) -> Result<String> {
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            project TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            started_at TEXT NOT NULL DEFAULT (datetime('now')),
+            ended_at TEXT,
+            summary TEXT
+        );
+        INSERT INTO sessions (id, project, directory)
+        VALUES ('bench-inline-session', '__bench_init__', '.');
+        CREATE TABLE observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sync_id TEXT,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            tool_name TEXT,
+            project TEXT,
+            scope TEXT NOT NULL DEFAULT 'project',
+            topic_key TEXT,
+            normalized_hash TEXT,
+            revision_count INTEGER NOT NULL DEFAULT 1,
+            duplicate_count INTEGER NOT NULL DEFAULT 1,
+            last_seen_at TEXT,
+            pinned BOOLEAN NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            deleted_at TEXT,
+            review_after TEXT,
+            superseded_by_sync_id TEXT,
+            expires_at TEXT,
+            FOREIGN KEY (session_id) REFERENCES sessions(id)
+        );
+        CREATE INDEX idx_obs_session ON observations(session_id);
+        CREATE INDEX idx_obs_type ON observations(type);
+        CREATE INDEX idx_obs_project ON observations(project);
+        CREATE INDEX idx_obs_project_lower ON observations(LOWER(project));
+        CREATE INDEX idx_obs_scope ON observations(scope);
+        CREATE INDEX idx_obs_created ON observations(created_at DESC);
+        CREATE INDEX idx_obs_topic ON observations(topic_key, project, scope, updated_at DESC);
+        CREATE INDEX idx_obs_deleted ON observations(deleted_at);
+        CREATE VIRTUAL TABLE observations_fts USING fts5(
+            title,
+            content,
+            tool_name,
+            type,
+            project,
+            topic_key,
+            tokenize='trigram remove_diacritics 1',
+            content='observations',
+            content_rowid='id'
+        );
+        CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations
+            WHEN new.deleted_at IS NULL BEGIN
+                INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+            END;
+        CREATE TRIGGER obs_fts_delete BEFORE DELETE ON observations
+            WHEN old.deleted_at IS NULL BEGIN
+                DELETE FROM observations_fts WHERE rowid = old.id;
+            END;
+        CREATE TRIGGER obs_fts_update BEFORE UPDATE ON observations
+            WHEN old.deleted_at IS NULL BEGIN
+                DELETE FROM observations_fts WHERE rowid = old.id;
+            END;
+        CREATE TRIGGER obs_fts_update_insert AFTER UPDATE ON observations
+            WHEN new.deleted_at IS NULL BEGIN
+                INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+            END;",
+    )
+    .context("bootstrap inline engram schema")?;
+    Ok("bench-inline-session".to_string())
+}
+
 impl IsolatedEngramDb {
     /// Creates an isolated temp Engram database initialized by `engram save`, then
     /// bulk-inserts `records` (optionally deduplicating by `(project, scope, topic_key)`,
@@ -104,43 +182,72 @@ impl IsolatedEngramDb {
         target_rows: usize,
         filler_project: &str,
     ) -> Result<Self> {
+        Self::build_with_optional_engram(
+            Some(engram_bin),
+            records,
+            now,
+            upsert_by_topic,
+            target_rows,
+            filler_project,
+        )
+    }
+
+    /// Builds an isolated Engram database using the real `engram` CLI when `Some(bin)` is
+    /// passed, or the matching inline SQLite FTS5 trigram schema when `None` (hermetic unit
+    /// tests on CI runners without an external `engram` binary).
+    pub fn build_with_optional_engram(
+        engram_bin: Option<&Path>,
+        records: &[BenchRecord],
+        now: DateTime<Utc>,
+        upsert_by_topic: bool,
+        target_rows: usize,
+        filler_project: &str,
+    ) -> Result<Self> {
         let tmp = TempDir::new().context("create temp dir for isolated engram db")?;
         let data_dir = tmp.path().join("engram-data");
         std::fs::create_dir_all(&data_dir)?;
         let db_path = data_dir.join("engram.db");
 
-        // Bootstrap the exact production schema and triggers via the real `engram` binary.
-        let init_out = engram_command(engram_bin, &data_dir)
-            .args([
-                "save",
-                "bootstrap",
-                "isolated benchmark schema init marker",
-                "--type",
-                "config",
-                "--project",
-                "__bench_init__",
-                "--topic",
-                "bench/init",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("spawn {} save for schema init", engram_bin.display()))?;
-        if !init_out.status.success() {
-            bail!(
-                "engram schema bootstrap failed: {}",
-                String::from_utf8_lossy(&init_out.stderr).trim()
-            );
-        }
+        let (mut conn, session_id) = if let Some(bin) = engram_bin {
+            // Bootstrap the exact production schema and triggers via the real `engram` binary.
+            let init_out = engram_command(bin, &data_dir)
+                .args([
+                    "save",
+                    "bootstrap",
+                    "isolated benchmark schema init marker",
+                    "--type",
+                    "config",
+                    "--project",
+                    "__bench_init__",
+                    "--topic",
+                    "bench/init",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| format!("spawn {} save for schema init", bin.display()))?;
+            if !init_out.status.success() {
+                bail!(
+                    "engram schema bootstrap failed: {}",
+                    String::from_utf8_lossy(&init_out.stderr).trim()
+                );
+            }
 
-        let mut conn = Connection::open(&db_path).context("open isolated engram.db")?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
-        let session_id: String = conn.query_row(
-            "SELECT session_id FROM observations LIMIT 1",
-            [],
-            |r| r.get(0),
-        )?;
-        // Remove the bootstrap row so it never interferes with counts or rankings.
-        conn.execute("DELETE FROM observations", [])?;
+            let conn = Connection::open(&db_path).context("open isolated engram.db")?;
+            conn.busy_timeout(Duration::from_millis(5000))?;
+            let session_id: String = conn.query_row(
+                "SELECT session_id FROM observations LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            // Remove the bootstrap row so it never interferes with counts or rankings.
+            conn.execute("DELETE FROM observations", [])?;
+            (conn, session_id)
+        } else {
+            let conn = Connection::open(&db_path).context("open isolated engram.db")?;
+            conn.busy_timeout(Duration::from_millis(5000))?;
+            let session_id = bootstrap_inline_schema(&conn)?;
+            (conn, session_id)
+        };
 
         let effective_records: Vec<&BenchRecord> = if upsert_by_topic {
             // Keep the newest record per `(engram_project, engram_scope, topic_key)`.
@@ -271,7 +378,9 @@ impl IsolatedEngramDb {
         Ok(Self {
             _tmp: tmp,
             data_dir,
-            engram_bin: engram_bin.to_path_buf(),
+            engram_bin: engram_bin
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN)),
             total_rows,
             id_map,
             ref_now_sql,
@@ -706,41 +815,11 @@ mod tests {
     use super::*;
     use crate::dataset::{BENCH_ENGRAM_PROJECT_A, build_default_dataset, reference_now};
 
-    fn test_engram_bin() -> PathBuf {
-        let candidate = resolve_engram_bin();
-        if candidate.is_file() || which_in_path(&candidate) {
-            return candidate;
-        }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let fallback = PathBuf::from(local_app_data)
-                .join("agy-cortext")
-                .join("bin")
-                .join("engram.exe");
-            if fallback.is_file() {
-                return fallback;
-            }
-        }
-        candidate
-    }
-
-    fn which_in_path(bin: &Path) -> bool {
-        if bin.components().count() > 1 {
-            return bin.is_file();
-        }
-        let Some(paths) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&paths).any(|dir| {
-            let p = dir.join(bin);
-            p.is_file() || dir.join(format!("{}.exe", bin.display())).is_file()
-        })
-    }
-
     #[test]
     fn trigram_raw_misses_short_cjk_while_direct_and_ui_full_scan_hit() {
         let ds = build_default_dataset();
-        let db = IsolatedEngramDb::build(
-            &test_engram_bin(),
+        let db = IsolatedEngramDb::build_with_optional_engram(
+            None,
             &ds.records,
             reference_now(),
             true,
@@ -749,6 +828,9 @@ mod tests {
         )
         .unwrap();
 
+        let raw_trigram_hit = db
+            .search_trigram_raw("幽灵窗", BENCH_ENGRAM_PROJECT_A, 5)
+            .unwrap();
         let raw = db
             .search_trigram_raw("幽灵", BENCH_ENGRAM_PROJECT_A, 5)
             .unwrap();
@@ -759,6 +841,11 @@ mod tests {
             .search_ui_full_table_scan("幽灵", BENCH_ENGRAM_PROJECT_A, 5)
             .unwrap();
 
+        assert!(
+            raw_trigram_hit.ids.contains(&"a-dec-zh-window".to_string()),
+            "expected >=3-char CJK trigram hit to prove FTS5 index is active, got {:?}",
+            raw_trigram_hit.ids
+        );
         assert!(raw.ids.is_empty(), "expected raw trigram miss, got {:?}", raw.ids);
         assert!(
             direct.ids.contains(&"a-dec-zh-window".to_string()),
