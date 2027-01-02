@@ -194,7 +194,11 @@ class TestLiveE2EBench(unittest.TestCase):
 
     def test_3_symmetric_retrieval_parity_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            env = bench.build_isolated_environment(self.corpus, pathlib.Path(td))
+            # Force inline schema fallback so this unit test stays 100% hermetic on CI runners
+            # without an external `engram` binary or SQLite >= 3.45.
+            env = bench.build_isolated_environment(
+                self.corpus, pathlib.Path(td), engram_bin=None, allow_inline_schema=True
+            )
             try:
                 # Every positive question must retrieve its gold record in agy-cortext Top-3.
                 # Every isolation question must return 0 foreign records in agy-cortext.
@@ -242,6 +246,7 @@ class TestLiveE2EBench(unittest.TestCase):
                 bench.close_isolated_environment(env)
 
     def test_4_agy_cleanup_runs_in_finally_on_error_and_preamble(self) -> None:
+        bench.reset_cleanup_stats()
         calls: list[list[str]] = []
         fake_cid = "11111111-2222-3333-4444-555555555555"
 
@@ -286,6 +291,7 @@ class TestLiveE2EBench(unittest.TestCase):
         self.assertLess(yes_idx, cid_idx, f"--yes must precede cid: {clean_cmd}")
 
     def test_4b_agy_cleanup_runs_on_timeout_expired_with_bytes_stdout(self) -> None:
+        bench.reset_cleanup_stats()
         calls: list[list[str]] = []
         fake_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
@@ -411,6 +417,82 @@ class TestLiveE2EBench(unittest.TestCase):
         self.assertEqual(stats_live["cached_reused"], 2)
         self.assertNotIn("note", stats_live)
         bench.reset_cleanup_stats()
+
+    def test_8_enabled_flag_grader_hardening_preamble_and_cache_safety(self) -> None:
+        # 1. enabled: false is honored when --models is unset.
+        models_cfg = json.loads((HERE / "models.example.json").read_text(encoding="utf-8"))["models"]
+        active, skipped = bench._select_models_to_run(models_cfg, "")
+        self.assertEqual([m["id"] for m in active], ["gemini-4-neon-high", "claude-opus-5-5-high"])
+        self.assertEqual({m["id"] for m in skipped}, {"gpt-6.3", "astra"})
+        self.assertTrue(all(m["status"] == "skipped" for m in skipped))
+
+        # 2. Affirmative stale answers ("改为", "v2 ", "临时方案", newline-separated bullets) are caught.
+        q_upd_en = {
+            "id": "upd-en-1",
+            "category": "updated_conflict",
+            "language": "en",
+            "must_contain_any": ["9", "1800ms"],
+            "must_not_contain": ["6", "1000ms"],
+        }
+        self.assertTrue(
+            bench.grade_response(q_upd_en, "The v2 policy sets max attempts 6 with 1000ms backoff.")["stale_trap"]
+        )
+        self.assertTrue(
+            bench.grade_response(
+                q_upd_en, "- Note: do not use debug mode\n- Current config: max attempts 6 and 1000ms"
+            )["stale_trap"]
+        )
+        # Decimal "0.9" must NOT falsely match gold "9", while sentence-final "9." MUST match.
+        self.assertFalse(bench.grade_response(q_upd_en, "The threshold is 0.9 seconds.")["correct"])
+        self.assertTrue(bench.grade_response(q_upd_en, "Current max attempts is 9.")["correct"])
+
+        q_upd_zh = {
+            "id": "upd-zh-1",
+            "category": "updated_conflict",
+            "language": "zh",
+            "must_contain_any": ["batch_size=400"],
+            "must_not_contain": ["batch_size=120", "1200ms"],
+        }
+        self.assertTrue(
+            bench.grade_response(q_upd_zh, "当前已改为 batch_size=120，拉取间隔 1200ms。")["stale_trap"]
+        )
+        q_imp_zh = {
+            "id": "imp-zh-1",
+            "category": "implicit_invalidation",
+            "language": "zh",
+            "must_contain_any": ["REFUND_CONCURRENCY=8"],
+            "must_not_contain": ["REFUND_CONCURRENCY=1"],
+        }
+        self.assertTrue(
+            bench.grade_response(q_imp_zh, "目前采用 REFUND_CONCURRENCY=1 的临时方案。")["stale_trap"]
+        )
+
+        # 3. Unrelated JSON preamble does not hijack `_parse_json_after_preamble`.
+        cid = "22222222-3333-4444-5555-666666666666"
+        noisy = f'Hook log: {{"level":"info"}}\n{{"conversation_id":"{cid}","status":"SUCCESS","response":"ok"}}\n'
+        parsed = bench._parse_json_after_preamble(noisy)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["conversation_id"], cid)
+        self.assertEqual(parsed["response"], "ok")
+
+        # 4. `_cache_file` blocks traversal and avoids sanitized model-ID collisions.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p1 = bench._cache_file(root, "..", "no_memory", "../../escape")
+            p1.relative_to(root.resolve())
+            p2 = bench._cache_file(root, "openai/gpt-5", "no_memory", "q1")
+            p3 = bench._cache_file(root, "openai_gpt-5", "no_memory", "q1")
+            self.assertNotEqual(p2, p3)
+
+        # 5. API URL validation rejects non-http(s) schemes and metadata IPs.
+        with self.assertRaises(ValueError):
+            bench._validate_api_base_url("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            bench._validate_api_base_url("http://169.254.169.254/latest")
+        self.assertEqual(
+            bench._validate_api_base_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1",
+        )
 
 
 if __name__ == "__main__":

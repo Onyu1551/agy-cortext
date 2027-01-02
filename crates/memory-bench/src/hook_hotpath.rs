@@ -481,15 +481,6 @@ fn run_cortext_sqlite_like(
 
 /// Benchmarks 1–2 char CJK UI search across each requested database row scale.
 pub fn bench_short_cjk_ui_search(
-    engram_bin: &Path,
-    scales: &[usize],
-    warmup: usize,
-    iters: usize,
-) -> Result<Vec<HotPathRow>> {
-    bench_short_cjk_ui_search_inner(Some(engram_bin), scales, warmup, iters)
-}
-
-fn bench_short_cjk_ui_search_inner(
     engram_bin: Option<&Path>,
     scales: &[usize],
     warmup: usize,
@@ -639,7 +630,7 @@ fn bench_short_cjk_ui_search_inner(
 }
 
 pub fn run_hook_hotpath_suite(
-    engram_bin: &Path,
+    engram_bin: Option<&Path>,
     scales: &[usize],
     warmup: usize,
     iters: usize,
@@ -689,7 +680,7 @@ mod tests {
 
     #[test]
     fn short_cjk_ui_search_compares_full_table_ram_scan_vs_sqlite_like() {
-        let rows = bench_short_cjk_ui_search_inner(None, &[200], 1, 5).unwrap();
+        let rows = bench_short_cjk_ui_search(None, &[200], 1, 5).unwrap();
         let v02 = rows
             .iter()
             .find(|r| r.variant == "agy-memory-v0.2")

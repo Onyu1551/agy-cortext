@@ -1,6 +1,7 @@
 //! Deterministic bilingual (EN + ZH) benchmark datasets for eviction replay,
 //! recall/contamination evaluation, and optional JSONL loading.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -124,11 +125,34 @@ pub fn primary_project_scope(records: &[BenchRecord]) -> String {
         .unwrap_or_else(|| BENCH_REPO_A.to_string())
 }
 
-/// Maps a query's `target_repo` to the corresponding Engram project filter.
-pub fn query_engram_project<'a>(q: &BenchQuery, default_project: &'a str) -> &'a str {
-    if q.target_repo == GLOBAL_SCOPE {
+/// Build a `scope -> engram_project` lookup map from the active dataset records so
+/// external multi-project JSONL corpora resolve every query's `target_repo` accurately.
+pub fn build_scope_project_map(records: &[BenchRecord]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for r in records {
+        let scope = r.scope.trim();
+        let proj = r.engram_project.trim();
+        if !scope.is_empty() && !proj.is_empty() {
+            map.entry(scope.to_string())
+                .or_insert_with(|| proj.to_string());
+        }
+    }
+    map
+}
+
+/// Maps a query's `target_repo` to the corresponding Engram project filter using the
+/// dataset's `scope -> engram_project` map (falling back to built-in aliases or `default_project`).
+pub fn query_engram_project<'a>(
+    q: &BenchQuery,
+    scope_projects: &'a HashMap<String, String>,
+    default_project: &'a str,
+) -> &'a str {
+    let target = q.target_repo.trim();
+    if target.eq_ignore_ascii_case(GLOBAL_SCOPE) {
         GLOBAL_SCOPE
-    } else if q.target_repo == BENCH_REPO_B {
+    } else if let Some(mapped) = scope_projects.get(target) {
+        mapped.as_str()
+    } else if target == BENCH_REPO_B {
         BENCH_ENGRAM_PROJECT_B
     } else {
         default_project
@@ -741,8 +765,9 @@ mod tests {
         assert_eq!(neg.len(), 4);
         assert!(neg.iter().all(|q| q.is_negative));
 
+        let scope_map = build_scope_project_map(&ds.records);
         for q in &ds.queries {
-            let resolved = query_engram_project(q, BENCH_ENGRAM_PROJECT_A);
+            let resolved = query_engram_project(q, &scope_map, BENCH_ENGRAM_PROJECT_A);
             if q.target_repo == GLOBAL_SCOPE {
                 assert_eq!(resolved, GLOBAL_SCOPE);
             } else if q.target_repo == BENCH_REPO_B {
@@ -776,5 +801,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn query_engram_project_resolves_arbitrary_external_multi_project_scopes() {
+        let mut rec = build_default_dataset().records.remove(0);
+        rec.scope = "svc-b__22222222".into();
+        rec.engram_project = "svc-b".into();
+        let map = build_scope_project_map(&[rec]);
+        let q = BenchQuery {
+            id: "q-ext-b".into(),
+            category: "decision".into(),
+            language: "en".into(),
+            target_repo: "svc-b__22222222".into(),
+            query: "foo".into(),
+            gold_ids: vec!["x".into()],
+            stale_ids: vec![],
+            is_negative: false,
+        };
+        assert_eq!(query_engram_project(&q, &map, "svc-a"), "svc-b");
     }
 }

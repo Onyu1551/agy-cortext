@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,13 +24,75 @@ use tempfile::TempDir;
 use crate::dataset::{BenchRecord, GLOBAL_SCOPE};
 
 pub const DEFAULT_ENGRAM_BIN: &str = "engram";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Resolve the `engram` binary from `ENGRAM_BIN` or `PATH`.
+fn is_executable_in_path(bin: &Path) -> bool {
+    if bin.components().count() > 1 {
+        return bin.is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let p = dir.join(bin);
+        p.is_file() || dir.join(format!("{}.exe", bin.display())).is_file()
+    })
+}
+
+/// Locate an existing `engram` binary across `ENGRAM_BIN`, `AGY_CORTEXT_ENGRAM_BIN`, `PATH`,
+/// and standard user install directories. Returns `None` when no binary is installed.
+pub fn resolve_engram_bin_opt() -> Option<PathBuf> {
+    for env_key in ["ENGRAM_BIN", "AGY_CORTEXT_ENGRAM_BIN"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            if p.is_file() || is_executable_in_path(&p) {
+                return Some(p);
+            }
+            return None;
+        }
+    }
+    let bare = PathBuf::from(DEFAULT_ENGRAM_BIN);
+    if is_executable_in_path(&bare) {
+        return Some(bare);
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app_data)
+            .join("agy-cortext")
+            .join("bin")
+            .join("engram.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let local_bin = PathBuf::from(home).join(".local").join("bin").join("engram");
+            if local_bin.is_file() {
+                return Some(local_bin);
+            }
+        }
+        for candidate in ["/opt/homebrew/bin/engram", "/usr/local/bin/engram"] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the `engram` binary from `ENGRAM_BIN`, `AGY_CORTEXT_ENGRAM_BIN`, `PATH`,
+/// or standard install paths (falling back to bare `"engram"`).
 pub fn resolve_engram_bin() -> PathBuf {
-    std::env::var_os("ENGRAM_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN))
+    for env_key in ["ENGRAM_BIN", "AGY_CORTEXT_ENGRAM_BIN"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            return PathBuf::from(val);
+        }
+    }
+    resolve_engram_bin_opt().unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN))
 }
 /// Max preview chars per search hit for direct FTS5 / lexical backends so reply token counts
 /// match compact preview semantics (`engram mem_search`) rather than dumping full 24 KB transcripts.
@@ -67,6 +131,8 @@ fn escape_like(s: &str) -> String {
 
 fn engram_command(engram_bin: &Path, data_dir: &Path) -> Command {
     let mut cmd = Command::new(engram_bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.env("ENGRAM_DATA_DIR", data_dir)
         .env("ENGRAM_NO_UPDATE_CHECK", "1");
     cmd
@@ -169,32 +235,11 @@ fn bootstrap_inline_schema(conn: &Connection) -> Result<String> {
 }
 
 impl IsolatedEngramDb {
-    /// Creates an isolated temp Engram database initialized by `engram save`, then
-    /// bulk-inserts `records` (optionally deduplicating by `(project, scope, topic_key)`,
-    /// matching Engram's scoped topic upsert semantics) plus realistic filler rows up to
-    /// `target_rows` (with 50% assigned to `filler_project` so scale sweeps stress the
-    /// active project's index rather than skipping all filler rows).
-    pub fn build(
-        engram_bin: &Path,
-        records: &[BenchRecord],
-        now: DateTime<Utc>,
-        upsert_by_topic: bool,
-        target_rows: usize,
-        filler_project: &str,
-    ) -> Result<Self> {
-        Self::build_with_optional_engram(
-            Some(engram_bin),
-            records,
-            now,
-            upsert_by_topic,
-            target_rows,
-            filler_project,
-        )
-    }
-
-    /// Builds an isolated Engram database using the real `engram` CLI when `Some(bin)` is
+    /// Creates an isolated temp Engram database using the real `engram` CLI when `Some(bin)` is
     /// passed, or the matching inline SQLite FTS5 trigram schema when `None` (hermetic unit
-    /// tests on CI runners without an external `engram` binary).
+    /// tests and `--skip-mcp` runs without an external `engram` binary), then bulk-inserts
+    /// `records` (optionally deduplicating by non-empty `(project, scope, topic_key)`, matching
+    /// Engram's scoped topic upsert semantics) plus realistic filler rows up to `target_rows`.
     pub fn build_with_optional_engram(
         engram_bin: Option<&Path>,
         records: &[BenchRecord],
@@ -250,23 +295,27 @@ impl IsolatedEngramDb {
         };
 
         let effective_records: Vec<&BenchRecord> = if upsert_by_topic {
-            // Keep the newest record per `(engram_project, engram_scope, topic_key)`.
+            // Keep the newest record per non-empty `(engram_project, engram_scope, topic_key)`.
+            // Records with an empty `topic_key` are kept distinctly (matching real Engram insert
+            // semantics), and same-day ties prefer the later entry in input order.
             let mut best: HashMap<(&str, &str, &str), &BenchRecord> = HashMap::new();
+            let mut untagged: Vec<&BenchRecord> = Vec::new();
             for r in records {
-                let key = (
-                    r.engram_project.as_str(),
-                    r.engram_scope.as_str(),
-                    r.topic_key.as_str(),
-                );
+                let tk = r.topic_key.trim();
+                if tk.is_empty() {
+                    untagged.push(r);
+                    continue;
+                }
+                let key = (r.engram_project.as_str(), r.engram_scope.as_str(), tk);
                 best.entry(key)
                     .and_modify(|cur| {
-                        if r.age_days < cur.age_days {
+                        if r.age_days <= cur.age_days {
                             *cur = r;
                         }
                     })
                     .or_insert(r);
             }
-            let mut kept: Vec<&BenchRecord> = best.into_values().collect();
+            let mut kept: Vec<&BenchRecord> = best.into_values().chain(untagged).collect();
             kept.sort_by(|a, b| a.id.cmp(&b.id));
             kept
         } else {
@@ -592,16 +641,22 @@ impl IsolatedEngramDb {
             let mut sql_params: Vec<SqlValue> = Vec::new();
             let mut filters = vec!["o.deleted_at IS NULL".to_string()];
             if is_global {
-                filters.push("(LOWER(o.project) = 'global' OR LOWER(o.scope) = 'personal')".to_string());
+                filters.push(
+                    "(o.project IS NULL OR TRIM(o.project) = '' OR LOWER(TRIM(o.project)) = 'global')"
+                        .to_string(),
+                );
             } else {
                 sql_params.push(SqlValue::Text(engram_project.to_lowercase()));
-                filters.push(format!("LOWER(o.project) = ?{}", sql_params.len()));
+                filters.push(format!("LOWER(TRIM(o.project)) = ?{}", sql_params.len()));
             }
             for tok in &tokens {
-                sql_params.push(SqlValue::Text(format!("%{}%", escape_like(tok))));
+                sql_params.push(SqlValue::Text(format!("%{}%", escape_like(&tok.to_lowercase()))));
                 let idx = sql_params.len();
                 filters.push(format!(
-                    "(o.title LIKE ?{idx} ESCAPE '\\' OR o.content LIKE ?{idx} ESCAPE '\\')"
+                    "(LOWER(COALESCE(o.title, '')) LIKE ?{idx} ESCAPE '\\' \
+                      OR LOWER(COALESCE(o.content, '')) LIKE ?{idx} ESCAPE '\\' \
+                      OR LOWER(COALESCE(o.topic_key, '')) LIKE ?{idx} ESCAPE '\\' \
+                      OR LOWER(COALESCE(o.type, '')) LIKE ?{idx} ESCAPE '\\')"
                 ));
             }
             sql_params.push(SqlValue::Integer(limit as i64));
@@ -714,9 +769,10 @@ impl WarmEngramMcp {
             next_id: 1,
             id_map: id_map.clone(),
         };
+        let init_id = client.alloc_id();
         let init_req = json!({
             "jsonrpc": "2.0",
-            "id": client.alloc_id(),
+            "id": init_id,
             "method": "initialize",
             "params": {
                 "protocolVersion": "2024-11-05",
@@ -724,7 +780,10 @@ impl WarmEngramMcp {
                 "clientInfo": { "name": "memory-bench", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let _ = client.send_and_read(&init_req)?;
+        let init_resp = client.send_and_read(init_id, &init_req)?;
+        if let Some(err) = init_resp.get("error") {
+            bail!("engram mcp initialize failed: {err}");
+        }
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
@@ -740,17 +799,32 @@ impl WarmEngramMcp {
         id
     }
 
-    fn send_and_read(&mut self, msg: &Value) -> Result<Value> {
+    fn send_and_read(&mut self, expected_id: u64, msg: &Value) -> Result<Value> {
         writeln!(self.stdin, "{msg}")?;
         self.stdin.flush()?;
         let mut line = String::new();
-        let n = self.stdout.read_line(&mut line)?;
-        if n == 0 {
-            bail!("engram mcp closed stdout unexpectedly");
+        for _ in 0..128 {
+            line.clear();
+            let n = self.stdout.read_line(&mut line)?;
+            if n == 0 {
+                bail!("engram mcp closed stdout unexpectedly");
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_str(trimmed)
+                .with_context(|| format!("parse engram mcp json-rpc: {trimmed}"))?;
+            // Skip server-initiated JSON-RPC notifications (no `id` field).
+            let Some(resp_id) = val.get("id") else {
+                continue;
+            };
+            if resp_id.as_u64() != Some(expected_id) {
+                bail!("engram mcp response id mismatch: expected {expected_id}, got {resp_id}");
+            }
+            return Ok(val);
         }
-        let val: Value = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse engram mcp json-rpc: {}", line.trim()))?;
-        Ok(val)
+        bail!("engram mcp emitted too many notifications without responding to id={expected_id}");
     }
 
     pub fn mem_search(
@@ -774,12 +848,18 @@ impl WarmEngramMcp {
             }
         });
         let start = Instant::now();
-        let resp = self.send_and_read(&req)?;
+        let resp = self.send_and_read(id, &req)?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(err) = resp.get("error") {
+            bail!("engram mcp mem_search JSON-RPC error: {err}");
+        }
         let text = resp
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if resp.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+            bail!("engram mcp mem_search tool error: {text}");
+        }
         let reply_tokens = if text.is_empty() {
             0
         } else {
@@ -857,5 +937,54 @@ mod tests {
             "expected UI full-table scan hit, got {:?}",
             ui_scan.ids
         );
+    }
+
+    #[test]
+    fn upsert_keeps_untagged_records_distinct_prefers_later_same_day_and_like_matches_topic_key() {
+        let mk = |id: &str, topic: &str, age: i64, title: &str| BenchRecord {
+            id: id.into(),
+            scope: "svc-a__11111111".into(),
+            engram_project: "svc-a".into(),
+            engram_scope: "project".into(),
+            obs_type: "config".into(),
+            slug: id.into(),
+            title: title.into(),
+            content: "go service settings".into(),
+            topic_key: topic.into(),
+            age_days: age,
+            last_used_days_ago: Some(age),
+            usage_count: 1,
+            pinned: false,
+            cited_in_handbook: false,
+            needed_in_future: true,
+            superseded: false,
+            is_global_pref: false,
+            tag: "decision".into(),
+        };
+        let recs = vec![
+            mk("untagged-1", "", 5, "First untagged"),
+            mk("untagged-2", "", 5, "Second untagged"),
+            mk("same-day-v1", "svc/shared", 2, "Old same-day"),
+            mk("same-day-v2", "svc/shared", 2, "New same-day"),
+        ];
+        let db = IsolatedEngramDb::build_with_optional_engram(
+            None,
+            &recs,
+            reference_now(),
+            true,
+            0,
+            "svc-a",
+        )
+        .unwrap();
+        assert_eq!(db.total_rows, 3, "two untagged rows + latest same-day row");
+        let vals: Vec<&String> = db.id_map.values().collect();
+        assert!(vals.iter().any(|s| *s == "untagged-1"));
+        assert!(vals.iter().any(|s| *s == "untagged-2"));
+        assert!(vals.iter().any(|s| *s == "same-day-v2"));
+        assert!(!vals.iter().any(|s| *s == "same-day-v1"));
+
+        // Short <3-char token triggers LIKE fallback which must match topic_key/type case-insensitively.
+        let hit = db.search_fts5_direct("go svc/SHARED", "svc-a", 5).unwrap();
+        assert_eq!(hit.ids, vec!["same-day-v2".to_string()]);
     }
 }

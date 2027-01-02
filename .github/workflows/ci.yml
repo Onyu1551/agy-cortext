@@ -202,5 +202,19 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --release -p agy-cortext-cli
+      - name: Run Python benchmark & chart tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PY=python3
+          else
+            PY=python
+          fi
+          "$PY" -m unittest discover -s benchmarks/live-e2e -p "test_*.py" -v
+          "$PY" -m unittest discover -s scripts -p "test_*.py" -v
+          "$PY" scripts/render_bench_charts.py
+          git diff --exit-code assets/benchmarks/
+
+      - name: Build release binaries
+        run: cargo build --release -p agy-cortext-cli -p memory-bench

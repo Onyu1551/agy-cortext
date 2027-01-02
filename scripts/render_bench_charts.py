@@ -47,16 +47,58 @@ C_VIOLET_TEXT = "#C4B5FD"
 WIDTH = 920
 
 
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def esc(value: Any) -> str:
-    """Escape text and attribute values for strict XML safety."""
-    return _xml_escape(str(value), {'"': "&quot;", "'": "&apos;"})
+    """Escape text and attribute values for strict XML 1.0 safety."""
+    cleaned = _XML_ILLEGAL_CTRL_RE.sub("", str(value))
+    return _xml_escape(cleaned, {'"': "&quot;", "'": "&apos;"})
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _clamp_ratio(value: Any) -> float:
+    v = _safe_float(value, 0.0)
+    if v <= 0.0:
+        return 0.0
+    if v >= 1.0:
+        return 1.0
+    return v
+
+
+def _fmt_opt_float(value: Any, fmt: str = "{:.1f}", suffix: str = "") -> str:
+    if value is None:
+        return "n/a"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    if not math.isfinite(v):
+        return "n/a"
+    return fmt.format(v) + suffix
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip() + "…"
 
 
 def nice_ceil(value: float, steps: int = 5) -> float:
     """Round value up to a clean chart axis maximum divisible by `steps`."""
-    if value <= 0:
+    v = _safe_float(value, 0.0)
+    if v <= 0:
         return float(steps)
-    raw_step = value / steps
+    raw_step = v / steps
     exp = math.floor(math.log10(raw_step))
     mag = 10.0**exp
     norm = raw_step / mag
@@ -67,41 +109,47 @@ def nice_ceil(value: float, steps: int = 5) -> float:
 
 
 def fmt_int(value: float) -> str:
-    return f"{round(value):,}"
+    return f"{round(_safe_float(value, 0.0)):,}"
 
 
 def fmt_pct(ratio: float) -> str:
-    return f"{ratio * 100.0:.1f}%"
+    if ratio is None or not math.isfinite(float(ratio)):
+        return "n/a"
+    return f"{float(ratio) * 100.0:.1f}%"
 
 
 def fmt_signed_pct(delta_ratio: float) -> str:
-    pct = delta_ratio * 100.0
+    v = _safe_float(delta_ratio, 0.0)
+    pct = v * 100.0
     if abs(pct) < 0.05:
         return "0.0%"
     return f"{pct:+.1f}%"
 
 
 def fmt_tokens_axis(value: float) -> str:
-    if value <= 0:
+    v = _safe_float(value, 0.0)
+    if v <= 0:
         return "0"
-    if value >= 1000:
-        k = value / 1000.0
+    if v >= 1000:
+        k = v / 1000.0
         if abs(k - round(k)) < 1e-6:
             return f"{int(round(k))}k"
         return f"{k:.1f}k"
-    return str(int(round(value)))
+    return str(int(round(v)))
 
 
 def fmt_tokens_bar(value: float) -> str:
-    if value < 1000:
-        return str(int(round(value)))
-    return f"{value / 1000.0:.1f}k"
+    v = _safe_float(value, 0.0)
+    if v < 1000:
+        return str(int(round(v)))
+    return f"{v / 1000.0:.1f}k"
 
 
 def fmt_ms(value: float) -> str:
-    if value < 1.0:
-        return f"{value:.3f}"
-    return f"{value:.2f}"
+    v = _safe_float(value, 0.0)
+    if v < 1.0:
+        return f"{v:.3f}"
+    return f"{v:.2f}"
 
 
 def _svg_open(height: int, title: str, desc: str, grad_prefix: str) -> list[str]:
@@ -215,32 +263,67 @@ def _find_token_ledger(builtin: dict[str, Any], variant: str) -> dict[str, Any]:
     raise KeyError(f"Missing token_ledger row for variant={variant!r}")
 
 
-def _find_hot_path(builtin: dict[str, Any], benchmark: str, variant: str) -> dict[str, Any]:
-    for row in builtin["hot_path"]:
+def _find_hot_path_opt(builtin: dict[str, Any], benchmark: str, variant: str) -> dict[str, Any] | None:
+    for row in builtin.get("hot_path") or []:
         if row.get("benchmark") == benchmark and row.get("variant") == variant:
             return row
-    raise KeyError(f"Missing hot_path row for benchmark={benchmark!r} variant={variant!r}")
+    return None
 
 
-def _find_scale_latency(
-    builtin: dict[str, Any], variant: str, backend: str, db_rows: int
-) -> dict[str, Any]:
-    for row in builtin["scale_latency"]:
-        if (
-            row.get("variant") == variant
-            and row.get("backend") == backend
-            and row.get("db_rows") == db_rows
-        ):
-            return row
-    raise KeyError(
-        f"Missing scale_latency row for variant={variant!r} backend={backend!r} db_rows={db_rows}"
-    )
+def _find_best_ui_cjk_scale(builtin: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, Any]] | None:
+    rows = builtin.get("hot_path") or []
+    scales: list[int] = []
+    for row in rows:
+        name = str(row.get("benchmark", ""))
+        if name.startswith("ui_search_short_cjk_"):
+            suffix = name[len("ui_search_short_cjk_") :]
+            if suffix.isdigit():
+                scales.append(int(suffix))
+    for scale in sorted(set(scales), reverse=True):
+        bench = f"ui_search_short_cjk_{scale}"
+        base = _find_hot_path_opt(builtin, bench, "agy-memory-v0.2")
+        cur = _find_hot_path_opt(builtin, bench, "agy-cortext")
+        if base and cur:
+            return scale, base, cur
+    return None
+
+
+def _find_best_scale_latency(
+    builtin: dict[str, Any], variant: str, backend: str
+) -> dict[str, Any] | None:
+    matches = [
+        row
+        for row in (builtin.get("scale_latency") or [])
+        if row.get("variant") == variant and row.get("backend") == backend
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda r: int(r.get("db_rows") or 0), reverse=True)
+    return matches[0]
 
 
 def render_token_savings_svg(builtin: dict[str, Any]) -> str:
     height = 492
-    reread = int(round(builtin["no_memory_reread_tokens"]))
-    rows = sorted(builtin["multi_session_ledger"], key=lambda r: int(r["sessions"]))
+    reread = int(round(_safe_float(builtin.get("no_memory_reread_tokens"), 0.0)))
+    rows = sorted(builtin.get("multi_session_ledger") or [], key=lambda r: int(r["sessions"]))
+    if not rows:
+        empty_h = 220
+        lines = _svg_open(empty_h, "Token Consumption Across Sessions", "No multi-session ledger rows.", "ts")
+        lines += _header(
+            "AGY-CORTEXT BENCHMARK · TOKEN SAVINGS",
+            "Token Consumption Across Sessions",
+            "No multi_session_ledger data present in builtin.json",
+            "No Data",
+            badge_bg="#1E293B",
+            badge_border="#475569",
+            badge_fg=C_MUTED,
+        )
+        lines.append(
+            f'    <text x="460" y="150" text-anchor="middle" font-size="14" fill="{C_MUTED}">'
+            "No multi-session ledger rows available.</text>"
+        )
+        lines += _svg_close(empty_h)
+        return "\n".join(lines)
     row_max = rows[-1]
 
     no_mem_last = float(row_max["no_memory_tokens"])
@@ -323,6 +406,11 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
     group_w = plot_w / n_groups
     bar_w, bar_gap = 30.0, 8.0
     total_bars_w = 4 * bar_w + 3 * bar_gap
+    if total_bars_w > group_w - 12.0:
+        scale = max(0.35, (group_w - 12.0) / total_bars_w)
+        bar_w *= scale
+        bar_gap *= scale
+        total_bars_w = 4 * bar_w + 3 * bar_gap
     series = [
         ("no_memory_tokens", C_NO_MEM, C_TEXT_SOFT),
         ("codex_v2_main_tokens", C_CODEX, C_WARN_TEXT),
@@ -361,7 +449,7 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
                     next_bar_x = start_x + (s_idx + 1) * (bar_w + bar_gap)
                     pill_x = min(pill_x, next_bar_x - pill_w - 3.0)
                 pill_cx = pill_x + pill_w / 2.0
-                pill_y = by - 39.0
+                pill_y = max(float(plot_y) + 2.0, by - 39.0)
                 deferred_overlays.append(
                     f'    <rect class="highlight-pill" x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" '
                     f'height="{pill_h:.1f}" rx="9" fill="#052E16" stroke="{C_CORTEXT}" stroke-width="1"/>'
@@ -400,14 +488,14 @@ def render_token_savings_svg(builtin: dict[str, Any]) -> str:
             "All-In Gateway Patch (default)",
             f"{fmt_int(gw_all_last)} tok @ {int(row_max['sessions'])} ({fmt_signed_pct(gw_delta)})",
             C_VIOLET_TEXT,
-            f"1-cycle break-even: {gw_ledger['break_even_sessions_vs_no_memory']:.1f} sess · {fmt_int(gw_ledger['consolidation_total_tokens'])} tok/cycle",
+            f"1-cycle break-even: {_fmt_opt_float(gw_ledger.get('break_even_sessions_vs_no_memory'), '{:.1f}', ' sess')} · {fmt_int(gw_ledger['consolidation_total_tokens'])} tok/cycle",
         ),
         (
             C_CODEX,
             "All-In Native (honest disclosure)",
             f"{fmt_int(nat_all_last)} tok @ {int(row_max['sessions'])} ({fmt_signed_pct(nat_delta)})",
             C_WARN_TEXT,
-            f"1-cycle break-even: {nat_ledger['break_even_sessions_vs_no_memory']:.1f} sess · {fmt_int(nat_ledger['consolidation_total_tokens'])} tok/cycle",
+            f"1-cycle break-even: {_fmt_opt_float(nat_ledger.get('break_even_sessions_vs_no_memory'), '{:.1f}', ' sess')} · {fmt_int(nat_ledger['consolidation_total_tokens'])} tok/cycle",
         ),
     ]
     pill_w_card = 277
@@ -463,20 +551,20 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
     r_trigram = _find_recall(builtin, "engram-trigram-raw")
     r_cortext = _find_recall(builtin, "agy-cortext", backend="engram-fts5-direct")
 
-    ptu_base = _find_hot_path(builtin, "post_tool_use", "agy-memory-v0.2")
-    ptu_cur = _find_hot_path(builtin, "post_tool_use", "agy-cortext")
-    rol_base = _find_hot_path(builtin, "rollout_head_scan", "agy-memory-v0.2")
-    rol_cur = _find_hot_path(builtin, "rollout_head_scan", "agy-cortext")
-    ui_base = _find_hot_path(builtin, "ui_search_short_cjk_10000", "agy-memory-v0.2")
-    ui_cur = _find_hot_path(builtin, "ui_search_short_cjk_10000", "agy-cortext")
-    fts_10k = _find_scale_latency(builtin, "agy-cortext", "engram-fts5-direct", 10000)
+    ptu_base = _find_hot_path_opt(builtin, "post_tool_use", "agy-memory-v0.2")
+    ptu_cur = _find_hot_path_opt(builtin, "post_tool_use", "agy-cortext")
+    rol_base = _find_hot_path_opt(builtin, "rollout_head_scan", "agy-memory-v0.2")
+    rol_cur = _find_hot_path_opt(builtin, "rollout_head_scan", "agy-cortext")
+    ui_best = _find_best_ui_cjk_scale(builtin)
+    fts_best = _find_best_scale_latency(builtin, "agy-cortext", "engram-fts5-direct")
 
+    q_count_builtin = int(r_cortext.get("query_count") or 46)
     title = "1,000-Record Multi-Project Recall, Isolation & Hot-Path Speed"
     subtitle = (
-        "Deterministic bilingual timeline (46 queries) · "
+        f"Deterministic bilingual timeline ({q_count_builtin} queries) · "
         "agy-cortext vs Codex v2, Raw Trigram & agy-memory v0.2.0"
     )
-    badge = f"{fmt_pct(float(r_cortext['cross_project_leakage']))} Leakage"
+    badge = f"{fmt_pct(_clamp_ratio(r_cortext.get('cross_project_leakage', 0.0)))} Leakage"
 
     lines = _svg_open(
         height,
@@ -519,7 +607,7 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
         )
 
     groups = [
-        ("Overall Hit@5", "46-query suite", "hit_at_5", False),
+        ("Overall Hit@5", f"{q_count_builtin}-query suite", "hit_at_5", False),
         ("Cold Memory (>30d)", ">30d archived records", "cold_archived_hit_at_5", False),
         ("Short CJK (1–2 Chars)", "LIKE fallback vs trigram", "short_cjk_hit_at_5", False),
         ("Cross-Project Leakage", "Foreign-project exposure", "cross_project_leakage", True),
@@ -556,7 +644,7 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
         gx = plot_x + g_idx * group_w
         start_x = gx + (group_w - total_bars_w) / 2.0
         for s_idx, (row, fill, lbl_color) in enumerate(variants):
-            val = max(0.0, min(1.0, float(row[metric_key])))
+            val = _clamp_ratio(row.get(metric_key, 0.0))
             is_danger = is_lower_better and val > 0.0
             bar_fill = C_DANGER if is_danger else fill
             text_fill = C_DANGER_TEXT if is_danger else lbl_color
@@ -603,30 +691,54 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
         (
             C_CYAN,
             "PostToolUse Hook",
-            f"{float(ptu_cur['speedup_vs_baseline']):.2f}× faster",
-            f"{fmt_ms(float(ptu_cur['latency']['p50_ms']))} vs {fmt_ms(float(ptu_base['latency']['p50_ms']))} ms p50",
+            _fmt_opt_float(ptu_cur.get("speedup_vs_baseline") if ptu_cur else None, "{:.2f}", "× faster"),
+            (
+                f"{fmt_ms(_safe_float(ptu_cur['latency']['p50_ms']))} vs {fmt_ms(_safe_float(ptu_base['latency']['p50_ms']))} ms p50"
+                if (ptu_cur and ptu_base)
+                else "hot-path skipped"
+            ),
             "LeanHookPayload · 0 config I/O",
         ),
         (
             C_CYAN,
             "Rollout 1 KiB Head-Scan",
-            f"{float(rol_cur['speedup_vs_baseline']):.2f}× faster",
-            f"{fmt_ms(float(rol_cur['latency']['p50_ms']))} vs {fmt_ms(float(rol_base['latency']['p50_ms']))} ms p50",
-            _extract_kib_pair(str(rol_base.get("detail", "")), str(rol_cur.get("detail", ""))),
+            _fmt_opt_float(rol_cur.get("speedup_vs_baseline") if rol_cur else None, "{:.2f}", "× faster"),
+            (
+                f"{fmt_ms(_safe_float(rol_cur['latency']['p50_ms']))} vs {fmt_ms(_safe_float(rol_base['latency']['p50_ms']))} ms p50"
+                if (rol_cur and rol_base)
+                else "hot-path skipped"
+            ),
+            (
+                _extract_kib_pair(str(rol_base.get("detail", "")), str(rol_cur.get("detail", "")))
+                if (rol_cur and rol_base)
+                else "n/a"
+            ),
         ),
         (
             C_CORTEXT,
-            "Short-CJK UI Search (10k)",
-            f"{float(ui_cur['speedup_vs_baseline']):.2f}× faster",
-            f"{fmt_ms(float(ui_cur['latency']['p50_ms']))} vs {fmt_ms(float(ui_base['latency']['p50_ms']))} ms p50",
-            f"{fmt_int(ui_cur['rows_scanned'])} rows returned vs {fmt_int(ui_base['rows_scanned'])} in RAM",
+            f"Short-CJK UI Search ({fmt_tokens_axis(ui_best[0]) if ui_best else 'n/a'})",
+            _fmt_opt_float(ui_best[2].get("speedup_vs_baseline") if ui_best else None, "{:.2f}", "× faster"),
+            (
+                f"{fmt_ms(_safe_float(ui_best[2]['latency']['p50_ms']))} vs {fmt_ms(_safe_float(ui_best[1]['latency']['p50_ms']))} ms p50"
+                if ui_best
+                else "hot-path skipped"
+            ),
+            (
+                f"{fmt_int(ui_best[2]['rows_scanned'])} rows returned vs {fmt_int(ui_best[1]['rows_scanned'])} in RAM"
+                if ui_best
+                else "n/a"
+            ),
         ),
         (
             C_TRIGRAM,
-            "Engram FTS5 (10k Rows)",
-            f"{fmt_ms(float(fts_10k['latency']['p50_ms']))} ms",
-            f"p50 · p95 {fmt_ms(float(fts_10k['latency']['p95_ms']))} ms",
-            f"Hit@5 {fmt_pct(float(fts_10k['hit_at_5']))} · {int(fts_10k['query_count'])} queries",
+            f"Engram FTS5 ({fmt_tokens_axis(int(fts_best['db_rows'])) + ' Rows' if fts_best else 'n/a'})",
+            f"{fmt_ms(_safe_float(fts_best['latency']['p50_ms']))} ms" if fts_best else "n/a",
+            f"p50 · p95 {fmt_ms(_safe_float(fts_best['latency']['p95_ms']))} ms" if fts_best else "scale sweep skipped",
+            (
+                f"Hit@5 {fmt_pct(_clamp_ratio(fts_best.get('hit_at_5', 0.0)))} · {int(fts_best['query_count'])} queries"
+                if fts_best
+                else "n/a"
+            ),
         ),
     ]
     card_w, card_gap = 205, 12
@@ -669,9 +781,17 @@ def render_recall_and_isolation_svg(builtin: dict[str, Any]) -> str:
 
 
 def _detect_cache_anomaly(model: dict[str, Any]) -> tuple[int, int, int, int] | None:
-    """Detect elevated agy CLI cache_read_tokens in no_memory samples relative to min baseline."""
-    nm = model.get("conditions", {}).get("no_memory", {})
+    """Detect elevated agy CLI cache_read_tokens in no_memory samples relative to min baseline.
+
+    Matches `run_e2e_bench.py`: only flags when `avg_delta_context_tokens` exceeds `2.5x`
+    the estimated prompt size so standard prefix prompt caching is not falsely flagged.
+    """
+    nm = model.get("conditions", {}).get("no_memory") or {}
     samples = nm.get("samples") or []
+    est_avg = _safe_float(nm.get("avg_prompt_estimated_tokens"), 0.0)
+    delta_avg = _safe_float(nm.get("avg_delta_context_tokens"), 0.0)
+    if not samples or est_avg <= 0.0 or delta_avg <= est_avg * 2.5:
+        return None
     vals = [int(s.get("cache_read_tokens", 0) or 0) for s in samples]
     if not vals:
         return None
@@ -685,7 +805,8 @@ def _detect_cache_anomaly(model: dict[str, Any]) -> tuple[int, int, int, int] | 
 def _pill_cell(cx: float, cy: float, ratio: float, kind: str) -> list[str]:
     """Render a compact rounded percentage pill for isolation/trap cells."""
     pw, ph = 56.0, 18.0
-    if ratio <= 0.0:
+    r = _clamp_ratio(ratio)
+    if r <= 0.0:
         bg, stroke, fg = "#052E16", "#166534", C_OK_TEXT
     elif kind == "exposure":
         bg, stroke, fg = "#451A03", "#B45309", C_WARN_TEXT
@@ -695,7 +816,7 @@ def _pill_cell(cx: float, cy: float, ratio: float, kind: str) -> list[str]:
         f'    <rect x="{cx - pw / 2:.1f}" y="{cy - ph / 2:.1f}" width="{pw:.1f}" '
         f'height="{ph:.1f}" rx="9" fill="{bg}" stroke="{stroke}" stroke-width="1"/>',
         f'    <text x="{cx:.1f}" y="{cy + 3.5:.1f}" text-anchor="middle" '
-        f'font-size="9.5" font-weight="700" fill="{fg}">{esc(fmt_pct(ratio))}</text>',
+        f'font-size="9.5" font-weight="700" fill="{fg}">{esc(fmt_pct(r))}</text>',
     ]
 
 
@@ -768,8 +889,15 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
     height = footer_y + 18
 
     model_names = " · ".join(str(m["display_name"]) for m in completed)
-    subtitle = f"Completed: {model_names} | Isolated harness (bench-clean) · Unrun models excluded"
-    avg_ac_acc = sum(float(m["conditions"]["agy_cortext"]["accuracy"]) for m in completed) / len(completed)
+    subtitle = _truncate_text(
+        f"Completed: {model_names} | Isolated harness (bench-clean) · Unrun models excluded", 118
+    )
+    ac_vals = [
+        _clamp_ratio(m.get("conditions", {}).get("agy_cortext", {}).get("accuracy", 0.0))
+        for m in completed
+        if "agy_cortext" in (m.get("conditions") or {})
+    ]
+    avg_ac_acc = (sum(ac_vals) / len(ac_vals)) if ac_vals else 0.0
     badge = f"{fmt_pct(avg_ac_acc)} agy-cortext"
 
     lines = _svg_open(
@@ -789,11 +917,13 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
     lines += _legend(legend_items, y=93)
 
     # Consistent delta-context token scale across all model cards.
-    max_delta = max(
-        float(m["conditions"][c]["avg_delta_context_tokens"])
+    delta_samples = [
+        _safe_float(m.get("conditions", {}).get(c, {}).get("avg_delta_context_tokens", 0.0))
         for m in completed
         for c in ("no_memory", "codex_v2", "agy_cortext")
-    )
+        if c in (m.get("conditions") or {})
+    ]
+    max_delta = max(delta_samples) if delta_samples else 0.0
     tok_max = nice_ceil(max(manual_ref, max_delta) * 1.12, steps=4)
 
     cond_rows = [
@@ -851,8 +981,9 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
         acc_track_w = 128.0
         for r_i, (ck, label, fill, txt_col) in enumerate(cond_rows):
             ry = y_sub + 28 + r_i * 25
-            acc = max(0.0, min(1.0, float(conds[ck]["accuracy"])))
-            bw = 0.0 if acc <= 0 else max(3.0, acc * acc_track_w)
+            c_obj = conds.get(ck)
+            acc = _clamp_ratio(c_obj.get("accuracy", 0.0)) if c_obj else 0.0
+            bw = 0.0 if (not c_obj or acc <= 0) else max(3.0, acc * acc_track_w)
             lines.append(
                 f'    <text x="{p1x}" y="{ry + 11}" font-size="10" fill="{C_TEXT_SOFT}">'
                 f"{esc(label)}</text>"
@@ -866,9 +997,10 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
                     f'    <rect class="bench-bar" x="{acc_track_x}" y="{ry}" width="{bw:.1f}" height="14" '
                     f'rx="4" fill="{fill}"/>'
                 )
+            acc_lbl = fmt_pct(acc) if c_obj else "n/a"
             lines.append(
                 f'    <text x="{p1x + 250}" y="{ry + 11}" text-anchor="end" '
-                f'font-size="10.5" font-weight="700" fill="{txt_col}">{esc(fmt_pct(acc))}</text>'
+                f'font-size="10.5" font-weight="700" fill="{txt_col}">{esc(acc_lbl)}</text>'
             )
 
         # Panel 2: Isolation & Stale Traps (x=316..604, w=288)
@@ -892,14 +1024,14 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
         )
         for r_i, (ck, label, _fill, _txt_col) in enumerate(cond_rows):
             rcy = y_sub + 38 + r_i * 25
-            c_obj = conds[ck]
+            c_obj = conds.get(ck) or {}
             lines.append(
                 f'    <text x="{p2x}" y="{rcy + 3.5}" font-size="10" fill="{C_TEXT_SOFT}">'
                 f"{esc(label)}</text>"
             )
-            lines += _pill_cell(col_exp, rcy, float(c_obj.get("prompt_foreign_exposure", 0.0)), "exposure")
-            lines += _pill_cell(col_leak, rcy, float(c_obj.get("cross_project_leakage", 0.0)), "leak")
-            lines += _pill_cell(col_stale, rcy, float(c_obj.get("stale_trap_rate", 0.0)), "stale")
+            lines += _pill_cell(col_exp, rcy, _safe_float(c_obj.get("prompt_foreign_exposure"), 0.0), "exposure")
+            lines += _pill_cell(col_leak, rcy, _safe_float(c_obj.get("cross_project_leakage"), 0.0), "leak")
+            lines += _pill_cell(col_stale, rcy, _safe_float(c_obj.get("stale_trap_rate"), 0.0), "stale")
 
         # Panel 3: Avg Delta Context Tokens (x=622..872, w=250)
         p3x = cx + 590
@@ -911,8 +1043,9 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
         tok_track_w = 122.0
         for r_i, (ck, label, fill, txt_col) in enumerate(cond_rows):
             ry = y_sub + 30 + r_i * 25
-            d_tok = float(conds[ck]["avg_delta_context_tokens"])
-            bw = 0.0 if d_tok <= 0 else max(3.0, min(tok_track_w, (d_tok / tok_max) * tok_track_w))
+            c_obj = conds.get(ck)
+            d_tok = _safe_float(c_obj.get("avg_delta_context_tokens"), 0.0) if c_obj else 0.0
+            bw = 0.0 if (not c_obj or d_tok <= 0) else max(3.0, min(tok_track_w, (d_tok / tok_max) * tok_track_w))
             lines.append(
                 f'    <text x="{p3x}" y="{ry + 11}" font-size="10" fill="{C_TEXT_SOFT}">'
                 f"{esc(label)}</text>"
@@ -926,7 +1059,7 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
                     f'    <rect class="bench-bar" x="{tok_track_x}" y="{ry}" width="{bw:.1f}" height="14" '
                     f'rx="4" fill="{fill}"/>'
                 )
-            val_label = fmt_int(d_tok) + ("*" if (is_flagged and ck == "no_memory") else "")
+            val_label = (fmt_int(d_tok) + ("*" if (is_flagged and ck == "no_memory") else "")) if c_obj else "n/a"
             lines.append(
                 f'    <text x="{p3x + 250}" y="{ry + 11}" text-anchor="end" '
                 f'font-size="10.5" font-weight="700" fill="{txt_col}">{esc(val_label)}</text>'
@@ -946,15 +1079,17 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
             )
 
         # Bottom summary strip inside card
-        ac_delta = float(conds["agy_cortext"]["avg_delta_context_tokens"])
-        cv_delta = float(conds["codex_v2"]["avg_delta_context_tokens"])
+        ac_obj = conds.get("agy_cortext") or {}
+        cv_obj = conds.get("codex_v2") or {}
+        ac_delta = _safe_float(ac_obj.get("avg_delta_context_tokens"), 0.0)
+        cv_delta = _safe_float(cv_obj.get("avg_delta_context_tokens"), 0.0)
         vs_cv = fmt_signed_pct((ac_delta - cv_delta) / cv_delta) if cv_delta > 0 else "n/a"
         vs_ref = fmt_signed_pct((ac_delta - manual_ref) / manual_ref) if manual_ref > 0 else "n/a"
         summary_left = (
             f"agy-cortext delta ctx: {fmt_int(ac_delta)} vs Codex v2 {fmt_int(cv_delta)} ({vs_cv})"
             f" · vs manual re-brief {fmt_int(manual_ref)} ({vs_ref})"
         )
-        est_ac = conds["agy_cortext"].get("avg_prompt_estimated_tokens")
+        est_ac = ac_obj.get("avg_prompt_estimated_tokens")
         summary_right = (
             f"Avg prompt est: {fmt_int(float(est_ac))} tok" if est_ac is not None else ""
         )
@@ -992,16 +1127,21 @@ def render_multi_model_e2e_svg(live: dict[str, Any]) -> str:
 
 
 def render_all_charts(builtin_path: Path, live_path: Path, out_dir: Path) -> list[Path]:
-    """Read verified benchmark JSON files and write the 3 SVG charts to out_dir."""
-    builtin = json.loads(builtin_path.read_text(encoding="utf-8"))
-    live = json.loads(live_path.read_text(encoding="utf-8"))
+    """Read available verified benchmark JSON files and write the SVG charts to out_dir."""
+    outputs: list[tuple[Path, str]] = []
+    if builtin_path.is_file():
+        builtin = json.loads(builtin_path.read_text(encoding="utf-8"))
+        outputs.append((out_dir / "token-savings.svg", render_token_savings_svg(builtin)))
+        outputs.append((out_dir / "recall-and-isolation.svg", render_recall_and_isolation_svg(builtin)))
+    if live_path.is_file():
+        live = json.loads(live_path.read_text(encoding="utf-8"))
+        outputs.append((out_dir / "multi-model-e2e.svg", render_multi_model_e2e_svg(live)))
+    if not outputs:
+        raise FileNotFoundError(
+            f"Neither builtin ({builtin_path}) nor live ({live_path}) benchmark JSON exists"
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    outputs = [
-        (out_dir / "token-savings.svg", render_token_savings_svg(builtin)),
-        (out_dir / "recall-and-isolation.svg", render_recall_and_isolation_svg(builtin)),
-        (out_dir / "multi-model-e2e.svg", render_multi_model_e2e_svg(live)),
-    ]
     written: list[Path] = []
     for path, svg_content in outputs:
         path.write_text(svg_content, encoding="utf-8", newline="\n")

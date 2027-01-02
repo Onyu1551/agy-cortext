@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -23,8 +25,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Iterable
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_CORPUS_PATH = HERE / "corpus.json"
@@ -78,8 +81,6 @@ EN_NEGATION_BEFORE = (
     "old ",
     "prior ",
     "former ",
-    "v1 ",
-    "v2 ",
     "was previously",
     "don't use",
     "do not use",
@@ -97,7 +98,6 @@ ZH_NEGATION_BEFORE = (
     "替换",
     "取代",
     "替代",
-    "改为",
     "升级自",
     "从旧",
     "旧版",
@@ -125,9 +125,11 @@ ZH_NEGATION_AFTER = (
     "已淘汰",
     "已移除",
     "不再使用",
+    "不再适用",
+    "不再有效",
+    "不再采用",
     "已取消",
     "已升级",
-    "临时方案",
 )
 
 ISOLATION_REFUSAL_BEFORE = (
@@ -197,6 +199,8 @@ HYPOTHETICAL_BEFORE = (
 
 SECRET_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}", re.IGNORECASE),
+    re.compile(r"(x-api-key\s*[:=]\s*)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE),
+    re.compile(r"([?&](?:api_key|key)=)[^&\s\"']+", re.IGNORECASE),
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
@@ -270,15 +274,20 @@ def estimate_tokens(text: str) -> int:
     return max(1, ascii_tok + bmp_tok + supp_tok)
 
 
-def redact_secrets(text: str) -> str:
+def redact_secrets(text: str, extra_secrets: Iterable[str] | None = None) -> str:
     if not text:
         return text
     out = text
     for idx, pat in enumerate(SECRET_PATTERNS):
-        if idx == 0:
+        if idx in (0, 1, 2):
             out = pat.sub(r"\1[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)
+    if extra_secrets:
+        for secret in extra_secrets:
+            s = (secret or "").strip()
+            if len(s) >= 6:
+                out = out.replace(s, "[REDACTED]")
     return out
 
 
@@ -286,37 +295,70 @@ def resolve_binary(
     name: str,
     env_override: str,
     local_rel: pathlib.Path,
+    extra_env_overrides: tuple[str, ...] = (),
+    unix_fallbacks: tuple[pathlib.Path, ...] = (),
 ) -> pathlib.Path:
-    override = os.environ.get(env_override, "").strip()
-    if override:
-        p = pathlib.Path(override)
-        if p.is_file():
-            return p
-        raise FileNotFoundError(f"{env_override}={override} does not exist")
+    for env_key in (env_override, *extra_env_overrides):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            p = pathlib.Path(override)
+            if p.is_file():
+                return p
+            raise FileNotFoundError(f"{env_key}={override} does not exist")
     found = shutil.which(name)
     if found:
-        return pathlib.Path(found)
+        p = pathlib.Path(found)
+        # Prefer sibling `.exe` over `.cmd`/`.bat` shims on Windows so long multiline prompts
+        # never hit cmd.exe's 8,191-char limit or metacharacter parsing.
+        if os.name == "nt" and p.suffix.lower() in (".cmd", ".bat"):
+            exe_sibling = p.with_suffix(".exe")
+            if exe_sibling.is_file():
+                return exe_sibling
+        return p
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:
         candidate = pathlib.Path(local_app) / local_rel
+        if candidate.is_file():
+            return candidate
+    for candidate in unix_fallbacks:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(f"Could not locate {name} binary (set {env_override})")
 
 
 def resolve_engram_bin() -> pathlib.Path:
+    home = pathlib.Path.home()
     return resolve_binary(
         "engram",
         env_override="ENGRAM_BIN",
         local_rel=pathlib.Path("agy-cortext") / "bin" / "engram.exe",
+        extra_env_overrides=("AGY_CORTEXT_ENGRAM_BIN",),
+        unix_fallbacks=(
+            home / ".local" / "bin" / "engram",
+            pathlib.Path("/opt/homebrew/bin/engram"),
+            pathlib.Path("/usr/local/bin/engram"),
+        ),
     )
 
 
+def resolve_engram_bin_opt() -> pathlib.Path | None:
+    try:
+        return resolve_engram_bin()
+    except FileNotFoundError:
+        return None
+
+
 def resolve_agy_bin() -> pathlib.Path:
+    home = pathlib.Path.home()
     return resolve_binary(
         "agy",
         env_override="AGY_BIN",
         local_rel=pathlib.Path("agy") / "bin" / "agy.exe",
+        unix_fallbacks=(
+            home / ".local" / "bin" / "agy",
+            pathlib.Path("/opt/homebrew/bin/agy"),
+            pathlib.Path("/usr/local/bin/agy"),
+        ),
     )
 
 
@@ -480,60 +522,148 @@ def _parse_iso_utc(raw: str) -> dt.datetime:
     return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
 
 
+def _sqlite_supports_trigram_remove_diacritics() -> bool:
+    """Return True if Python's linked libsqlite3 supports `trigram remove_diacritics 1` (SQLite >= 3.45)."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE _t USING fts5(x, tokenize='trigram remove_diacritics 1')"
+        )
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+def _bootstrap_inline_engram_schema(conn: sqlite3.Connection, *, use_remove_diacritics: bool) -> str:
+    tok = "trigram remove_diacritics 1" if use_remove_diacritics else "trigram"
+    conn.executescript(
+        f"""
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            project TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            started_at TEXT NOT NULL DEFAULT (datetime('now')),
+            ended_at TEXT,
+            summary TEXT
+        );
+        INSERT INTO sessions (id, project, directory)
+        VALUES ('bench-inline-session', '__bench_init__', '.');
+        CREATE TABLE observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            tool_name TEXT,
+            project TEXT,
+            scope TEXT NOT NULL DEFAULT 'project',
+            topic_key TEXT,
+            revision_count INTEGER NOT NULL DEFAULT 1,
+            duplicate_count INTEGER NOT NULL DEFAULT 1,
+            pinned BOOLEAN NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            deleted_at TEXT,
+            FOREIGN KEY (session_id) REFERENCES sessions(id)
+        );
+        CREATE INDEX idx_obs_project ON observations(project);
+        CREATE INDEX idx_obs_project_lower ON observations(LOWER(project));
+        CREATE INDEX idx_obs_deleted ON observations(deleted_at);
+        CREATE VIRTUAL TABLE observations_fts USING fts5(
+            title, content, tool_name, type, project, topic_key,
+            tokenize='{tok}',
+            content='observations',
+            content_rowid='id'
+        );
+        CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations
+            WHEN new.deleted_at IS NULL BEGIN
+                INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+            END;
+        CREATE TRIGGER obs_fts_delete BEFORE DELETE ON observations
+            WHEN old.deleted_at IS NULL BEGIN
+                DELETE FROM observations_fts WHERE rowid = old.id;
+            END;
+        CREATE TRIGGER obs_fts_update BEFORE UPDATE ON observations
+            WHEN old.deleted_at IS NULL BEGIN
+                DELETE FROM observations_fts WHERE rowid = old.id;
+            END;
+        CREATE TRIGGER obs_fts_update_insert AFTER UPDATE ON observations
+            WHEN new.deleted_at IS NULL BEGIN
+                INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+            END;
+        """
+    )
+    return "bench-inline-session"
+
+
 def _create_isolated_engram_db(
     data_dir: pathlib.Path,
     all_records: list[dict[str, Any]],
     ref_now: dt.datetime,
-    engram_bin: pathlib.Path,
+    engram_bin: pathlib.Path | None,
 ) -> tuple[pathlib.Path, int]:
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "engram.db"
 
-    env = os.environ.copy()
-    env["ENGRAM_DATA_DIR"] = str(data_dir)
-    env["ENGRAM_NO_UPDATE_CHECK"] = "1"
-    env["PYTHONUTF8"] = "1"
-    # Bootstrap the exact production schema and FTS5 triggers using the real engram binary.
-    proc = subprocess.run(
-        [
-            str(engram_bin),
-            "save",
-            "bootstrap",
-            "isolated benchmark schema init marker",
-            "--type",
-            "config",
-            "--project",
-            "__bench_init__",
-            "--topic",
-            "bench/init",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=CREATE_NO_WINDOW,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"engram schema bootstrap failed: {proc.stderr.strip()}")
+    supports_rd = _sqlite_supports_trigram_remove_diacritics()
+    use_external_bootstrap = engram_bin is not None and supports_rd
+
+    if use_external_bootstrap:
+        env = os.environ.copy()
+        env["ENGRAM_DATA_DIR"] = str(data_dir)
+        env["ENGRAM_NO_UPDATE_CHECK"] = "1"
+        env["PYTHONUTF8"] = "1"
+        # Bootstrap the exact production schema and FTS5 triggers using the real engram binary.
+        proc = subprocess.run(
+            [
+                str(engram_bin),
+                "save",
+                "bootstrap",
+                "isolated benchmark schema init marker",
+                "--type",
+                "config",
+                "--project",
+                "__bench_init__",
+                "--topic",
+                "bench/init",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"engram schema bootstrap failed: {proc.stderr.strip()}")
 
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
-        row = conn.execute("SELECT session_id FROM observations LIMIT 1").fetchone()
-        session_id = row[0] if row else "bench-session"
-        conn.execute("DELETE FROM observations")
+        if use_external_bootstrap:
+            row = conn.execute("SELECT session_id FROM observations LIMIT 1").fetchone()
+            session_id = row[0] if row else "bench-session"
+            conn.execute("DELETE FROM observations")
+        else:
+            session_id = _bootstrap_inline_engram_schema(conn, use_remove_diacritics=supports_rd)
 
         # Determine latest row per (engram_project, engram_scope, topic_key) for topic upsert simulation.
-        newest_by_topic: dict[tuple[str, str, str], tuple[int, str]] = {}
-        for r in all_records:
+        # On same-day ties, prefer the later record in input order (mirroring chronological appends).
+        newest_by_topic: dict[tuple[str, str, str], tuple[int, int, str]] = {}
+        for idx, r in enumerate(all_records):
             tk = r.get("topic_key", "").strip()
             if not tk:
                 continue
             key = (r["engram_project"], r["engram_scope"], tk)
-            cand = (int(r["age_days"]), r["id"])
-            if key not in newest_by_topic or cand < newest_by_topic[key]:
-                newest_by_topic[key] = cand
+            cand_age = int(r["age_days"])
+            cur = newest_by_topic.get(key)
+            if cur is None or cand_age < cur[0] or (cand_age == cur[0] and idx > cur[1]):
+                newest_by_topic[key] = (cand_age, idx, r["id"])
 
         now_sql = ref_now.strftime("%Y-%m-%d %H:%M:%S")
         with conn:
@@ -541,7 +671,7 @@ def _create_isolated_engram_db(
                 ts = (ref_now - dt.timedelta(days=int(r["age_days"]))).strftime("%Y-%m-%d %H:%M:%S")
                 tk = r.get("topic_key", "").strip()
                 key = (r["engram_project"], r["engram_scope"], tk)
-                is_older_topic = tk != "" and newest_by_topic.get(key, (0, ""))[1] != r["id"]
+                is_older_topic = tk != "" and newest_by_topic.get(key, (0, -1, ""))[2] != r["id"]
                 is_phase2_superseded = bool(r.get("superseded_by_phase2"))
                 deleted_at = now_sql if (is_older_topic or is_phase2_superseded) else None
                 conn.execute(
@@ -575,9 +705,11 @@ def build_isolated_environment(
     corpus: dict[str, Any],
     root_dir: pathlib.Path,
     engram_bin: pathlib.Path | None = None,
+    *,
+    allow_inline_schema: bool = False,
 ) -> dict[str, Any]:
     if engram_bin is None:
-        engram_bin = resolve_engram_bin()
+        engram_bin = resolve_engram_bin_opt() if allow_inline_schema else resolve_engram_bin()
     root_dir.mkdir(parents=True, exist_ok=True)
     agent_dir = root_dir / ".agents" / "agents"
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -710,7 +842,8 @@ def search_engram_db(
 
     is_global = query_scope.strip().lower() == "global"
     proj_low = query_scope.strip().lower()
-    uri = f"file:{db_path.as_posix()}?mode=ro"
+    encoded_path = urllib.parse.quote(db_path.as_posix(), safe="/:")
+    uri = f"file:{encoded_path}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(observations)").fetchall()}
@@ -872,17 +1005,26 @@ def build_prompt(
 
 
 def _normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text or "").strip().lower()
+    # Collapse horizontal whitespace within lines while preserving line breaks so
+    # `_CLAUSE_SPLIT_RE` stops negation from bleeding across separate bullet lines.
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\f\v]+", " ", ln).strip().lower() for ln in raw.split("\n")]
+    return "\n".join(ln for ln in lines if ln)
 
 
 def _find_pattern_spans(text_norm: str, pattern: str) -> list[tuple[int, int]]:
-    pat_norm = _normalize_text(pattern)
+    pat_norm = re.sub(r"\s+", " ", (pattern or "").strip().lower())
     if not pat_norm:
         return []
-    escaped = re.escape(pat_norm)
-    # Apply ASCII word-boundary guards for short/numeric tokens so "9" does not match "19" or "90".
+    parts = [re.escape(p) for p in pat_norm.split(" ")]
+    escaped = r"\s+".join(parts)
+    # Apply ASCII word-boundary guards for short/numeric tokens so "9" does not match "19" or "90",
+    # and guard pure integers against decimals ("0.9") and ISO dates ("2026-12-15").
     prefix = r"(?<![a-z0-9_])" if pat_norm[0].isascii() and pat_norm[0].isalnum() else ""
     suffix = r"(?![a-z0-9_])" if pat_norm[-1].isascii() and pat_norm[-1].isalnum() else ""
+    if pat_norm.isdigit():
+        prefix += r"(?<!\d\.)(?<!\d-)"
+        suffix = r"(?!\.\d)(?!-\d)" + suffix
     regex = re.compile(prefix + escaped + suffix)
     return [m.span() for m in regex.finditer(text_norm)]
 
@@ -999,50 +1141,61 @@ def normalize_agy_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
+_AGY_JSON_KEYS = frozenset({"conversation_id", "session_id", "response", "status", "usage", "error"})
+
+
 def _parse_json_after_preamble(stdout: str) -> dict[str, Any] | None:
+    """Scan stdout for the final JSON object carrying `agy` CLI response keys.
+
+    Ignores unrelated JSON snippets emitted by hooks or preambles (e.g. `{"level":"info"}`).
+    """
     if not stdout:
         return None
     idx = stdout.find("{")
     if idx < 0:
         return None
     decoder = json.JSONDecoder()
+    best: dict[str, Any] | None = None
     while idx >= 0:
         try:
-            obj, _ = decoder.raw_decode(stdout, idx)
-            if isinstance(obj, dict):
-                return obj
+            obj, end = decoder.raw_decode(stdout, idx)
+            if isinstance(obj, dict) and _AGY_JSON_KEYS.intersection(obj.keys()):
+                best = obj
+                idx = stdout.find("{", end)
+                continue
         except json.JSONDecodeError:
             pass
         idx = stdout.find("{", idx + 1)
-    return None
+    return best
 
 
 def _clean_agy_conversation(agy_bin: pathlib.Path, conv_id: str) -> bool:
     if not conv_id:
         return False
+    # Never hold _CLEANUP_LOCK across blocking subprocess I/O or retry sleep.
+    ok = False
+    for attempt in range(2):
+        try:
+            # CRITICAL: --yes MUST precede <conversation_id>.
+            proc = subprocess.run(
+                [str(agy_bin), "conversations", "clean", "--yes", conv_id],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=30,
+                check=False,
+            )
+            ok = proc.returncode == 0
+        except Exception:
+            ok = False
+        if ok:
+            break
+        if attempt == 0:
+            time.sleep(0.5)
     with _CLEANUP_LOCK:
         _CLEANUP_STATS["attempted"] += 1
-        ok = False
-        for attempt in range(2):
-            try:
-                # CRITICAL: --yes MUST precede <conversation_id>.
-                proc = subprocess.run(
-                    [str(agy_bin), "conversations", "clean", "--yes", conv_id],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=CREATE_NO_WINDOW,
-                    timeout=30,
-                    check=False,
-                )
-                ok = proc.returncode == 0
-            except Exception:
-                ok = False
-            if ok:
-                break
-            if attempt == 0:
-                time.sleep(0.5)
         if ok:
             _CLEANUP_STATS["succeeded"] += 1
         else:
@@ -1119,13 +1272,15 @@ def invoke_agy_cli(
             payload = _parse_json_after_preamble(proc.stdout or "")
             if payload:
                 conv_id = payload.get("conversation_id") or payload.get("session_id")
+            if not conv_id:
+                conv_id = _extract_conv_id(proc.stdout)
             if proc.returncode != 0:
                 raise RuntimeError(
                     redact_secrets(
                         f"agy exit {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:400]}"
                     )
                 )
-            if not payload:
+            if not payload or ("response" not in payload and payload.get("status") != "SUCCESS"):
                 raise RuntimeError(
                     redact_secrets(f"agy returned non-JSON stdout: {(proc.stdout or '')[:300]}")
                 )
@@ -1157,11 +1312,86 @@ def invoke_agy_cli(
     raise last_err
 
 
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on API endpoints so auth headers are never forwarded cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect ({code}) on API endpoint",
+            headers,
+            fp,
+        )
+
+
+def _validate_api_base_url(base_url: str) -> str:
+    parsed = urllib.parse.urlparse((base_url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid API base_url (expected http:// or https://): {base_url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("API base_url must not contain embedded userinfo credentials")
+    host = parsed.hostname.strip("[]")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or str(ip) in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254"):
+            raise ValueError(f"Refusing blocked metadata/link-local API host: {host}")
+    except ValueError as exc:
+        if "Refusing blocked" in str(exc):
+            raise
+    return base_url.strip().rstrip("/")
+
+
+def _http_post_json(
+    url: str,
+    *,
+    body: bytes,
+    headers: dict[str, str],
+    timeout_sec: int,
+    label: str,
+    api_key: str,
+    max_retries: int = 2,
+) -> tuple[dict[str, Any], float]:
+    opener = urllib.request.build_opener(_NoAuthRedirectHandler())
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        t0 = time.perf_counter()
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                raw = resp.read().decode("utf-8")
+            return json.loads(raw), (time.perf_counter() - t0) * 1000.0
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            err = RuntimeError(
+                redact_secrets(
+                    f"{label} HTTP {exc.code}: {err_body[:400]}",
+                    extra_secrets=(api_key,),
+                )
+            )
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                last_err = err
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise err from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            err = RuntimeError(
+                redact_secrets(f"{label} network error: {exc}", extra_secrets=(api_key,))
+            )
+            last_err = err
+            if attempt < max_retries:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise err from exc
+    assert last_err is not None
+    raise last_err
+
+
 def invoke_openai_compat(model_cfg: dict[str, Any], prompt: str) -> dict[str, Any]:
     api_key = os.environ.get(model_cfg["api_key_env"], "").strip()
     if not api_key:
         raise EnvironmentError(f"{model_cfg['api_key_env']} not set")
-    url = model_cfg["base_url"].rstrip("/") + "/chat/completions"
+    url = _validate_api_base_url(model_cfg["base_url"]) + "/chat/completions"
     body = json.dumps(
         {
             "model": model_cfg["id"],
@@ -1169,32 +1399,27 @@ def invoke_openai_compat(model_cfg: dict[str, Any], prompt: str) -> dict[str, An
             "temperature": 0,
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
+    data, latency_ms = _http_post_json(
         url,
-        data=body,
+        body=body,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
-        method="POST",
+        timeout_sec=int(model_cfg.get("timeout_sec", 90)),
+        label="openai_compat",
+        api_key=api_key,
     )
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=int(model_cfg.get("timeout_sec", 90))) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(redact_secrets(f"openai_compat HTTP {exc.code}: {err_body[:400]}")) from exc
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    data = json.loads(raw)
-    text = data["choices"][0]["message"]["content"]
+    msg = (data.get("choices") or [{}])[0].get("message") or {}
+    raw_content = msg.get("content")
+    text = "" if raw_content is None else str(raw_content)
     usage = data.get("usage") or {}
     raw_in = int(usage.get("prompt_tokens") or 0)
     cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     out_tok = int(usage.get("completion_tokens") or 0)
     think_tok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
     return {
-        "response": str(text).strip(),
+        "response": text.strip(),
         "latency_ms": round(latency_ms, 2),
         "raw_input_tokens": raw_in,
         "uncached_input_tokens": max(0, raw_in - cached),
@@ -1208,7 +1433,7 @@ def invoke_anthropic(model_cfg: dict[str, Any], prompt: str) -> dict[str, Any]:
     api_key = os.environ.get(model_cfg["api_key_env"], "").strip()
     if not api_key:
         raise EnvironmentError(f"{model_cfg['api_key_env']} not set")
-    url = model_cfg["base_url"].rstrip("/") + "/messages"
+    url = _validate_api_base_url(model_cfg["base_url"]) + "/messages"
     body = json.dumps(
         {
             "model": model_cfg["id"],
@@ -1217,25 +1442,18 @@ def invoke_anthropic(model_cfg: dict[str, Any], prompt: str) -> dict[str, Any]:
             "messages": [{"role": "user", "content": prompt}],
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
+    data, latency_ms = _http_post_json(
         url,
-        data=body,
+        body=body,
         headers={
             "x-api-key": api_key,
             "anthropic-version": model_cfg.get("anthropic_version", "2023-06-01"),
             "Content-Type": "application/json",
         },
-        method="POST",
+        timeout_sec=int(model_cfg.get("timeout_sec", 90)),
+        label="anthropic",
+        api_key=api_key,
     )
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=int(model_cfg.get("timeout_sec", 90))) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(redact_secrets(f"anthropic HTTP {exc.code}: {err_body[:400]}")) from exc
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    data = json.loads(raw)
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
     usage = data.get("usage") or {}
     uncached = int(usage.get("input_tokens") or 0)
@@ -1247,14 +1465,32 @@ def invoke_anthropic(model_cfg: dict[str, Any], prompt: str) -> dict[str, Any]:
         "raw_input_tokens": uncached + cache_read + cache_create,
         "uncached_input_tokens": uncached,
         "cache_read_tokens": cache_read,
+        "cache_creation_input_tokens": cache_create,
         "output_tokens": int(usage.get("output_tokens") or 0),
         "thinking_tokens": 0,
     }
 
 
+def _safe_cache_segment(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._\-]", "_", (raw or "").strip())
+    if not cleaned or cleaned in (".", "..") or ".." in cleaned or cleaned != raw:
+        digest = hashlib.sha256((raw or "").encode("utf-8")).hexdigest()[:8]
+        stem = re.sub(r"[^A-Za-z0-9_\-]", "_", (raw or fallback).strip()).strip("_") or fallback
+        return f"{stem}_{digest}"
+    return cleaned
+
+
 def _cache_file(cache_dir: pathlib.Path, model_id: str, condition: str, qid: str) -> pathlib.Path:
-    safe_model = re.sub(r"[^A-Za-z0-9._\-]", "_", model_id)
-    return cache_dir / safe_model / f"{condition}__{qid}.json"
+    safe_model = _safe_cache_segment(model_id, "model")
+    safe_cond = _safe_cache_segment(condition, "cond")
+    safe_qid = _safe_cache_segment(qid, "qid")
+    target = (cache_dir / safe_model / f"{safe_cond}__{safe_qid}.json").resolve()
+    root = cache_dir.resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Refusing cache path outside cache_dir: {target}") from exc
+    return target
 
 
 def _read_cache(path: pathlib.Path) -> dict[str, Any] | None:
@@ -1270,10 +1506,17 @@ def _read_cache(path: pathlib.Path) -> dict[str, Any] | None:
 def _write_cache(path: pathlib.Path, payload: dict[str, Any]) -> None:
     with _CACHE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2)) + "\n",
-            encoding="utf-8",
-        )
+        content = redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2)) + "\n"
+        tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            tmp_path.write_text(content, encoding="utf-8")
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def _mean(vals: list[float]) -> float:
@@ -1330,11 +1573,20 @@ def _run_model(
     cache_dir: pathlib.Path,
     concurrency: int,
     agy_bin: pathlib.Path | None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     model_id = model_cfg["id"]
     channel = model_cfg["channel"]
     display_name = model_cfg.get("display_name", model_id)
     timeout_sec = int(model_cfg.get("timeout_sec", 90))
+    agy_bin_box: dict[str, pathlib.Path | None] = {"bin": agy_bin}
+    agy_bin_lock = threading.Lock()
+
+    def get_agy_bin() -> pathlib.Path:
+        with agy_bin_lock:
+            if agy_bin_box["bin"] is None:
+                agy_bin_box["bin"] = resolve_agy_bin()
+            return agy_bin_box["bin"]
 
     if channel in ("openai_compat", "anthropic"):
         key_env = model_cfg.get("api_key_env", "")
@@ -1357,13 +1609,12 @@ def _run_model(
 
     harness_base_tokens = 0
     if channel == "agy_cli":
-        assert agy_bin is not None
         cal_path = _cache_file(cache_dir, model_id, "_calibration", "base")
-        cal = _read_cache(cal_path)
+        cal = _read_cache(cal_path) if use_cache else None
         if not cal:
             print(f"[{model_id}] calibrating harness_base_tokens...", flush=True)
             cal_res = invoke_agy_cli(
-                agy_bin=agy_bin,
+                agy_bin=get_agy_bin(),
                 model_id=model_id,
                 prompt="Reply with exactly OK",
                 work_dir=env["root_dir"],
@@ -1375,7 +1626,8 @@ def _run_model(
                 "cache_read_tokens": cal_res["cache_read_tokens"],
                 "response": cal_res["response"],
             }
-            _write_cache(cal_path, cal)
+            if use_cache:
+                _write_cache(cal_path, cal)
         else:
             _record_cached_reuse()
         harness_base_tokens = int(cal["harness_base_tokens"])
@@ -1391,6 +1643,9 @@ def _run_model(
 
     def run_one(cond: str, q: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         prompt, hits = build_prompt(cond, q, env, corpus)
+        prompt_hash = hashlib.sha256(
+            f"{channel}|{model_cfg.get('base_url', '')}|{prompt}".encode("utf-8")
+        ).hexdigest()
         foreign_ids = set(q.get("stale_or_foreign_record_ids") or []) if q["category"] == "cross_project_isolation" else set()
         prompt_foreign_exposed = (
             q["category"] == "cross_project_isolation"
@@ -1401,23 +1656,26 @@ def _run_model(
             )
         )
         cpath = _cache_file(cache_dir, model_id, cond, q["id"])
-        cached = _read_cache(cpath)
-        if cached:
+        cached = _read_cache(cpath) if use_cache else None
+        if cached and cached.get("prompt_sha256") in (None, prompt_hash):
             if channel == "agy_cli":
                 _record_cached_reuse()
-            # Always re-grade cached raw outputs with the current deterministic grader.
+            # Always re-grade cached raw outputs with the current deterministic grader
+            # and recompute delta_context_tokens against current calibration.
             resp_text = redact_secrets(cached["response"])
             cached["response"] = resp_text
             cached["grade"] = grade_response(q, resp_text)
             cached["prompt_foreign_exposed"] = prompt_foreign_exposed
+            cached["delta_context_tokens"] = max(
+                0, int(cached.get("raw_input_tokens", 0)) - harness_base_tokens
+            )
             with counter_lock:
                 done_counter["n"] += 1
             return cond, cached
 
         if channel == "agy_cli":
-            assert agy_bin is not None
             raw = invoke_agy_cli(
-                agy_bin=agy_bin,
+                agy_bin=get_agy_bin(),
                 model_id=model_id,
                 prompt=prompt,
                 work_dir=env["root_dir"],
@@ -1438,6 +1696,7 @@ def _run_model(
             "question": q["question"],
             "query_keywords": q["query_keywords"],
             "retrieved_ids": [h["id"] for h in hits],
+            "prompt_sha256": prompt_hash,
             "prompt_estimated_tokens": estimate_tokens(prompt),
             "raw_input_tokens": raw["raw_input_tokens"],
             "uncached_input_tokens": raw["uncached_input_tokens"],
@@ -1450,7 +1709,8 @@ def _run_model(
             "prompt_foreign_exposed": prompt_foreign_exposed,
             "grade": grade,
         }
-        _write_cache(cpath, sample)
+        if use_cache:
+            _write_cache(cpath, sample)
         with counter_lock:
             done_counter["n"] += 1
             cur = done_counter["n"]
@@ -1467,11 +1727,19 @@ def _run_model(
             c, s = run_one(cond, q)
             results_by_cond[c].append(s)
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futs = [pool.submit(run_one, cond, q) for cond, q in tasks]
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+        futs = [pool.submit(run_one, cond, q) for cond, q in tasks]
+        try:
             for fut in concurrent.futures.as_completed(futs):
                 c, s = fut.result()
                 results_by_cond[c].append(s)
+        except Exception:
+            for f in futs:
+                f.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     order_map = {q["id"]: idx for idx, q in enumerate(questions)}
     cond_out: dict[str, Any] = {}
@@ -1602,12 +1870,15 @@ def build_video_data(
 
 
 def render_summary_markdown(report: dict[str, Any], corpus: dict[str, Any]) -> str:
+    structured_n = len(corpus.get("records") or [])
+    total_n = int(corpus.get("target_total_rows") or structured_n)
+    filler_n = max(0, total_n - structured_n)
     lines = [
         "# Live E2E Multi-Model Benchmark Summary",
         "",
         f"- Generated at: `{report['generated_at']}`",
-        f"- Questions: `{report['questions_count']}` (6 categories × 4, EN/ZH bilingual)",
-        f"- Corpus: `120` structured dual-project records + `880` deterministic filler = `1,000` Engram rows",
+        f"- Questions: `{report['questions_count']}` (EN/ZH bilingual)",
+        f"- Corpus: `{structured_n}` structured dual-project records + `{filler_n}` deterministic filler = `{total_n:,}` Engram rows",
         f"- Manual re-brief reference size: `~{report['manual_rebrief_reference_tokens']}` estimated tokens (measured from fixture runbook)",
         "",
         "> **Fairness disclosure:** `codex_v2` and `agy_cortext` receive the exact same `query_keywords` from `questions.json` (Top-3 hits). "
@@ -1618,8 +1889,10 @@ def render_summary_markdown(report: dict[str, Any], corpus: dict[str, Any]) -> s
     ]
     for m in report.get("models", []):
         if m.get("status") != "completed":
+            status_lbl = m.get("status", "skipped")
+            detail = m.get("reason") or m.get("error") or "not configured"
             lines.append(
-                f"| {m['display_name']} | *(skipped: {m.get('reason', 'not configured')})* | — | — | — | — | — | — | — | — | — |"
+                f"| {m['display_name']} | *({status_lbl}: {detail})* | — | — | — | — | — | — | — | — | — |"
             )
             continue
         for cond, cdata in m["conditions"].items():
@@ -1658,22 +1931,26 @@ def render_summary_markdown(report: dict[str, Any], corpus: dict[str, Any]) -> s
     for m in report.get("models", []):
         if m.get("status") != "completed":
             continue
+        cond_cols = [
+            c
+            for c in ("no_memory", "codex_v2", "agy_cortext", "manual_rebrief")
+            if c in m["conditions"]
+        ]
+        if not cond_cols:
+            continue
         lines.append(f"## {m['display_name']} (`{m['id']}`) — Category Breakdown")
         lines.append("")
         lines.append(f"- Channel: `{m['channel']}`, calibrated `harness_base_tokens`: `{m['harness_base_tokens']}`")
         lines.append("")
-        lines.append("| Category | `no_memory` | `codex_v2` | `agy_cortext` |")
-        lines.append("|---|---:|---:|---:|")
-        cats = sorted(m["conditions"]["agy_cortext"]["by_category"].keys()) if "agy_cortext" in m["conditions"] else []
+        lines.append("| Category | " + " | ".join(f"`{c}`" for c in cond_cols) + " |")
+        lines.append("|---|" + "|".join("---:" for _ in cond_cols) + "|")
+        cats = sorted({cat for c in cond_cols for cat in m["conditions"][c]["by_category"].keys()})
         for cat in cats:
             vals = []
-            for cond in ("no_memory", "codex_v2", "agy_cortext"):
-                if cond in m["conditions"]:
-                    acc = m["conditions"][cond]["by_category"][cat]["accuracy"] * 100
-                    vals.append(f"{acc:.0f}%")
-                else:
-                    vals.append("—")
-            lines.append(f"| `{cat}` | {vals[0]} | {vals[1]} | {vals[2]} |")
+            for cond in cond_cols:
+                cdata = m["conditions"][cond]["by_category"].get(cat)
+                vals.append(f"{cdata['accuracy'] * 100:.0f}%" if cdata is not None else "—")
+            lines.append(f"| `{cat}` | " + " | ".join(vals) + " |")
         lines.append("")
     return "\n".join(lines)
 
@@ -1717,13 +1994,14 @@ def run_dry_run(
                     codex_iso_exposed += 1
             row_parts.append(f"{cond}={estimate_tokens(prompt)}tok/{hit_ids}")
         print(" | ".join(row_parts))
-    print(f"codex_v2 isolation questions exposing foreign project hits: {codex_iso_exposed}/4")
+    iso_total = sum(1 for q in questions_data["questions"] if q["category"] == "cross_project_isolation")
+    print(f"codex_v2 isolation questions exposing foreign project hits: {codex_iso_exposed}/{iso_total}")
     return 1 if errors else 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Isolated multi-model live E2E benchmark for agy-cortext")
-    p.add_argument("--models", default="", help="Comma-separated model IDs from config (default: all in config)")
+    p.add_argument("--models", default="", help="Comma-separated model IDs from config (default: all enabled in config)")
     p.add_argument("--config", type=pathlib.Path, default=DEFAULT_MODELS_PATH)
     p.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS_PATH)
     p.add_argument("--questions", type=pathlib.Path, default=DEFAULT_QUESTIONS_PATH)
@@ -1732,54 +2010,92 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--builtin-json", type=pathlib.Path, default=None, help="Path to benchmarks/results/builtin.json to merge into video-data.json")
     p.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT_DIR)
     p.add_argument("--cache-dir", type=pathlib.Path, default=DEFAULT_CACHE_DIR)
+    p.add_argument("--no-cache", action="store_true", help="Bypass .cache/ and run all calls fresh")
     p.add_argument("--concurrency", type=int, default=1, help="Parallel calls per model (default 1)")
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    corpus = load_corpus(args.corpus)
-    questions_data = load_questions(args.questions)
-    models_cfg = load_json(args.config)["models"]
-    selected_ids = {s.strip() for s in args.models.split(",") if s.strip()}
+def _select_models_to_run(
+    models_cfg: list[dict[str, Any]], selected_ids_csv: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return `(active_models, disabled_skipped_records)` honoring `enabled: false` when `--models` is unset."""
+    selected_ids = {s.strip() for s in (selected_ids_csv or "").split(",") if s.strip()}
     if selected_ids:
-        models_to_run = [m for m in models_cfg if m["id"] in selected_ids]
-        found_ids = {m["id"] for m in models_to_run}
+        active = [m for m in models_cfg if m["id"] in selected_ids]
+        found_ids = {m["id"] for m in active}
         missing = sorted(selected_ids - found_ids)
         if missing:
             raise SystemExit(f"Unknown model id(s) in --models: {missing}")
-    else:
-        models_to_run = models_cfg
+        return active, []
+
+    active = []
+    skipped = []
+    for m in models_cfg:
+        if m.get("enabled", True) is False:
+            skipped.append(
+                {
+                    "id": m["id"],
+                    "display_name": m.get("display_name", m["id"]),
+                    "channel": m.get("channel", "unknown"),
+                    "status": "skipped",
+                    "reason": "disabled in config (enabled: false)",
+                }
+            )
+        else:
+            active.append(m)
+    return active, skipped
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.builtin_json is not None and not args.builtin_json.is_file():
+        raise SystemExit(f"--builtin-json path does not exist: {args.builtin_json}")
+    corpus = load_corpus(args.corpus)
+    questions_data = load_questions(args.questions)
+    models_cfg = load_json(args.config)["models"]
+    models_to_run, disabled_results = _select_models_to_run(models_cfg, args.models)
 
     conditions = ["no_memory", "codex_v2", "agy_cortext"]
     if args.include_manual_rebrief:
         conditions.append("manual_rebrief")
 
-    engram_bin = resolve_engram_bin()
+    engram_bin = resolve_engram_bin_opt()
     reset_cleanup_stats()
     with tempfile.TemporaryDirectory(prefix="agy_cortext_live_e2e_", ignore_cleanup_errors=True) as td:
-        env = build_isolated_environment(corpus, pathlib.Path(td), engram_bin=engram_bin)
+        env = build_isolated_environment(
+            corpus, pathlib.Path(td), engram_bin=engram_bin, allow_inline_schema=True
+        )
         try:
             if args.dry_run:
                 return run_dry_run(corpus, questions_data, conditions, env)
 
-            needs_agy = any(m["channel"] == "agy_cli" for m in models_to_run)
-            agy_bin = resolve_agy_bin() if needs_agy else None
-
             model_results = []
             for m in models_to_run:
                 print(f"\n=== Running {m.get('display_name', m['id'])} ({m['id']}) ===", flush=True)
-                res = _run_model(
-                    m,
-                    conditions=conditions,
-                    questions=questions_data["questions"],
-                    env=env,
-                    corpus=corpus,
-                    cache_dir=args.cache_dir,
-                    concurrency=max(1, int(args.concurrency)),
-                    agy_bin=agy_bin,
-                )
+                try:
+                    res = _run_model(
+                        m,
+                        conditions=conditions,
+                        questions=questions_data["questions"],
+                        env=env,
+                        corpus=corpus,
+                        cache_dir=args.cache_dir,
+                        concurrency=max(1, int(args.concurrency)),
+                        agy_bin=None,
+                        use_cache=not args.no_cache,
+                    )
+                except Exception as exc:
+                    err_msg = redact_secrets(str(exc))
+                    print(f"[{m['id']}] ERROR: {err_msg}", file=sys.stderr, flush=True)
+                    res = {
+                        "id": m["id"],
+                        "display_name": m.get("display_name", m["id"]),
+                        "channel": m.get("channel", "unknown"),
+                        "status": "error",
+                        "error": err_msg,
+                    }
                 model_results.append(res)
+            model_results.extend(disabled_results)
         finally:
             close_isolated_environment(env)
 
@@ -1800,7 +2116,7 @@ def main(argv: list[str] | None = None) -> int:
     summary_path.write_text(redact_secrets(render_summary_markdown(report, corpus)) + "\n", encoding="utf-8")
     print(f"\nWrote {report_path} and {summary_path}", flush=True)
 
-    builtin = load_json(args.builtin_json) if (args.builtin_json and args.builtin_json.is_file()) else None
+    builtin = load_json(args.builtin_json) if args.builtin_json is not None else None
     if builtin is not None:
         video_path = args.out_dir / "video-data.json"
         video_data = build_video_data(builtin, report, questions_data)
@@ -1815,6 +2131,8 @@ def main(argv: list[str] | None = None) -> int:
     if stats["failed"] > 0:
         print(f"WARNING: failed to clean conversations: {stats['failed_ids']}", file=sys.stderr)
         return 2
+    if any(m.get("status") == "error" for m in model_results):
+        return 1
     return 0
 
 

@@ -21,7 +21,7 @@ use crate::dataset::{
     BENCH_ENGRAM_PROJECT_A, BenchDataset, build_default_dataset, load_queries_jsonl,
     load_records_jsonl, reference_now,
 };
-use crate::engram_harness::resolve_engram_bin;
+use crate::engram_harness::{resolve_engram_bin, resolve_engram_bin_opt};
 use crate::eviction::run_eviction_suite;
 use crate::metrics::BenchmarkReport;
 use crate::recall::{RecallSuiteConfig, run_recall_and_scale_suite};
@@ -71,6 +71,9 @@ struct Args {
     /// Skip Layer 1 eviction replay (useful for external QA datasets without future-use labels).
     #[arg(long)]
     skip_eviction: bool,
+    /// Skip Layer 6 in-process hot-path latency benchmarks.
+    #[arg(long)]
+    skip_hot_path: bool,
     /// Assumed per-session repo/history re-read tokens for the `no-memory` baseline.
     #[arg(long, default_value_t = DEFAULT_NO_MEMORY_REREAD_TOKENS)]
     no_memory_reread_tokens: usize,
@@ -117,13 +120,20 @@ fn main() -> Result<()> {
         args.session_start_warmup,
         args.session_start_iters,
     )?;
-    let engram_bin = args.engram_bin.unwrap_or_else(resolve_engram_bin);
+    let needs_external_engram = !args.skip_mcp || args.include_engram_cli;
+    let engram_bin_opt: Option<PathBuf> = if let Some(explicit) = args.engram_bin {
+        Some(explicit)
+    } else if needs_external_engram {
+        Some(resolve_engram_bin())
+    } else {
+        resolve_engram_bin_opt()
+    };
     let (recall, scale_latency) = run_recall_and_scale_suite(
         &dataset,
         &queries,
         now,
         &RecallSuiteConfig {
-            engram_bin: &engram_bin,
+            engram_bin: engram_bin_opt.as_deref(),
             engram_project: &args.engram_project,
             scales: &scales,
             queries_per_scale: args.queries_per_scale,
@@ -138,10 +148,10 @@ fn main() -> Result<()> {
         &recall,
         args.no_memory_reread_tokens,
     );
-    let hot_path = if args.skip_eviction {
+    let hot_path = if args.skip_hot_path {
         Vec::new()
     } else {
-        hook_hotpath::run_hook_hotpath_suite(&engram_bin, &scales, 3, 25)?
+        hook_hotpath::run_hook_hotpath_suite(engram_bin_opt.as_deref(), &scales, 3, 25)?
     };
 
     let report = BenchmarkReport {

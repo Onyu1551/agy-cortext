@@ -433,6 +433,54 @@ class RenderBenchChartsTest(unittest.TestCase):
             text = _svg_text(out_dir / "multi-model-e2e.svg")
             self.assertIn(weird_name, text)
 
+    def test_handles_null_optional_metrics_nan_control_chars_and_normal_caching(self) -> None:
+        from render_bench_charts import (
+            _detect_cache_anomaly,
+            render_all_charts,
+            render_recall_and_isolation_svg,
+            render_token_savings_svg,
+        )
+
+        # 1. Null Option<f64> fields (`break_even_sessions_vs_no_memory`, `speedup_vs_baseline`)
+        #    and NaN ratios must never crash or fabricate 100.0%.
+        builtin = _make_builtin_fixture()
+        for row in builtin["token_ledger"]:
+            row["break_even_sessions_vs_no_memory"] = None
+        for row in builtin["hot_path"]:
+            row["speedup_vs_baseline"] = None
+        builtin["recall"][0]["hit_at_5"] = float("nan")
+
+        ts_svg = render_token_savings_svg(builtin)
+        ri_svg = render_recall_and_isolation_svg(builtin)
+        ET.fromstring(ts_svg)
+        ET.fromstring(ri_svg)
+        self.assertIn("n/a", ts_svg)
+        self.assertIn("n/a", ri_svg)
+
+        # 2. Normal prompt caching (avg_delta_context_tokens == avg_prompt_estimated_tokens)
+        #    must NOT be flagged as a CLI cache anomaly.
+        normal_cached_model = _make_model(
+            "openai-normal",
+            "Model\x1b[31m Red",
+            nm_delta=120.0,
+            cache_samples=[0] + [96] * 23,
+        )
+        self.assertIsNone(_detect_cache_anomaly(normal_cached_model))
+
+        # 3. Illegal XML control chars (\x1b) are stripped so output remains well-formed XML.
+        live = {
+            "benchmark_version": "v1",
+            "questions_count": 24,
+            "manual_rebrief_reference_tokens": 4460,
+            "models": [normal_cached_model],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            b_path, l_path, out_dir = self._write_inputs(tmp, builtin, live)
+            paths = render_all_charts(b_path, l_path, out_dir)
+            for p in paths:
+                ET.parse(p)
+
 
 if __name__ == "__main__":
     unittest.main()

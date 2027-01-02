@@ -89,6 +89,7 @@ pub fn run_session_start_suite(
     warmup: usize,
     iters: usize,
 ) -> Result<SessionStartOutput> {
+    anyhow::ensure!(iters > 0, "session_start_iters must be > 0");
     let tmp = TempDir::new().context("create temp dir for session-start bench")?;
     let primary_scope = primary_project_scope(&dataset.records);
 

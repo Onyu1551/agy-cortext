@@ -116,27 +116,28 @@ fn tally_selection(
 }
 
 /// Deterministically simulates Engram's scoped topic-key upsert archive: retains the newest
-/// record per `(engram_project, engram_scope, topic_key)`.
+/// record per non-empty `(engram_project, engram_scope, topic_key)` (preferring later entries on
+/// same-day ties), while keeping untagged records (`topic_key == ""`) distinctly by ID.
 fn simulate_cold_archive_ids(records: &[BenchRecord]) -> HashSet<String> {
     let mut best: HashMap<(&str, &str, &str), &BenchRecord> = HashMap::new();
+    let mut ids: HashSet<String> = HashSet::new();
     for r in records {
-        if r.topic_key.trim().is_empty() {
+        let tk = r.topic_key.trim();
+        if tk.is_empty() {
+            ids.insert(r.id.clone());
             continue;
         }
-        let key = (
-            r.engram_project.as_str(),
-            r.engram_scope.as_str(),
-            r.topic_key.as_str(),
-        );
+        let key = (r.engram_project.as_str(), r.engram_scope.as_str(), tk);
         best.entry(key)
             .and_modify(|cur| {
-                if r.age_days < cur.age_days {
+                if r.age_days <= cur.age_days {
                     *cur = r;
                 }
             })
             .or_insert(r);
     }
-    best.into_values().map(|r| r.id.clone()).collect()
+    ids.extend(best.into_values().map(|r| r.id.clone()));
+    ids
 }
 
 fn eval_eviction_spec(
@@ -368,26 +369,74 @@ pub fn agy_selected_records_for_scope<'a>(
         .collect()
 }
 
-/// Deduplicates a selected working set by `(engram_project, engram_scope, topic_key)` keeping the
-/// newest record, modeling Phase 2 consolidation replacing older versions on the same topic without
-/// peeking at oracle ground-truth `superseded` flags.
+/// Deduplicates a selected working set by non-empty `(engram_project, engram_scope, topic_key)`
+/// keeping the newest record (later entry wins same-day ties), while keeping untagged records
+/// distinct, modeling Phase 2 consolidation replacing older versions without peeking at oracle
+/// ground-truth `superseded` flags.
 pub fn dedup_selected_by_topic<'a>(records: &[&'a BenchRecord]) -> Vec<&'a BenchRecord> {
     let mut best: HashMap<(&str, &str, &str), &'a BenchRecord> = HashMap::new();
+    let mut untagged: Vec<&'a BenchRecord> = Vec::new();
     for &r in records {
-        let key = (
-            r.engram_project.as_str(),
-            r.engram_scope.as_str(),
-            r.topic_key.as_str(),
-        );
+        let tk = r.topic_key.trim();
+        if tk.is_empty() {
+            untagged.push(r);
+            continue;
+        }
+        let key = (r.engram_project.as_str(), r.engram_scope.as_str(), tk);
         best.entry(key)
             .and_modify(|cur| {
-                if r.age_days < cur.age_days {
+                if r.age_days <= cur.age_days {
                     *cur = r;
                 }
             })
             .or_insert(r);
     }
-    let mut kept: Vec<&'a BenchRecord> = best.into_values().collect();
+    let mut kept: Vec<&'a BenchRecord> = best.into_values().chain(untagged).collect();
     kept.sort_by(|a, b| a.age_days.cmp(&b.age_days).then_with(|| a.id.cmp(&b.id)));
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_archive_and_dedup_preserve_untagged_records_and_same_day_latest() {
+        let mk = |id: &str, topic: &str, age: i64| BenchRecord {
+            id: id.into(),
+            scope: "svc__11111111".into(),
+            engram_project: "svc".into(),
+            engram_scope: "project".into(),
+            obs_type: "decision".into(),
+            slug: id.into(),
+            title: id.into(),
+            content: id.into(),
+            topic_key: topic.into(),
+            age_days: age,
+            last_used_days_ago: Some(age),
+            usage_count: 1,
+            pinned: false,
+            cited_in_handbook: false,
+            needed_in_future: true,
+            superseded: false,
+            is_global_pref: false,
+            tag: "decision".into(),
+        };
+        let recs = vec![
+            mk("u1", "", 40),
+            mk("u2", "", 40),
+            mk("v1", "t/k", 1),
+            mk("v2", "t/k", 1),
+        ];
+        let cold = simulate_cold_archive_ids(&recs);
+        assert!(cold.contains("u1"));
+        assert!(cold.contains("u2"));
+        assert!(cold.contains("v2"));
+        assert!(!cold.contains("v1"));
+
+        let refs: Vec<&BenchRecord> = recs.iter().collect();
+        let deduped = dedup_selected_by_topic(&refs);
+        let ids: Vec<&str> = deduped.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["v2", "u1", "u2"]);
+    }
 }

@@ -9,7 +9,10 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use codex_memory_core::redact::estimate_tokens;
 
-use crate::dataset::{BenchDataset, BenchQuery, BenchRecord, GLOBAL_SCOPE, query_engram_project};
+use crate::dataset::{
+    BenchDataset, BenchQuery, BenchRecord, GLOBAL_SCOPE, build_scope_project_map,
+    query_engram_project,
+};
 use crate::engram_harness::{
     IsolatedEngramDb, PREVIEW_SNIPPET_CHARS, SearchOutcome, compact_snippet,
 };
@@ -192,7 +195,7 @@ where
 }
 
 pub struct RecallSuiteConfig<'a> {
-    pub engram_bin: &'a Path,
+    pub engram_bin: Option<&'a Path>,
     pub engram_project: &'a str,
     pub scales: &'a [usize],
     pub queries_per_scale: usize,
@@ -212,6 +215,7 @@ pub fn run_recall_and_scale_suite(
         .iter()
         .map(|r| (r.id.as_str(), r.scope.as_str()))
         .collect();
+    let scope_projects = build_scope_project_map(&dataset.records);
     let qctx = QueryCtx {
         queries,
         record_scopes: &record_scopes,
@@ -264,7 +268,7 @@ pub fn run_recall_and_scale_suite(
 
     // Build scoped `topic_key` upserted Engram DB once for trigram ablation, v0.2 UI scan,
     // and production `agy-cortext` backends.
-    let db_upsert = IsolatedEngramDb::build(
+    let db_upsert = IsolatedEngramDb::build_with_optional_engram(
         cfg.engram_bin,
         &dataset.records,
         now,
@@ -280,7 +284,7 @@ pub fn run_recall_and_scale_suite(
         db_upsert.total_rows,
         qctx,
         |q| {
-            let proj = query_engram_project(q, cfg.engram_project);
+            let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
             db_upsert.search_trigram_raw(&q.query, proj, limit)
         },
     )?);
@@ -292,13 +296,13 @@ pub fn run_recall_and_scale_suite(
         db_upsert.total_rows,
         qctx,
         |q| {
-            let proj = query_engram_project(q, cfg.engram_project);
+            let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
             db_upsert.search_ui_full_table_scan(&q.query, proj, limit)
         },
     )?);
 
     // 5. Ablation: `agy-cortext-no-upsert` (Engram FTS5 without `topic_key` dedup).
-    let db_no_upsert = IsolatedEngramDb::build(
+    let db_no_upsert = IsolatedEngramDb::build_with_optional_engram(
         cfg.engram_bin,
         &dataset.records,
         now,
@@ -312,7 +316,7 @@ pub fn run_recall_and_scale_suite(
         db_no_upsert.total_rows,
         qctx,
         |q| {
-            let proj = query_engram_project(q, cfg.engram_project);
+            let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
             db_no_upsert.search_fts5_direct(&q.query, proj, limit)
         },
     )?);
@@ -324,7 +328,7 @@ pub fn run_recall_and_scale_suite(
         db_upsert.total_rows,
         qctx,
         |q| {
-            let proj = query_engram_project(q, cfg.engram_project);
+            let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
             db_upsert.search_fts5_direct(&q.query, proj, limit)
         },
     )?);
@@ -332,7 +336,7 @@ pub fn run_recall_and_scale_suite(
     if cfg.include_mcp {
         let mut mcp = db_upsert.spawn_warm_mcp()?;
         if let Some(first_q) = queries.first() {
-            let proj = query_engram_project(first_q, cfg.engram_project);
+            let proj = query_engram_project(first_q, &scope_projects, cfg.engram_project);
             let _ = mcp.mem_search(&first_q.query, proj, limit)?;
         }
         recall_rows.push(eval_recall_backend(
@@ -341,7 +345,7 @@ pub fn run_recall_and_scale_suite(
             db_upsert.total_rows,
             qctx,
             |q| {
-                let proj = query_engram_project(q, cfg.engram_project);
+                let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
                 mcp.mem_search(&q.query, proj, limit)
             },
         )?);
@@ -354,7 +358,7 @@ pub fn run_recall_and_scale_suite(
             db_upsert.total_rows,
             qctx,
             |q| {
-                let proj = query_engram_project(q, cfg.engram_project);
+                let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
                 db_upsert.search_cli(&q.query, proj, limit)
             },
         )?);
@@ -364,7 +368,7 @@ pub fn run_recall_and_scale_suite(
     //    never compare in-memory linear Vec scans as if they were 10k disk files).
     if !queries.is_empty() {
         for &rows in cfg.scales {
-            let db = IsolatedEngramDb::build(
+            let db = IsolatedEngramDb::build_with_optional_engram(
                 cfg.engram_bin,
                 &dataset.records,
                 now,
@@ -382,7 +386,7 @@ pub fn run_recall_and_scale_suite(
                 n,
                 5,
                 |q| {
-                    let proj = query_engram_project(q, cfg.engram_project);
+                    let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
                     db.search_fts5_direct(&q.query, proj, limit)
                 },
             )?);
@@ -397,7 +401,7 @@ pub fn run_recall_and_scale_suite(
                     n,
                     5,
                     |q| {
-                        let proj = query_engram_project(q, cfg.engram_project);
+                        let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
                         mcp.mem_search(&q.query, proj, limit)
                     },
                 )?);
@@ -415,7 +419,7 @@ pub fn run_recall_and_scale_suite(
                     cli_n,
                     0,
                     |q| {
-                        let proj = query_engram_project(q, cfg.engram_project);
+                        let proj = query_engram_project(q, &scope_projects, cfg.engram_project);
                         db.search_cli(&q.query, proj, limit)
                     },
                 )?);
