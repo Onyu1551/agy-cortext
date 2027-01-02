@@ -1,0 +1,40 @@
+{
+  "schema_version": "v1",
+  "note": "Copy to benchmarks/live-e2e/models.local.json to customize endpoints or add keys via environment variable names ONLY. Never commit raw API keys.",
+  "models": [
+    {
+      "id": "gemini-4-neon-high",
+      "display_name": "Gemini Neon (High)",
+      "channel": "agy_cli",
+      "enabled": true,
+      "timeout_sec": 90
+    },
+    {
+      "id": "claude-opus-5-5-high",
+      "display_name": "Claude Opus 5.5 (High)",
+      "channel": "agy_cli",
+      "enabled": true,
+      "timeout_sec": 90
+    },
+    {
+      "id": "gpt-6.3",
+      "display_name": "GPT-6.3",
+      "channel": "openai_compat",
+      "enabled": false,
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "timeout_sec": 90
+    },
+    {
+      "id": "astra",
+      "display_name": "Astra",
+      "channel": "anthropic",
+      "enabled": false,
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "anthropic_version": "2023-06-01",
+      "max_tokens": 512,
+      "timeout_sec": 90
+    }
+  ]
+}
