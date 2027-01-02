@@ -192,6 +192,21 @@ pub fn run_recall_and_scale_suite(
     let mut recall_rows = Vec::new();
     let mut scale_rows = Vec::new();
 
+    // 0. Baseline: no persistent memory at all.
+    recall_rows.push(eval_recall_backend(
+        "no-memory",
+        "none",
+        0,
+        queries,
+        |_| {
+            Ok(SearchOutcome {
+                ids: Vec::new(),
+                reply_tokens: 0,
+                latency_ms: 0.0,
+            })
+        },
+    )?);
+
     // 1. Codex native replica: flat hot 30d/64 Markdown corpus (no Engram, no project filter).
     let codex_hot = codex_native_hot_records(dataset, now);
     let codex_corpus: Vec<LexicalEntry<'_>> = codex_hot
@@ -220,7 +235,42 @@ pub fn run_recall_and_scale_suite(
         |q| Ok(lexical_scan(&all_corpus, &q.query, limit)),
     )?);
 
-    // 3. Ablation: `agy-cortext-no-upsert` (Engram FTS5 without `topic_key` dedup).
+    // Build scoped `topic_key` upserted Engram DB once for trigram ablation, v0.2 UI scan,
+    // and production `agy-cortext` backends.
+    let db_upsert = IsolatedEngramDb::build(
+        cfg.engram_bin,
+        &dataset.records,
+        now,
+        true,
+        0,
+        cfg.engram_project,
+    )?;
+
+    // 3. Ablation: raw SQLite FTS5 trigram only (no LIKE fallback for <3-char CJK queries).
+    recall_rows.push(eval_recall_backend(
+        "engram-trigram-raw",
+        "engram-fts5-trigram-only",
+        db_upsert.total_rows,
+        queries,
+        |q| {
+            let proj = query_engram_project(q, cfg.engram_project);
+            db_upsert.search_trigram_raw(&q.query, proj, limit)
+        },
+    )?);
+
+    // 4. `agy-memory-v0.2` replica: full-table RAM load + substring scan (recall tied, slower).
+    recall_rows.push(eval_recall_backend(
+        "agy-memory-v0.2",
+        "engram-ui-full-scan",
+        db_upsert.total_rows,
+        queries,
+        |q| {
+            let proj = query_engram_project(q, cfg.engram_project);
+            db_upsert.search_ui_full_table_scan(&q.query, proj, limit)
+        },
+    )?);
+
+    // 5. Ablation: `agy-cortext-no-upsert` (Engram FTS5 without `topic_key` dedup).
     let db_no_upsert = IsolatedEngramDb::build(
         cfg.engram_bin,
         &dataset.records,
@@ -240,15 +290,7 @@ pub fn run_recall_and_scale_suite(
         },
     )?);
 
-    // 4. Production `agy-cortext`: Engram FTS5 with scoped `topic_key` upsert + project filter.
-    let db_upsert = IsolatedEngramDb::build(
-        cfg.engram_bin,
-        &dataset.records,
-        now,
-        true,
-        0,
-        cfg.engram_project,
-    )?;
+    // 6. Production `agy-cortext`: Engram FTS5 with scoped `topic_key` upsert + project filter.
     recall_rows.push(eval_recall_backend(
         "agy-cortext",
         "engram-fts5-direct",

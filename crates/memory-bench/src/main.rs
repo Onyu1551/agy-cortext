@@ -4,7 +4,6 @@
 mod dataset;
 mod engram_harness;
 mod eviction;
-#[allow(dead_code)]
 mod hook_hotpath;
 mod metrics;
 mod recall;
@@ -27,7 +26,7 @@ use crate::eviction::run_eviction_suite;
 use crate::metrics::BenchmarkReport;
 use crate::recall::{RecallSuiteConfig, run_recall_and_scale_suite};
 use crate::session_start::run_session_start_suite;
-use crate::token_ledger::run_token_ledger_suite;
+use crate::token_ledger::{DEFAULT_NO_MEMORY_REREAD_TOKENS, run_token_ledger_suite};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -72,6 +71,9 @@ struct Args {
     /// Skip Layer 1 eviction replay (useful for external QA datasets without future-use labels).
     #[arg(long)]
     skip_eviction: bool,
+    /// Assumed per-session repo/history re-read tokens for the `no-memory` baseline.
+    #[arg(long, default_value_t = DEFAULT_NO_MEMORY_REREAD_TOKENS)]
+    no_memory_reread_tokens: usize,
     /// Write full structured report JSON to this path.
     #[arg(long)]
     out_json: Option<PathBuf>,
@@ -129,21 +131,37 @@ fn main() -> Result<()> {
             include_mcp: !args.skip_mcp,
         },
     )?;
-    let token_ledger = run_token_ledger_suite(&dataset, now, &ss_out, &recall);
+    let (token_ledger, multi_session_ledger) = run_token_ledger_suite(
+        &dataset,
+        now,
+        &ss_out,
+        &recall,
+        args.no_memory_reread_tokens,
+    );
+    let hot_path = if args.skip_eviction {
+        Vec::new()
+    } else {
+        hook_hotpath::run_hook_hotpath_suite(&engram_bin, &scales, 3, 25)?
+    };
 
     let report = BenchmarkReport {
-        benchmark_version: "v2".into(),
+        benchmark_version: "v3".into(),
         dataset_name: args.dataset_name,
         generated_at: Utc::now().to_rfc3339(),
         reference_now: now.to_rfc3339(),
-        baseline_note: "codex-v2 replicates openai/codex@52baeae2 Memory v2 (flat single-layer 30d/64cap Markdown rules, 3153B/939B/3128B v2 prompt templates, file-read SessionStart floor, no pin/citation exemption, no Engram cold archive). agy-cortext reflects slim dual-layer (no raw_memories.md), CitedSelectionPolicy (90d/365d cited), isolated Ctx::for_home SessionStart hook, Gateway Scoped Patch Phase 2, and scoped Engram v3.9.0 FTS5/MCP; implicit_invalidation pairs intentionally use distinct topic_keys.".into(),
+        baseline_note: format!(
+            "4-way comparison: (1) no-memory assumes {} reread tokens/session (0% recall, 0% leakage); (2) codex-v2 replicates openai/codex@52baeae2 Memory v2 (flat single-layer 30d/64cap Markdown rules, no project filter, 3153B/939B/3128B v2 prompt templates, file-read SessionStart floor, no pin/citation exemption, no Engram cold archive); (3) agy-memory-v0.2 replicates sunstrikes/agy-memory@5e9dc64 (load_all_observations full-table RAM scan so recall is faithfully tied while latency/rows-scanned differ; Layer 6 benchmarks PostToolUse full DOM + config.json read, 64-file full rollout read, and full-table short-CJK UI search); (4) agy-cortext reflects slim dual-layer (no raw_memories.md), CitedSelectionPolicy (90d/365d cited), isolated Ctx::for_home SessionStart hook, Gateway Scoped Patch Phase 2, and scoped Engram v3.9.0 FTS5/MCP with LIKE fallback. engram-trigram-raw is a separate ablation isolating raw FTS5 trigram behavior without LIKE fallback. Multi-session ledger reports both main-chat and all-in tokens (min_sessions = 5 consolidation cadence); implicit_invalidation pairs intentionally use distinct topic_keys.",
+            args.no_memory_reread_tokens
+        ),
         token_mode: "estimated_offline (codex_memory_core::redact::estimate_tokens; zero live LLM calls)".into(),
+        no_memory_reread_tokens: args.no_memory_reread_tokens,
         eviction,
         session_start: ss_out.metrics,
         recall,
         scale_latency,
         token_ledger,
-        hot_path: Vec::new(),
+        multi_session_ledger,
+        hot_path,
     };
 
     print!("{}", report::render_markdown(&report));
@@ -267,10 +285,17 @@ mod tests {
         }
         let ss = run_session_start_suite(&ds, reference_now(), 0, 1).unwrap();
         assert_eq!(ss.primary_scope, "locomo__ext00001");
-        let ledger = run_token_ledger_suite(&ds, reference_now(), &ss, &[]);
+        let (ledger, multi) = run_token_ledger_suite(
+            &ds,
+            reference_now(),
+            &ss,
+            &[],
+            DEFAULT_NO_MEMORY_REREAD_TOKENS,
+        );
         let agy = ledger.iter().find(|t| t.variant == "agy-cortext").unwrap();
         assert!(agy.phase1_prompt_tokens > 0);
         assert!(agy.phase2_prompt_tokens > 0);
+        assert_eq!(multi.len(), 4);
     }
 
     #[test]

@@ -33,6 +33,21 @@ fn fmt_category_cell(c: Option<&CategoryBreakdown>) -> String {
     parts.join(" / ")
 }
 
+fn fmt_opt_f64(val: Option<f64>, decimals: usize) -> String {
+    match val {
+        Some(v) => format!("{v:.decimals$}"),
+        None => "n/a".into(),
+    }
+}
+
+fn pct_delta(base: usize, cand: usize) -> String {
+    if base == 0 {
+        return "n/a".into();
+    }
+    let delta = (cand as f64 - base as f64) / base as f64 * 100.0;
+    format!("{delta:+.1}%")
+}
+
 fn ordered_categories(report: &BenchmarkReport) -> Vec<String> {
     let preferred = [
         "global_pref",
@@ -40,6 +55,8 @@ fn ordered_categories(report: &BenchmarkReport) -> Vec<String> {
         "updated_conflict",
         "implicit_invalidation",
         "cold_archived",
+        "short_cjk",
+        "cross_project_isolation",
         "negative_abstention",
     ];
     let mut all: Vec<String> = report
@@ -73,12 +90,122 @@ fn ordered_languages(report: &BenchmarkReport) -> Vec<String> {
 
 pub fn render_markdown(report: &BenchmarkReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# agy-cortext vs codex-v2 Benchmark");
+    let _ = writeln!(out, "# agy-cortext 4-Way Memory Benchmark");
+    let _ = writeln!(out, "- benchmark_version: `{}`", report.benchmark_version);
     let _ = writeln!(out, "- dataset: `{}`", report.dataset_name);
     let _ = writeln!(out, "- generated_at: `{}`", report.generated_at);
     let _ = writeln!(out, "- reference_now: `{}`", report.reference_now);
     let _ = writeln!(out, "- token_mode: `{}`", report.token_mode);
+    if report.no_memory_reread_tokens > 0 {
+        let _ = writeln!(
+            out,
+            "- no_memory_reread_tokens: `{}` / session",
+            report.no_memory_reread_tokens
+        );
+    }
     let _ = writeln!(out, "- baseline_note: {}\n", report.baseline_note);
+
+    // Section 0: 30-Second Plain-Language Summary
+    let _ = writeln!(out, "## 0. 30-Second Plain-Language Summary");
+    let _ = writeln!(out, "| Question | Answer |");
+    let _ = writeln!(out, "| :--- | :--- |");
+
+    let tok_answer = if let Some(m100) = report.multi_session_ledger.iter().find(|m| m.sessions == 100) {
+        let gw_be = report
+            .token_ledger
+            .iter()
+            .find(|t| t.variant == "agy-cortext-gateway-patch")
+            .and_then(|t| t.break_even_sessions_vs_no_memory);
+        let be_txt = gw_be
+            .map(|n| format!("; 1st Gateway batch breaks even in {n:.1} sessions"))
+            .unwrap_or_default();
+        format!(
+            "vs `no-memory` ({} tok, {} tok/session assumed): `agy-cortext` main chat uses {} tok ({}), Gateway all-in uses {} tok ({}), Native all-in uses {} tok ({}) — vs `codex-v2` main {} / all-in {} ({} consolidation cycles at `min_sessions = 5`{be_txt})",
+            m100.no_memory_tokens,
+            report.no_memory_reread_tokens,
+            m100.cortext_main_tokens,
+            pct_delta(m100.no_memory_tokens, m100.cortext_main_tokens),
+            m100.cortext_gateway_all_in_tokens,
+            pct_delta(m100.no_memory_tokens, m100.cortext_gateway_all_in_tokens),
+            m100.cortext_native_all_in_tokens,
+            pct_delta(m100.no_memory_tokens, m100.cortext_native_all_in_tokens),
+            m100.codex_v2_main_tokens,
+            m100.codex_v2_all_in_tokens,
+            m100.consolidation_cycles,
+        )
+    } else {
+        "n/a".into()
+    };
+    let _ = writeln!(out, "| Token Savings (100 sessions) | {tok_answer} |");
+
+    let find_recall = |variant: &str, backend: Option<&str>| {
+        report
+            .recall
+            .iter()
+            .find(|r| r.variant == variant && backend.is_none_or(|b| r.backend == b))
+    };
+    let r_nomem = find_recall("no-memory", None);
+    let r_codex = find_recall("codex-v2", None);
+    let r_trigram = find_recall("engram-trigram-raw", None);
+    let r_v02 = find_recall("agy-memory-v0.2", None);
+    let r_cortext = find_recall("agy-cortext", Some("engram-fts5-direct"))
+        .or_else(|| find_recall("agy-cortext", None));
+    let fmt_r_triple = |r: Option<&crate::metrics::RecallMetrics>| -> String {
+        let Some(r) = r else {
+            return "n/a".into();
+        };
+        format!(
+            "{:.1}% / {} / {}",
+            r.hit_at_5 * 100.0,
+            fmt_opt_pct(r.cold_archived_hit_at_5, 1),
+            fmt_opt_pct(r.short_cjk_hit_at_5, 1),
+        )
+    };
+    let recall_answer = format!(
+        "`no-memory`: {} · `codex-v2`: {} · `agy-memory-v0.2`: {} · `agy-cortext`: {} (ablation `engram-trigram-raw` Short CJK: {})",
+        fmt_r_triple(r_nomem),
+        fmt_r_triple(r_codex),
+        fmt_r_triple(r_v02),
+        fmt_r_triple(r_cortext),
+        fmt_opt_pct(r_trigram.and_then(|r| r.short_cjk_hit_at_5), 1),
+    );
+    let _ = writeln!(
+        out,
+        "| 1,000-Record Recall (Hit@5 / Cold >30d / Short CJK) | {recall_answer} |"
+    );
+
+    let leak_answer = format!(
+        "`no-memory`: {} · `codex-v2`: {} · `agy-memory-v0.2`: {} · `agy-cortext`: {}",
+        fmt_opt_pct(r_nomem.and_then(|r| r.cross_project_leakage), 1),
+        fmt_opt_pct(r_codex.and_then(|r| r.cross_project_leakage), 1),
+        fmt_opt_pct(r_v02.and_then(|r| r.cross_project_leakage), 1),
+        fmt_opt_pct(r_cortext.and_then(|r| r.cross_project_leakage), 1),
+    );
+    let _ = writeln!(out, "| Cross-Project Leakage | {leak_answer} |");
+
+    let mut speed_parts = Vec::new();
+    if let Some(ss_agy) = report.session_start.iter().find(|s| s.variant == "agy-cortext") {
+        speed_parts.push(format!("`SessionStart` p50 {:.3} ms", ss_agy.latency.p50_ms));
+    }
+    if let Some(rc) = r_cortext {
+        speed_parts.push(format!(
+            "`{}` p50 {:.3} ms (vs `agy-memory-v0.2` {:.3} ms)",
+            rc.backend,
+            rc.latency.p50_ms,
+            r_v02.map(|v| v.latency.p50_ms).unwrap_or(0.0)
+        ));
+    }
+    for hp in report.hot_path.iter().filter(|h| h.variant == "agy-cortext") {
+        if let Some(spd) = hp.speedup_vs_baseline {
+            speed_parts.push(format!("`{}` {:.2}x ({:.3} ms)", hp.benchmark, spd, hp.latency.p50_ms));
+        }
+    }
+    let speed_answer = if speed_parts.is_empty() {
+        "n/a".into()
+    } else {
+        speed_parts.join(" · ")
+    };
+    let _ = writeln!(out, "| Speed & Hot-Path vs Originals | {speed_answer} |\n");
 
     if !report.eviction.is_empty() {
         let _ = writeln!(out, "## 1. Eviction & Selection Replay (Layer 1 — deterministic)");
@@ -152,16 +279,16 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
     let _ = writeln!(out, "\n## 3. Recall, Contamination@5, Tokens & Latency");
     let _ = writeln!(
         out,
-        "| variant | backend | rows | hit@1 | hit@5 | mrr | contam@5 | abst | q_tok_p50 | q_tok_p95 | p50_ms | p95_ms |"
+        "| variant | backend | rows | hit@1 | hit@5 | mrr | contam@5 | abst | leakage | short_cjk | cold_h@5 | q_tok_p50 | q_tok_p95 | p50_ms | p95_ms |"
     );
     let _ = writeln!(
         out,
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for r in &report.recall {
         let _ = writeln!(
             out,
-            "| `{}` | `{}` | {} | {:.1}% | {:.1}% | {:.3} | {} | {} | {:.0} | {:.0} | {:.3} | {:.3} |",
+            "| `{}` | `{}` | {} | {:.1}% | {:.1}% | {:.3} | {} | {} | {} | {} | {} | {:.0} | {:.0} | {:.3} | {:.3} |",
             r.variant,
             r.backend,
             r.db_rows,
@@ -170,6 +297,9 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             r.mrr,
             fmt_opt_pct(r.contamination_at_5, 1),
             fmt_opt_pct(r.abstention_acc, 1),
+            fmt_opt_pct(r.cross_project_leakage, 1),
+            fmt_opt_pct(r.short_cjk_hit_at_5, 1),
+            fmt_opt_pct(r.cold_archived_hit_at_5, 1),
             r.reply_tokens_p50,
             r.reply_tokens_p95,
             r.latency.p50_ms,
@@ -250,20 +380,16 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
     let _ = writeln!(out, "\n## 5. Token Consumption Ledger (`estimated_offline`)");
     let _ = writeln!(
         out,
-        "| variant | phase1_tok | phase2_tok | consol_total | session_start_tok | q_tok_p50 | q_tok_p95 | amort_sessions |"
+        "| variant | phase1_tok | phase2_tok | consol_total | session_start_tok | q_tok_p50 | q_tok_p95 | amort_vs_codex | break_even_no_mem |"
     );
     let _ = writeln!(
         out,
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for t in &report.token_ledger {
-        let amort = t
-            .amortization_sessions_vs_codex
-            .map(|n| format!("{n:.1}"))
-            .unwrap_or_else(|| "n/a".into());
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {} | {} | {:.0} | {:.0} | {} |",
+            "| `{}` | {} | {} | {} | {} | {:.0} | {:.0} | {} | {} |",
             t.variant,
             t.phase1_prompt_tokens,
             t.phase2_prompt_tokens,
@@ -271,8 +397,76 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             t.session_start_tokens,
             t.recall_reply_tokens_p50,
             t.recall_reply_tokens_p95,
-            amort,
+            fmt_opt_f64(t.amortization_sessions_vs_codex, 1),
+            fmt_opt_f64(t.break_even_sessions_vs_no_memory, 1),
         );
+    }
+
+    if !report.multi_session_ledger.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Multi-Session Cumulative Token Ledger (1 / 10 / 30 / 100 Sessions)"
+        );
+        let _ = writeln!(
+            out,
+            "Assumes `no_memory_reread_tokens = {}` tok/session and background consolidation every `min_sessions = 5` sessions.\n",
+            report.no_memory_reread_tokens
+        );
+        let _ = writeln!(
+            out,
+            "| sessions | cycles | no_memory | codex_v2_main | codex_v2_all_in | cortext_main | cortext_gw_all_in | cortext_native_all_in |"
+        );
+        let _ = writeln!(
+            out,
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for m in &report.multi_session_ledger {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                m.sessions,
+                m.consolidation_cycles,
+                m.no_memory_tokens,
+                m.codex_v2_main_tokens,
+                m.codex_v2_all_in_tokens,
+                m.cortext_main_tokens,
+                m.cortext_gateway_all_in_tokens,
+                m.cortext_native_all_in_tokens,
+            );
+        }
+    }
+
+    if !report.hot_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## 6. Hot-Path Latency (In-Process Handler vs agy-memory v0.2.0)"
+        );
+        let _ = writeln!(
+            out,
+            "| benchmark | variant | rows_scanned | p50_ms | p95_ms | p99_ms | speedup | detail |"
+        );
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |"
+        );
+        for h in &report.hot_path {
+            let spd = h
+                .speedup_vs_baseline
+                .map(|s| format!("{s:.2}x"))
+                .unwrap_or_else(|| "1.00x (base)".into());
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | {} | {:.3} | {:.3} | {:.3} | {} | {} |",
+                h.benchmark,
+                h.variant,
+                h.rows_scanned,
+                h.latency.p50_ms,
+                h.latency.p95_ms,
+                h.latency.p99_ms,
+                spd,
+                h.detail,
+            );
+        }
     }
 
     out
@@ -327,4 +521,129 @@ pub fn append_jsonl(path: &Path, report: &BenchmarkReport) -> Result<()> {
         writeln!(f, "{line}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::{HotPathRow, LatencySummary, MultiSessionRow, RecallMetrics, TokenLedger};
+
+    #[test]
+    fn render_markdown_includes_summary_isolation_cjk_multisession_and_hot_path() {
+        let rep = BenchmarkReport {
+            benchmark_version: "v3".into(),
+            dataset_name: "builtin".into(),
+            no_memory_reread_tokens: 4500,
+            recall: vec![
+                RecallMetrics {
+                    variant: "no-memory".into(),
+                    backend: "none".into(),
+                    hit_at_5: 0.0,
+                    cross_project_leakage: Some(0.0),
+                    short_cjk_hit_at_5: Some(0.0),
+                    cold_archived_hit_at_5: Some(0.0),
+                    abstention_acc: Some(1.0),
+                    ..Default::default()
+                },
+                RecallMetrics {
+                    variant: "codex-v2".into(),
+                    backend: "hot-markdown-scan".into(),
+                    hit_at_5: 0.5,
+                    cross_project_leakage: Some(0.5),
+                    short_cjk_hit_at_5: Some(0.8),
+                    cold_archived_hit_at_5: Some(0.0),
+                    abstention_acc: Some(0.5),
+                    ..Default::default()
+                },
+                RecallMetrics {
+                    variant: "engram-trigram-raw".into(),
+                    backend: "engram-fts5-trigram-only".into(),
+                    hit_at_5: 0.7,
+                    cross_project_leakage: Some(0.0),
+                    short_cjk_hit_at_5: Some(0.0),
+                    cold_archived_hit_at_5: Some(1.0),
+                    abstention_acc: Some(1.0),
+                    ..Default::default()
+                },
+                RecallMetrics {
+                    variant: "agy-memory-v0.2".into(),
+                    backend: "engram-ui-full-scan".into(),
+                    hit_at_5: 1.0,
+                    cross_project_leakage: Some(0.0),
+                    short_cjk_hit_at_5: Some(1.0),
+                    cold_archived_hit_at_5: Some(1.0),
+                    abstention_acc: Some(1.0),
+                    ..Default::default()
+                },
+                RecallMetrics {
+                    variant: "agy-cortext".into(),
+                    backend: "engram-fts5-direct".into(),
+                    hit_at_5: 1.0,
+                    cross_project_leakage: Some(0.0),
+                    short_cjk_hit_at_5: Some(1.0),
+                    cold_archived_hit_at_5: Some(1.0),
+                    abstention_acc: Some(1.0),
+                    ..Default::default()
+                },
+            ],
+            token_ledger: vec![TokenLedger {
+                variant: "agy-cortext-gateway-patch".into(),
+                session_start_tokens: 1200,
+                consolidation_total_tokens: 9000,
+                break_even_sessions_vs_no_memory: Some(2.7),
+                ..Default::default()
+            }],
+            multi_session_ledger: vec![MultiSessionRow {
+                sessions: 100,
+                consolidation_cycles: 20,
+                no_memory_tokens: 450_000,
+                codex_v2_main_tokens: 180_000,
+                codex_v2_all_in_tokens: 390_000,
+                cortext_main_tokens: 150_000,
+                cortext_gateway_all_in_tokens: 330_000,
+                cortext_native_all_in_tokens: 420_000,
+            }],
+            hot_path: vec![
+                HotPathRow {
+                    benchmark: "post_tool_use".into(),
+                    variant: "agy-memory-v0.2".into(),
+                    detail: "full DOM".into(),
+                    rows_scanned: 1,
+                    latency: LatencySummary {
+                        samples: 25,
+                        p50_ms: 0.8,
+                        p95_ms: 1.2,
+                        p99_ms: 1.5,
+                        mean_ms: 0.9,
+                    },
+                    speedup_vs_baseline: None,
+                },
+                HotPathRow {
+                    benchmark: "post_tool_use".into(),
+                    variant: "agy-cortext".into(),
+                    detail: "LeanHookPayload".into(),
+                    rows_scanned: 1,
+                    latency: LatencySummary {
+                        samples: 25,
+                        p50_ms: 0.05,
+                        p95_ms: 0.08,
+                        p99_ms: 0.1,
+                        mean_ms: 0.06,
+                    },
+                    speedup_vs_baseline: Some(16.0),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let md = render_markdown(&rep);
+        assert!(md.contains("## 0. 30-Second Plain-Language Summary"), "missing section 0:\n{md}");
+        assert!(md.contains("Cross-Project Leakage"), "missing Cross-Project Leakage:\n{md}");
+        assert!(md.contains("Short CJK"), "missing Short CJK:\n{md}");
+        assert!(
+            md.contains("Multi-Session Cumulative Token Ledger"),
+            "missing Multi-Session Cumulative Token Ledger:\n{md}"
+        );
+        assert!(md.contains("## 6. Hot-Path Latency"), "missing section 6:\n{md}");
+    }
 }

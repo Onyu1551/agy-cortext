@@ -297,6 +297,20 @@ pub struct TokenLedger {
     pub recall_reply_tokens_p95: f64,
     /// Sessions required for per-session injection savings to offset extra consolidation tokens.
     pub amortization_sessions_vs_codex: Option<f64>,
+    #[serde(default)]
+    pub break_even_sessions_vs_no_memory: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultiSessionRow {
+    pub sessions: usize,
+    pub consolidation_cycles: usize,
+    pub no_memory_tokens: usize,
+    pub codex_v2_main_tokens: usize,
+    pub codex_v2_all_in_tokens: usize,
+    pub cortext_main_tokens: usize,
+    pub cortext_gateway_all_in_tokens: usize,
+    pub cortext_native_all_in_tokens: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -317,11 +331,15 @@ pub struct BenchmarkReport {
     pub reference_now: String,
     pub baseline_note: String,
     pub token_mode: String,
+    #[serde(default)]
+    pub no_memory_reread_tokens: usize,
     pub eviction: Vec<EvictionMetrics>,
     pub session_start: Vec<SessionStartMetrics>,
     pub recall: Vec<RecallMetrics>,
     pub scale_latency: Vec<ScaleLatencyRow>,
     pub token_ledger: Vec<TokenLedger>,
+    #[serde(default)]
+    pub multi_session_ledger: Vec<MultiSessionRow>,
     #[serde(default)]
     pub hot_path: Vec<HotPathRow>,
 }

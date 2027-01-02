@@ -309,6 +309,142 @@ impl IsolatedEngramDb {
         Ok(out)
     }
 
+    fn format_search_outcome(
+        rows_out: Vec<(String, String, String)>,
+        elapsed_ms: f64,
+    ) -> SearchOutcome {
+        let mut rendered = String::new();
+        let mut ids = Vec::with_capacity(rows_out.len());
+        for (id, title, content) in rows_out {
+            ids.push(id);
+            rendered.push_str(&title);
+            rendered.push('\n');
+            rendered.push_str(&compact_snippet(&content, PREVIEW_SNIPPET_CHARS));
+            rendered.push('\n');
+        }
+        let reply_tokens = if rendered.is_empty() {
+            0
+        } else {
+            estimate_tokens(&rendered)
+        };
+        SearchOutcome {
+            ids,
+            reply_tokens,
+            latency_ms: elapsed_ms,
+        }
+    }
+
+    /// Raw SQLite trigram FTS5 ablation with no `LIKE` fallback: returns empty hits when
+    /// `EngramReader::search_fts_with_options` returns `None` (e.g. `<3`-char CJK queries).
+    pub fn search_trigram_raw(
+        &self,
+        query: &str,
+        engram_project: &str,
+        limit: usize,
+    ) -> Result<SearchOutcome> {
+        let start = Instant::now();
+        let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+        if tokens.is_empty() {
+            return Ok(SearchOutcome {
+                ids: Vec::new(),
+                reply_tokens: 0,
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        let rows_out = if let Some((_, obs_ids)) = self.reader.search_fts_with_options(
+            query,
+            Some(engram_project),
+            None,
+            false,
+            false,
+            limit,
+            0,
+            true,
+            false,
+            Some(&self.ref_now_sql),
+        )? {
+            self.fetch_ranked_rows(&obs_ids)?
+        } else {
+            Vec::new()
+        };
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self::format_search_outcome(rows_out, elapsed_ms))
+    }
+
+    /// Faithfully models `sunstrikes/agy-memory@5e9dc64` `load_all_observations`:
+    /// loads all non-deleted observations into a Rust `Vec`, filters by `engram_project` /
+    /// `global` scope and case-insensitive substring tokens, sorts newest-first, and truncates
+    /// to `limit`.
+    pub fn search_ui_full_table_scan(
+        &self,
+        query: &str,
+        engram_project: &str,
+        limit: usize,
+    ) -> Result<SearchOutcome> {
+        let start = Instant::now();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_lowercase())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(SearchOutcome {
+                ids: Vec::new(),
+                reply_tokens: 0,
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        let mut stmt = self.read_conn.prepare_cached(
+            "SELECT id, title, content, COALESCE(project, ''), COALESCE(scope, ''), COALESCE(updated_at, '') \
+             FROM observations \
+             WHERE deleted_at IS NULL",
+        )?;
+        let all_rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let is_global = engram_project.eq_ignore_ascii_case(GLOBAL_SCOPE);
+        let proj_low = engram_project.to_lowercase();
+        let mut matched: Vec<(String, i64, String, String)> = all_rows
+            .into_iter()
+            .filter_map(|(id, title, content, project, scope, updated_at)| {
+                let in_scope = if is_global {
+                    project.eq_ignore_ascii_case("global")
+                        || scope.eq_ignore_ascii_case("personal")
+                } else {
+                    project.to_lowercase() == proj_low
+                };
+                if !in_scope {
+                    return None;
+                }
+                let title_low = title.to_lowercase();
+                let content_low = content.to_lowercase();
+                let hits_all = tokens
+                    .iter()
+                    .all(|tok| title_low.contains(tok) || content_low.contains(tok));
+                hits_all.then_some((updated_at, id, title, content))
+            })
+            .collect();
+
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        matched.truncate(limit);
+        let rows_out: Vec<(String, String, String)> = matched
+            .into_iter()
+            .map(|(_, id, title, content)| (resolve_row_id(&self.id_map, id), title, content))
+            .collect();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self::format_search_outcome(rows_out, elapsed_ms))
+    }
+
     /// Production SQLite trigram FTS5 query floor delegating directly to
     /// `agy_cortext_cli::engram::EngramReader::search_fts_with_options` (tiered AND -> Quorum-2 ->
     /// high-specificity identifier OR fallback + recency/pinned-weighted BM25). Falls back to
@@ -375,25 +511,7 @@ impl IsolatedEngramDb {
         };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let mut rendered = String::new();
-        let mut ids = Vec::with_capacity(rows_out.len());
-        for (id, title, content) in rows_out {
-            ids.push(id);
-            rendered.push_str(&title);
-            rendered.push('\n');
-            rendered.push_str(&compact_snippet(&content, PREVIEW_SNIPPET_CHARS));
-            rendered.push('\n');
-        }
-        let reply_tokens = if rendered.is_empty() {
-            0
-        } else {
-            estimate_tokens(&rendered)
-        };
-        Ok(SearchOutcome {
-            ids,
-            reply_tokens,
-            latency_ms: elapsed_ms,
-        })
+        Ok(Self::format_search_outcome(rows_out, elapsed_ms))
     }
 
     /// Cold-start `engram search` CLI invocation (measures process spawn + DB open + query).
@@ -580,5 +698,77 @@ impl Drop for WarmEngramMcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{BENCH_ENGRAM_PROJECT_A, build_default_dataset, reference_now};
+
+    fn test_engram_bin() -> PathBuf {
+        let candidate = resolve_engram_bin();
+        if candidate.is_file() || which_in_path(&candidate) {
+            return candidate;
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let fallback = PathBuf::from(local_app_data)
+                .join("agy-cortext")
+                .join("bin")
+                .join("engram.exe");
+            if fallback.is_file() {
+                return fallback;
+            }
+        }
+        candidate
+    }
+
+    fn which_in_path(bin: &Path) -> bool {
+        if bin.components().count() > 1 {
+            return bin.is_file();
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| {
+            let p = dir.join(bin);
+            p.is_file() || dir.join(format!("{}.exe", bin.display())).is_file()
+        })
+    }
+
+    #[test]
+    fn trigram_raw_misses_short_cjk_while_direct_and_ui_full_scan_hit() {
+        let ds = build_default_dataset();
+        let db = IsolatedEngramDb::build(
+            &test_engram_bin(),
+            &ds.records,
+            reference_now(),
+            true,
+            0,
+            BENCH_ENGRAM_PROJECT_A,
+        )
+        .unwrap();
+
+        let raw = db
+            .search_trigram_raw("幽灵", BENCH_ENGRAM_PROJECT_A, 5)
+            .unwrap();
+        let direct = db
+            .search_fts5_direct("幽灵", BENCH_ENGRAM_PROJECT_A, 5)
+            .unwrap();
+        let ui_scan = db
+            .search_ui_full_table_scan("幽灵", BENCH_ENGRAM_PROJECT_A, 5)
+            .unwrap();
+
+        assert!(raw.ids.is_empty(), "expected raw trigram miss, got {:?}", raw.ids);
+        assert!(
+            direct.ids.contains(&"a-dec-zh-window".to_string()),
+            "expected direct FTS5/LIKE hit, got {:?}",
+            direct.ids
+        );
+        assert!(
+            ui_scan.ids.contains(&"a-dec-zh-window".to_string()),
+            "expected UI full-table scan hit, got {:?}",
+            ui_scan.ids
+        );
     }
 }

@@ -74,10 +74,26 @@ pub fn run_eviction_suite(dataset: &BenchDataset, now: DateTime<Utc>) -> Vec<Evi
 
     let by_id: HashMap<&str, &BenchRecord> =
         dataset.records.iter().map(|r| (r.id.as_str(), r)).collect();
-    specs
-        .iter()
-        .map(|s| eval_eviction_spec(*s, &dataset.records, &by_id, now))
-        .collect()
+    let mut out = Vec::with_capacity(specs.len() + 1);
+    out.push(EvictionMetrics {
+        variant: "no-memory".to_string(),
+        policy_desc: "baseline: zero persistent memory (re-reads repo context every session)"
+            .to_string(),
+        total_records: dataset.records.len(),
+        max_hot_slots: 0,
+        selected_count: 0,
+        pruned_count: dataset.records.len(),
+        hot_retention_recall: 0.0,
+        total_recoverable_recall: 0.0,
+        stale_contamination_rate: 0.0,
+        ..Default::default()
+    });
+    out.extend(
+        specs
+            .iter()
+            .map(|s| eval_eviction_spec(*s, &dataset.records, &by_id, now)),
+    );
+    out
 }
 
 fn tally_selection(

@@ -17,14 +17,85 @@ use codex_memory_core::storage::{CODEX_V2_SUMMARY_MAX_BYTES, truncate_memory_sum
 use crate::dataset::{BenchDataset, BenchRecord, GLOBAL_SCOPE};
 use crate::engram_harness::compact_snippet;
 use crate::eviction::{agy_selected_records_for_scope, codex_native_hot_records};
-use crate::metrics::{RecallMetrics, TokenLedger, amortization_sessions};
+use crate::metrics::{MultiSessionRow, RecallMetrics, TokenLedger, amortization_sessions};
 use crate::session_start::SessionStartOutput;
+
+/// Default per-session repo/history re-read token estimate for the `no-memory` baseline.
+pub const DEFAULT_NO_MEMORY_REREAD_TOKENS: usize = 4500;
+/// Background consolidation cadence (`auto_consolidate.min_sessions = 5`).
+pub const CONSOLIDATION_MIN_SESSIONS: usize = 5;
+/// Standard cumulative horizons reported in the multi-session token ledger.
+pub const MULTI_SESSION_HORIZONS: &[usize] = &[1, 10, 30, 100];
 
 /// Exact upstream `openai/codex@52baeae2` Memory v2 template byte lengths pinned in
 /// `upstream/codex-sync.json` (`stage_one_system_v2.md`, `stage_one_input_v2.md`, `consolidation_v2.md`).
 const CODEX_V2_STAGE1_SYSTEM_BYTES: usize = 3153;
 const CODEX_V2_STAGE1_INPUT_TEMPLATE_BYTES: usize = 939;
 const CODEX_V2_CONSOLIDATION_TEMPLATE_BYTES: usize = 3128;
+
+pub fn break_even_vs_no_memory(
+    consolidation_total: usize,
+    session_start_tokens: usize,
+    recall_reply_tokens_p50: f64,
+    no_memory_reread_tokens: usize,
+) -> Option<f64> {
+    if consolidation_total == 0 {
+        return None;
+    }
+    let per_session_main = session_start_tokens as f64 + recall_reply_tokens_p50.round();
+    let saved_per_session = no_memory_reread_tokens as f64 - per_session_main;
+    if saved_per_session <= 0.0 {
+        return None;
+    }
+    Some(consolidation_total as f64 / saved_per_session)
+}
+
+pub fn build_multi_session_ledger(
+    ledger: &[TokenLedger],
+    no_memory_reread_tokens: usize,
+    horizons: &[usize],
+) -> Vec<MultiSessionRow> {
+    let find = |name: &str| ledger.iter().find(|t| t.variant == name);
+    let codex = find("codex-v2");
+    let cortext_nat = find("agy-cortext");
+    let cortext_gw = find("agy-cortext-gateway-patch");
+
+    let per_session_main = |entry: Option<&TokenLedger>| -> usize {
+        entry
+            .map(|e| e.session_start_tokens + e.recall_reply_tokens_p50.round() as usize)
+            .unwrap_or(0)
+    };
+    let consol = |entry: Option<&TokenLedger>| -> usize {
+        entry.map(|e| e.consolidation_total_tokens).unwrap_or(0)
+    };
+
+    let codex_ps = per_session_main(codex);
+    let codex_c = consol(codex);
+    let cortext_ps = per_session_main(cortext_nat.or(cortext_gw));
+    let cortext_nat_c = consol(cortext_nat);
+    let cortext_gw_c = consol(cortext_gw);
+
+    horizons
+        .iter()
+        .map(|&sessions| {
+            let consolidation_cycles = sessions / CONSOLIDATION_MIN_SESSIONS;
+            let codex_v2_main_tokens = sessions * codex_ps;
+            let cortext_main_tokens = sessions * cortext_ps;
+            MultiSessionRow {
+                sessions,
+                consolidation_cycles,
+                no_memory_tokens: sessions * no_memory_reread_tokens,
+                codex_v2_main_tokens,
+                codex_v2_all_in_tokens: codex_v2_main_tokens + consolidation_cycles * codex_c,
+                cortext_main_tokens,
+                cortext_gateway_all_in_tokens: cortext_main_tokens
+                    + consolidation_cycles * cortext_gw_c,
+                cortext_native_all_in_tokens: cortext_main_tokens
+                    + consolidation_cycles * cortext_nat_c,
+            }
+        })
+        .collect()
+}
 
 fn bytes_to_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
@@ -75,7 +146,8 @@ pub fn run_token_ledger_suite(
     now: DateTime<Utc>,
     ss: &SessionStartOutput,
     recall: &[RecallMetrics],
-) -> Vec<TokenLedger> {
+    no_memory_reread_tokens: usize,
+) -> (Vec<TokenLedger>, Vec<MultiSessionRow>) {
     let primary_scope = &ss.primary_scope;
     let agy_sys_prompt = render_phase1_system();
     let agy_sys_tokens = estimate_tokens(&agy_sys_prompt);
@@ -236,8 +308,24 @@ pub fn run_token_ledger_suite(
     let consol_codex = p1_codex + p2_codex;
     let consol_agy_native = p1_agy + p2_agy_native;
     let consol_agy_patch = p1_agy + p2_agy_gateway_patch;
+    let q_codex_p50 = q_codex.map(|r| r.reply_tokens_p50).unwrap_or(0.0);
+    let q_codex_p95 = q_codex.map(|r| r.reply_tokens_p95).unwrap_or(0.0);
+    let q_agy_p50 = q_agy.map(|r| r.reply_tokens_p50).unwrap_or(0.0);
+    let q_agy_p95 = q_agy.map(|r| r.reply_tokens_p95).unwrap_or(0.0);
 
-    vec![
+    let ledger = vec![
+        TokenLedger {
+            variant: "no-memory".into(),
+            mode: "estimated_offline".into(),
+            phase1_prompt_tokens: 0,
+            phase2_prompt_tokens: 0,
+            consolidation_total_tokens: 0,
+            session_start_tokens: no_memory_reread_tokens,
+            recall_reply_tokens_p50: 0.0,
+            recall_reply_tokens_p95: 0.0,
+            amortization_sessions_vs_codex: None,
+            break_even_sessions_vs_no_memory: None,
+        },
         TokenLedger {
             variant: "codex-v2".into(),
             mode: "estimated_offline".into(),
@@ -245,9 +333,15 @@ pub fn run_token_ledger_suite(
             phase2_prompt_tokens: p2_codex,
             consolidation_total_tokens: consol_codex,
             session_start_tokens: ss_codex,
-            recall_reply_tokens_p50: q_codex.map(|r| r.reply_tokens_p50).unwrap_or(0.0),
-            recall_reply_tokens_p95: q_codex.map(|r| r.reply_tokens_p95).unwrap_or(0.0),
+            recall_reply_tokens_p50: q_codex_p50,
+            recall_reply_tokens_p95: q_codex_p95,
             amortization_sessions_vs_codex: None,
+            break_even_sessions_vs_no_memory: break_even_vs_no_memory(
+                consol_codex,
+                ss_codex,
+                q_codex_p50,
+                no_memory_reread_tokens,
+            ),
         },
         TokenLedger {
             variant: "agy-cortext".into(),
@@ -256,13 +350,19 @@ pub fn run_token_ledger_suite(
             phase2_prompt_tokens: p2_agy_native,
             consolidation_total_tokens: consol_agy_native,
             session_start_tokens: ss_agy,
-            recall_reply_tokens_p50: q_agy.map(|r| r.reply_tokens_p50).unwrap_or(0.0),
-            recall_reply_tokens_p95: q_agy.map(|r| r.reply_tokens_p95).unwrap_or(0.0),
+            recall_reply_tokens_p50: q_agy_p50,
+            recall_reply_tokens_p95: q_agy_p95,
             amortization_sessions_vs_codex: amortization_sessions(
                 consol_agy_native,
                 consol_codex,
                 ss_agy,
                 ss_codex,
+            ),
+            break_even_sessions_vs_no_memory: break_even_vs_no_memory(
+                consol_agy_native,
+                ss_agy,
+                q_agy_p50,
+                no_memory_reread_tokens,
             ),
         },
         TokenLedger {
@@ -272,14 +372,95 @@ pub fn run_token_ledger_suite(
             phase2_prompt_tokens: p2_agy_gateway_patch,
             consolidation_total_tokens: consol_agy_patch,
             session_start_tokens: ss_agy,
-            recall_reply_tokens_p50: q_agy.map(|r| r.reply_tokens_p50).unwrap_or(0.0),
-            recall_reply_tokens_p95: q_agy.map(|r| r.reply_tokens_p95).unwrap_or(0.0),
+            recall_reply_tokens_p50: q_agy_p50,
+            recall_reply_tokens_p95: q_agy_p95,
             amortization_sessions_vs_codex: amortization_sessions(
                 consol_agy_patch,
                 consol_codex,
                 ss_agy,
                 ss_codex,
             ),
+            break_even_sessions_vs_no_memory: break_even_vs_no_memory(
+                consol_agy_patch,
+                ss_agy,
+                q_agy_p50,
+                no_memory_reread_tokens,
+            ),
         },
-    ]
+    ];
+    let multi = build_multi_session_ledger(&ledger, no_memory_reread_tokens, MULTI_SESSION_HORIZONS);
+    (ledger, multi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{build_default_dataset, reference_now};
+    use crate::session_start::run_session_start_suite;
+
+    #[test]
+    fn multi_session_ledger_tracks_cycles_and_no_memory_break_even() {
+        let ds = build_default_dataset();
+        let now = reference_now();
+        let ss = run_session_start_suite(&ds, now, 0, 1).unwrap();
+        let reread_tokens = 4500usize;
+        let (ledger, multi) = run_token_ledger_suite(&ds, now, &ss, &[], reread_tokens);
+
+        let no_mem = ledger
+            .iter()
+            .find(|t| t.variant == "no-memory")
+            .expect("missing no-memory token ledger row");
+        assert_eq!(no_mem.consolidation_total_tokens, 0);
+        assert_eq!(no_mem.session_start_tokens, reread_tokens);
+        assert_eq!(no_mem.break_even_sessions_vs_no_memory, None);
+
+        let agy_nat = ledger
+            .iter()
+            .find(|t| t.variant == "agy-cortext")
+            .expect("missing agy-cortext token ledger row");
+        let agy_gw = ledger
+            .iter()
+            .find(|t| t.variant == "agy-cortext-gateway-patch")
+            .expect("missing agy-cortext-gateway-patch token ledger row");
+
+        let expected_be_gw = agy_gw.consolidation_total_tokens as f64
+            / (reread_tokens as f64
+                - (agy_gw.session_start_tokens as f64
+                    + agy_gw.recall_reply_tokens_p50.round()));
+        assert!(
+            (agy_gw.break_even_sessions_vs_no_memory.unwrap() - expected_be_gw).abs() < 1e-6,
+            "unexpected gateway break-even: {:?}",
+            agy_gw.break_even_sessions_vs_no_memory
+        );
+        assert!(agy_nat.break_even_sessions_vs_no_memory.is_some());
+
+        let horizons: Vec<usize> = multi.iter().map(|r| r.sessions).collect();
+        assert_eq!(horizons, vec![1, 10, 30, 100]);
+        for row in &multi {
+            let expected_cycles = row.sessions / 5;
+            assert_eq!(row.consolidation_cycles, expected_cycles);
+            assert_eq!(row.no_memory_tokens, row.sessions * reread_tokens);
+            assert!(
+                row.cortext_main_tokens < row.no_memory_tokens,
+                "expected cortext_main_tokens < no_memory_tokens at {} sessions",
+                row.sessions
+            );
+            assert_eq!(
+                row.cortext_gateway_all_in_tokens,
+                row.cortext_main_tokens + expected_cycles * agy_gw.consolidation_total_tokens
+            );
+            assert_eq!(
+                row.cortext_native_all_in_tokens,
+                row.cortext_main_tokens + expected_cycles * agy_nat.consolidation_total_tokens
+            );
+        }
+
+        // When per-session main tokens >= reread budget, break-even must be None.
+        let (tight_ledger, _) = run_token_ledger_suite(&ds, now, &ss, &[], agy_gw.session_start_tokens);
+        let tight_gw = tight_ledger
+            .iter()
+            .find(|t| t.variant == "agy-cortext-gateway-patch")
+            .unwrap();
+        assert_eq!(tight_gw.break_even_sessions_vs_no_memory, None);
+    }
 }
