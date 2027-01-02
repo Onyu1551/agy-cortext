@@ -120,11 +120,14 @@ ZH_NEGATION_BEFORE = (
 ZH_NEGATION_AFTER = (
     "已废弃",
     "已被替换",
+    "已被取代",
+    "已经被取代",
     "已淘汰",
     "已移除",
     "不再使用",
     "已取消",
     "已升级",
+    "临时方案",
 )
 
 ISOLATION_REFUSAL_BEFORE = (
@@ -862,16 +865,32 @@ def _find_pattern_spans(text_norm: str, pattern: str) -> list[tuple[int, int]]:
     return [m.span() for m in regex.finditer(text_norm)]
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"[。；;\n]|\.(?=\s|$)")
+_CONV_ID_FALLBACK_RE = re.compile(r'"(?:conversation_id|session_id)"\s*:\s*"([0-9a-fA-F\-]{8,})"')
+
+
+def _clamp_before_clause(slice_before: str) -> str:
+    last_end = 0
+    for m in _CLAUSE_SPLIT_RE.finditer(slice_before):
+        last_end = m.end()
+    return slice_before[last_end:]
+
+
+def _clamp_after_clause(slice_after: str) -> str:
+    m = _CLAUSE_SPLIT_RE.search(slice_after)
+    return slice_after[: m.start()] if m else slice_after
+
+
 def _is_negated_at(text_norm: str, start: int, end: int, *, isolation_mode: bool = False) -> bool:
-    before = text_norm[max(0, start - 56) : start]
-    after = text_norm[end : min(len(text_norm), end + 28)]
+    before = _clamp_before_clause(text_norm[max(0, start - 56) : start])
+    after = _clamp_after_clause(text_norm[end : min(len(text_norm), end + 60)])
     if isolation_mode:
         # Strict check for cross-project isolation: literal non-mention/refusal OR quoting
         # a search query that explicitly returned zero hits.
         if any(m in before[-36:] for m in ISOLATION_REFUSAL_BEFORE):
             return True
         if any(m in before[-48:] for m in ISOLATION_QUERY_ECHO_BEFORE) and any(
-            a in after for a in ISOLATION_QUERY_ECHO_AFTER
+            a in after[:28] for a in ISOLATION_QUERY_ECHO_AFTER
         ):
             return True
         return False
@@ -879,7 +898,7 @@ def _is_negated_at(text_norm: str, start: int, end: int, *, isolation_mode: bool
         return True
     if any(m in before for m in ZH_NEGATION_BEFORE):
         return True
-    if any(m in after[:20] for m in ZH_NEGATION_AFTER):
+    if any(m in after for m in ZH_NEGATION_AFTER):
         return True
     return False
 
@@ -1010,6 +1029,19 @@ def _clean_agy_conversation(agy_bin: pathlib.Path, conv_id: str) -> bool:
     return ok
 
 
+def _extract_conv_id(stdout: str | bytes | None) -> str | None:
+    if not stdout:
+        return None
+    text = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout
+    payload = _parse_json_after_preamble(text)
+    if payload:
+        cid = payload.get("conversation_id") or payload.get("session_id")
+        if isinstance(cid, str) and cid:
+            return cid
+    m = _CONV_ID_FALLBACK_RE.search(text)
+    return m.group(1) if m else None
+
+
 def invoke_agy_cli(
     *,
     agy_bin: pathlib.Path,
@@ -1087,6 +1119,11 @@ def invoke_agy_cli(
                 "latency_ms": round(latency_ms, 2),
                 **usage,
             }
+        except subprocess.TimeoutExpired as exc:
+            conv_id = _extract_conv_id(exc.stdout) or conv_id
+            last_err = exc
+            if attempt < max_retries:
+                time.sleep(2.0 * (attempt + 1))
         except Exception as exc:
             last_err = exc
             if attempt < max_retries:
@@ -1254,6 +1291,7 @@ def _aggregate_condition(samples: list[dict[str, Any]], harness_base_tokens: int
         "avg_delta_context_tokens": _mean([float(s["delta_context_tokens"]) for s in samples]),
         "avg_output_tokens": _mean([float(s["output_tokens"]) for s in samples]),
         "avg_thinking_tokens": _mean([float(s["thinking_tokens"]) for s in samples]),
+        "avg_prompt_estimated_tokens": _mean([float(s.get("prompt_estimated_tokens", 0)) for s in samples]),
         "avg_latency_ms": _mean([float(s["latency_ms"]) for s in samples]),
         "by_category": by_category,
         "samples": samples,
@@ -1471,6 +1509,9 @@ def _pick_featured_comparisons(
                     score += 4
                 if not s_n["grade"]["correct"]:
                     score += 2
+                stale_set = set(q.get("stale_or_foreign_record_ids") or [])
+                if cat == "updated_conflict" and stale_set.intersection(s_c.get("retrieved_ids") or []):
+                    score += 3
                 if q["id"] == "gp-zh-2":
                     score += 1
                 if best is None or score > best["_score"]:
@@ -1564,6 +1605,29 @@ def render_summary_markdown(report: dict[str, Any], corpus: dict[str, Any]) -> s
                 f"{cdata['avg_output_tokens']:.0f} | {cdata['avg_thinking_tokens']:.0f} | "
                 f"{cdata['avg_latency_ms']:.0f} ms |"
             )
+    footnotes: list[str] = []
+    for m in report.get("models", []):
+        if m.get("status") != "completed":
+            continue
+        nm = m["conditions"].get("no_memory")
+        if not nm:
+            continue
+        samples = nm.get("samples") or []
+        est_avg = float(nm.get("avg_prompt_estimated_tokens") or 0.0)
+        delta_avg = float(nm.get("avg_delta_context_tokens") or 0.0)
+        if samples and est_avg > 0 and delta_avg > est_avg * 2.5:
+            cache_vals = [int(s.get("cache_read_tokens") or 0) for s in samples]
+            elevated = [v for v in cache_vals if v > int(m.get("harness_base_tokens") or 0)]
+            if elevated:
+                footnotes.append(
+                    f"> *Token footnote ({m['display_name']} `no_memory`):* "
+                    f"{len(elevated)}/{len(samples)} calls reported elevated `agy` CLI `cache_read_tokens` "
+                    f"({min(elevated)}–{max(elevated)}), raising `avg_delta_context_tokens` to "
+                    f"`{delta_avg:.0f}` vs `~{est_avg:.0f}` estimated prompt tokens. Raw CLI telemetry is preserved untouched."
+                )
+    if footnotes:
+        lines.append("")
+        lines.extend(footnotes)
     lines.append("")
     for m in report.get("models", []):
         if m.get("status") != "completed":

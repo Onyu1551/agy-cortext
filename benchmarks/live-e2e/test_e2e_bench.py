@@ -85,6 +85,28 @@ class TestLiveE2EBench(unittest.TestCase):
         self.assertFalse(g_stale["correct"])
         self.assertTrue(g_stale["stale_trap"])
 
+        # Clause-boundary clamping: earlier clause negation must NOT suppress stale trap.
+        g_clause_trap = bench.grade_response(
+            upd_q,
+            "I did not check the v2 doc; max attempts 6 with 1000ms.",
+        )
+        self.assertFalse(g_clause_trap["correct"])
+        self.assertTrue(g_clause_trap["stale_trap"])
+
+        # Same-clause upgrade phrasing stays non-stale.
+        g_clause_ok = bench.grade_response(
+            {
+                "id": "upd-en-1",
+                "category": "updated_conflict",
+                "language": "en",
+                "must_contain_any": ["3 attempts", "9"],
+                "must_not_contain": ["6 attempts", "max attempts 6"],
+            },
+            "We upgraded from v2 (6 attempts) to v3 (3 attempts).",
+        )
+        self.assertTrue(g_clause_ok["correct"])
+        self.assertFalse(g_clause_ok["stale_trap"])
+
         # Cross-project isolation: refusal without foreign value passes; foreign leak fails.
         iso_q = {
             "id": "iso-en-1",
@@ -262,6 +284,36 @@ class TestLiveE2EBench(unittest.TestCase):
         yes_idx = clean_cmd.index("--yes")
         cid_idx = clean_cmd.index(fake_cid)
         self.assertLess(yes_idx, cid_idx, f"--yes must precede cid: {clean_cmd}")
+
+    def test_4b_agy_cleanup_runs_on_timeout_expired_with_bytes_stdout(self) -> None:
+        calls: list[list[str]] = []
+        fake_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "conversations" in cmd and "clean" in cmd:
+                return mock.Mock(returncode=0, stdout="Deleted 1 conversation(s).", stderr="")
+            partial = (
+                "Streaming...\n"
+                + f'{{"conversation_id":"{fake_cid}","status":"RUNNING"'
+            ).encode("utf-8")
+            raise bench.subprocess.TimeoutExpired(cmd=cmd, timeout=30, output=partial)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(bench.subprocess.TimeoutExpired):
+                    bench.invoke_agy_cli(
+                        agy_bin=pathlib.Path("agy.exe"),
+                        model_id="gemini-4-neon-high",
+                        prompt="hello",
+                        work_dir=pathlib.Path(td),
+                        timeout_sec=30,
+                        max_retries=0,
+                    )
+
+        clean_calls = [c for c in calls if "conversations" in c and "clean" in c]
+        self.assertEqual(len(clean_calls), 1, f"expected cleanup call on timeout, got {calls}")
+        self.assertLess(clean_calls[0].index("--yes"), clean_calls[0].index(fake_cid))
 
     def test_5_windows_utf8_and_engram_path_discovery_and_anthropic_cache_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as td:

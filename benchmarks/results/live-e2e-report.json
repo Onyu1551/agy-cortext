@@ -1,6 +1,6 @@
 {
   "benchmark_version": "v1",
-  "generated_at": "2027-01-02T05:24:30.115580+00:00",
+  "generated_at": "2027-01-02T05:28:34.315508+00:00",
   "questions_count": 24,
   "manual_rebrief_reference_tokens": 4460,
   "disclosure": {
@@ -37,6 +37,7 @@
           "avg_delta_context_tokens": 87.9167,
           "avg_output_tokens": 537.3333,
           "avg_thinking_tokens": 479.875,
+          "avg_prompt_estimated_tokens": 120.1667,
           "avg_latency_ms": 6545.9879,
           "by_category": {
             "cold_archived": {
@@ -723,6 +724,7 @@
           "avg_delta_context_tokens": 3498.125,
           "avg_output_tokens": 816.5,
           "avg_thinking_tokens": 754.7917,
+          "avg_prompt_estimated_tokens": 3245.5833,
           "avg_latency_ms": 8039.9888,
           "by_category": {
             "cold_archived": {
@@ -1490,6 +1492,7 @@
           "avg_delta_context_tokens": 2040.1667,
           "avg_output_tokens": 564.1667,
           "avg_thinking_tokens": 510.9167,
+          "avg_prompt_estimated_tokens": 2049.375,
           "avg_latency_ms": 6866.9092,
           "by_category": {
             "cold_archived": {
@@ -2289,6 +2292,7 @@
           "avg_delta_context_tokens": 792.6667,
           "avg_output_tokens": 306.4167,
           "avg_thinking_tokens": 0.0,
+          "avg_prompt_estimated_tokens": 120.1667,
           "avg_latency_ms": 6058.2833,
           "by_category": {
             "cold_archived": {
@@ -2975,6 +2979,7 @@
           "avg_delta_context_tokens": 5351.125,
           "avg_output_tokens": 233.2917,
           "avg_thinking_tokens": 0.0,
+          "avg_prompt_estimated_tokens": 3245.5833,
           "avg_latency_ms": 4565.5158,
           "by_category": {
             "cold_archived": {
@@ -3755,6 +3760,7 @@
           "avg_delta_context_tokens": 3142.0833,
           "avg_output_tokens": 154.3333,
           "avg_thinking_tokens": 0.0,
+          "avg_prompt_estimated_tokens": 2049.375,
           "avg_latency_ms": 3675.1813,
           "by_category": {
             "cold_archived": {

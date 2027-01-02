@@ -1,6 +1,6 @@
 # Live E2E Multi-Model Benchmark Summary
 
-- Generated at: `2027-01-02T05:24:30.115580+00:00`
+- Generated at: `2027-01-02T05:28:34.315508+00:00`
 - Questions: `24` (6 categories × 4, EN/ZH bilingual)
 - Corpus: `120` structured dual-project records + `880` deterministic filler = `1,000` Engram rows
 - Manual re-brief reference size: `~4460` estimated tokens (measured from fixture runbook)
@@ -15,6 +15,8 @@
 | Claude Opus 5.5 (High) | `no_memory` | 16.7% | 0.0% | 0.0% | 0.0% | 793 | 1853 | 306 | 0 | 6058 ms |
 | Claude Opus 5.5 (High) | `codex_v2` | 45.8% | 0.0% | 100.0% | 100.0% | 5351 | 6411 | 233 | 0 | 4566 ms |
 | Claude Opus 5.5 (High) | `agy_cortext` | 100.0% | 0.0% | 0.0% | 0.0% | 3142 | 4202 | 154 | 0 | 3675 ms |
+
+> *Token footnote (Claude Opus 5.5 (High) `no_memory`):* 10/24 calls reported elevated `agy` CLI `cache_read_tokens` (1570–2900), raising `avg_delta_context_tokens` to `793` vs `~120` estimated prompt tokens. Raw CLI telemetry is preserved untouched.
 
 ## Gemini Neon (High) (`gemini-4-neon-high`) — Category Breakdown
 

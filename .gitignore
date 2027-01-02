@@ -16,3 +16,5 @@ Thumbs.db
 # Ignore live E2E benchmark cache and local model configs (may contain private overrides)
 benchmarks/live-e2e/.cache/
 benchmarks/live-e2e/models.local.json
+__pycache__/
+*.pyc

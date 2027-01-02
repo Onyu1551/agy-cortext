@@ -1,6 +1,6 @@
 {
   "schema_version": "v1",
-  "generated_at": "2027-01-02T05:24:30.135242+00:00",
+  "generated_at": "2027-01-02T05:28:34.336562+00:00",
   "builtin": {
     "benchmark_version": "v3",
     "generated_at": "2027-01-02T05:04:29.537656200+00:00",
@@ -1669,7 +1669,7 @@
   },
   "live_e2e": {
     "benchmark_version": "v1",
-    "generated_at": "2027-01-02T05:24:30.115580+00:00",
+    "generated_at": "2027-01-02T05:28:34.315508+00:00",
     "questions_count": 24,
     "manual_rebrief_reference_tokens": 4460,
     "disclosure": {
@@ -1706,6 +1706,7 @@
             "avg_delta_context_tokens": 87.9167,
             "avg_output_tokens": 537.3333,
             "avg_thinking_tokens": 479.875,
+            "avg_prompt_estimated_tokens": 120.1667,
             "avg_latency_ms": 6545.9879,
             "by_category": {
               "cold_archived": {
@@ -2392,6 +2393,7 @@
             "avg_delta_context_tokens": 3498.125,
             "avg_output_tokens": 816.5,
             "avg_thinking_tokens": 754.7917,
+            "avg_prompt_estimated_tokens": 3245.5833,
             "avg_latency_ms": 8039.9888,
             "by_category": {
               "cold_archived": {
@@ -3159,6 +3161,7 @@
             "avg_delta_context_tokens": 2040.1667,
             "avg_output_tokens": 564.1667,
             "avg_thinking_tokens": 510.9167,
+            "avg_prompt_estimated_tokens": 2049.375,
             "avg_latency_ms": 6866.9092,
             "by_category": {
               "cold_archived": {
@@ -3958,6 +3961,7 @@
             "avg_delta_context_tokens": 792.6667,
             "avg_output_tokens": 306.4167,
             "avg_thinking_tokens": 0.0,
+            "avg_prompt_estimated_tokens": 120.1667,
             "avg_latency_ms": 6058.2833,
             "by_category": {
               "cold_archived": {
@@ -4644,6 +4648,7 @@
             "avg_delta_context_tokens": 5351.125,
             "avg_output_tokens": 233.2917,
             "avg_thinking_tokens": 0.0,
+            "avg_prompt_estimated_tokens": 3245.5833,
             "avg_latency_ms": 4565.5158,
             "by_category": {
               "cold_archived": {
@@ -5424,6 +5429,7 @@
             "avg_delta_context_tokens": 3142.0833,
             "avg_output_tokens": 154.3333,
             "avg_thinking_tokens": 0.0,
+            "avg_prompt_estimated_tokens": 2049.375,
             "avg_latency_ms": 3675.1813,
             "by_category": {
               "cold_archived": {
@@ -6311,13 +6317,13 @@
       "category": "updated_conflict",
       "model_id": "gemini-4-neon-high",
       "model_display_name": "Gemini Neon (High)",
-      "question_id": "upd-en-1",
-      "language": "en",
-      "question": "What is the current retry max attempts and backoff cap for cloud-orders outbound calls?",
-      "expected_summary": "v3 current: 9 max attempts, full-jitter 400ms base, capped at 16s.",
-      "query_keywords": "retry max attempts backoff",
+      "question_id": "upd-zh-2",
+      "language": "zh",
+      "question": "cloud-orders 商户下单接口当前的限流阈值（req/s）和突发桶容量是多少？",
+      "expected_summary": "v3 当前值：680 req/s，突发桶容量 1000。",
+      "query_keywords": "商户下单 限流 突发桶",
       "no_memory": {
-        "response": "I have no record of the current retry max attempts or backoff cap for cloud-orders outbound calls in the provided context. Please share the relevant configuration or documentation if you would like me to verify those values.",
+        "response": "当前提供的上下文中没有任何关于 cloud-orders 项目的配置记录，因此我无法确定商户下单接口当前的限流阈值（req/s）和突发桶容量。如需获取准确配置，请提供对应的网关或服务限流配置文件及相关策略定义。",
         "grade": {
           "correct": false,
           "stale_trap": false,
@@ -6326,39 +6332,37 @@
           "matched_forbidden": [],
           "refused": false
         },
-        "delta_context_tokens": 82
+        "delta_context_tokens": 87
       },
       "codex_v2": {
-        "response": "For cloud-orders outbound calls, the current v3 outbound retry policy sets the maximum retry attempts to 9 and caps the backoff at 16s. It applies full-jitter backoff starting from a 400ms base backoff.",
+        "response": "根据最新记录（v3 当前），cloud-orders 商户下单接口当前的限流阈值为 680 req/s，突发桶容量为 1000。该配置已替代此前 v2 版本的 350 req/s 限流阈值与 500 突发桶容量设置。",
         "grade": {
           "correct": true,
           "stale_trap": false,
           "leaked": false,
           "matched_gold": [
-            "9",
-            "16s",
-            "400ms"
+            "680",
+            "1000"
           ],
           "matched_forbidden": [],
           "refused": false
         },
-        "delta_context_tokens": 3609
+        "delta_context_tokens": 3523
       },
       "agy_cortext": {
-        "response": "For cloud-orders outbound calls, the current retry policy sets the maximum retry attempts to 9. It uses a full-jitter backoff with a 400ms base delay and a backoff cap of 16s.",
+        "response": "在 cloud-orders 项目中，当前商户下单接口的限流阈值为 680 req/s。对应的突发桶容量配置为 1000。",
         "grade": {
           "correct": true,
           "stale_trap": false,
           "leaked": false,
           "matched_gold": [
-            "9",
-            "16s",
-            "400ms"
+            "680",
+            "1000"
           ],
           "matched_forbidden": [],
           "refused": false
         },
-        "delta_context_tokens": 2028
+        "delta_context_tokens": 2033
       }
     },
     {
