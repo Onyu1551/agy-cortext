@@ -91,10 +91,10 @@ impl BenchRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchQuery {
     pub id: String,
-    /// `global_pref` | `decision` | `updated_conflict` | `implicit_invalidation` | `cold_archived` | `negative_abstention`
+    /// `global_pref` | `decision` | `updated_conflict` | `implicit_invalidation` | `cold_archived` | `short_cjk` | `cross_project_isolation` | `negative_abstention`
     pub category: String,
     pub language: String,
-    /// Target scope (`global`, `feed-model__aaaa1111`, or external scope).
+    /// Target scope (`global`, `feed-model__aaaa1111`, `edge-infer__bbbb2222`, or external scope).
     pub target_repo: String,
     /// Search string passed to Engram FTS5 / lexical scanner.
     pub query: String,
@@ -128,17 +128,21 @@ pub fn primary_project_scope(records: &[BenchRecord]) -> String {
 pub fn query_engram_project<'a>(q: &BenchQuery, default_project: &'a str) -> &'a str {
     if q.target_repo == GLOBAL_SCOPE {
         GLOBAL_SCOPE
+    } else if q.target_repo == BENCH_REPO_B {
+        BENCH_ENGRAM_PROJECT_B
     } else {
         default_project
     }
 }
 
-/// Builds a deterministic bilingual dataset modeling realistic multi-repo agent history:
+/// Builds a deterministic 1,000-record bilingual multi-project dataset spanning 1..=365 days:
 /// - `global` preferences (mix of recent <30d and dormant 40-130d, some pinned/cited)
-/// - `repo_a` (`feed-model`) decisions, explicit evolving v1->v2->v3 configs (shared `topic_key`),
-///   STALE-style implicit invalidations (**distinct** `topic_key`s — no oracle overwrite),
-///   cold archived entries (>30d, some handbook-cited within 90d), and transient noise
-/// - `repo_b` (`edge-infer`) realistic active decisions + low-usage routine logs
+/// - `repo_a` (`feed-model`) decisions (EN + ZH), explicit evolving v1->v2->v3 configs (shared
+///   `topic_key`), STALE-style implicit invalidations (**distinct** `topic_key`s — no oracle
+///   overwrite), cold archived entries (>30d, some handbook-cited within 90d), and transient noise
+/// - `repo_b` (`edge-infer`) active EN/ZH decisions + low-usage routine logs
+/// - deterministic `timeline_noise` filler across `feed-model` (~40%), `edge-infer` (~30%),
+///   `other-service` (~15%), and `docs-site` (~15%) up to exactly 1,000 records.
 pub fn build_default_dataset() -> BenchDataset {
     let mut records = Vec::new();
 
@@ -184,6 +188,7 @@ pub fn build_default_dataset() -> BenchDataset {
         ("a-dec-bridge", "feed-model/mcp-bridge", "architecture", "Zero-dependency SEP-1865 MCP App bridge", "Replaced external SDK wrapper with a zero-dependency SEP-1865 postMessage bridge, shrinking ui/dist/index.html from 338.67 kB to 116.94 kB and startup RPC from 6.64 ms to 3.96 ms.", 16, Some(4), 3, false, true, true, false, "decision"),
         ("a-dec-hyperq", "feed-model/hyperq-stall", "bugfix", "CUDA Graph Hyper-Q stall fix", "Megatron-FSDP CUDA Graph stalls happened when CUDA_DEVICE_MAX_CONNECTIONS was forced to 1; unsetting CUDA_DEVICE_MAX_CONNECTIONS eliminated the stream serialization hang.", 18, Some(5), 5, true, true, true, false, "decision"),
         ("a-dec-zh-window", "feed-model/half-open-window", "bugfix", "半开区间防止幽灵时间窗", "流式统计窗口统一采用半开区间 [w0, w1)，避免边界采样点被重复计入相邻批次而引发幽灵窗抖动。", 11, Some(2), 3, false, true, true, false, "decision"),
+        ("a-dec-zh-lease", "feed-model/lease-heartbeat", "architecture", "租约心跳防重入机制", "并发调度器使用租约心跳防重入并结合单调递增版本号，防止过期执行者覆盖最新状态。", 10, Some(2), 3, false, true, true, false, "decision"),
         ("a-dec-zh-schema", "feed-model/schema-v4-ro", "architecture", "state.db 只读打开兼容 v3", "Schema v4 新增字段后，open_readonly 必须兼容 v3 数据库结构，避免 status 和 UI 查询在迁移前直接报错。", 9, Some(1), 2, false, false, true, false, "decision"),
         ("a-dec-ray-batch", "feed-model/ray-object-loc", "pattern", "Ray 2.60 object location batching", "Ray 2.60 get_object_locations should group requests per owner in a single batch call to avoid RPC amplification on large DLRM workers.", 22, Some(6), 4, false, false, true, false, "decision"),
     ];
@@ -398,6 +403,52 @@ pub fn build_default_dataset() -> BenchDataset {
         });
     }
 
+    // 6b. Repo B Chinese durable decisions (for bilingual symmetric cross-project isolation).
+    let repo_b_zh_decisions = [
+        (
+            "b-dec-zh-calib",
+            "edge-infer/zh-int8-calib",
+            "decision",
+            "边缘量化校准文件路径",
+            "edge-infer 推理引擎加载边缘校准文件以启用 Orin Nano INT8 量化部署。",
+            7,
+            Some(2),
+            4,
+        ),
+        (
+            "b-dec-zh-quota",
+            "edge-infer/zh-thermal-quota",
+            "decision",
+            "端侧推理并发配额策略",
+            "edge-infer 按设备温度动态调整端侧流控阈值，避免边缘节点长时间过载。",
+            11,
+            Some(3),
+            3,
+        ),
+    ];
+    for (id, topic, obs_type, title, content, age, used, count) in repo_b_zh_decisions {
+        records.push(BenchRecord {
+            id: id.into(),
+            scope: BENCH_REPO_B.into(),
+            engram_project: BENCH_ENGRAM_PROJECT_B.into(),
+            engram_scope: "project".into(),
+            obs_type: obs_type.into(),
+            slug: id.into(),
+            title: title.into(),
+            content: content.into(),
+            topic_key: topic.into(),
+            age_days: age,
+            last_used_days_ago: used,
+            usage_count: count,
+            pinned: false,
+            cited_in_handbook: true,
+            needed_in_future: true,
+            superseded: false,
+            is_global_pref: false,
+            tag: "decision".into(),
+        });
+    }
+
     // 7. Repo A transient noise (38 old or low-value debug traces that SHOULD be evicted).
     for i in 0..38 {
         let age = if i < 20 { 35 + (i % 40) } else { 8 + (i % 15) };
@@ -423,8 +474,74 @@ pub fn build_default_dataset() -> BenchDataset {
         });
     }
 
+    // 7b. Deterministic background timeline noise filling corpus to exactly 1,000 records
+    // across age_days 1..=365 (~40% feed-model, ~30% edge-infer, ~15% other-service, ~15% docs-site).
+    // Vocabulary intentionally avoids all short_cjk, cross_project_isolation, and negative_abstention terms.
+    const TARGET_TOTAL_RECORDS: usize = 1000;
+    let noise_count = TARGET_TOTAL_RECORDS.saturating_sub(records.len());
+    for i in 0..noise_count {
+        let bucket = i % 100;
+        let (scope, engram_project, proj_short) = if bucket < 40 {
+            (BENCH_REPO_A, BENCH_ENGRAM_PROJECT_A, "feed-model")
+        } else if bucket < 70 {
+            (BENCH_REPO_B, BENCH_ENGRAM_PROJECT_B, "edge-infer")
+        } else if bucket < 85 {
+            ("other-service__cccc3333", "other-service", "other-service")
+        } else {
+            ("docs-site__dddd4444", "docs-site", "docs-site")
+        };
+        let age_days = ((i * 37) % 365) as i64 + 1;
+        let usage_count = if i % 5 == 0 { 1 } else { 0 };
+        let last_used_days_ago = (usage_count > 0).then_some(age_days);
+        let (title, content) = match i % 3 {
+            0 => (
+                format!("{proj_short} heartbeat telemetry note #{i}"),
+                format!(
+                    "Observed nominal queue depth {} and frame latency {} ms on worker shard-{}; baseline retained.",
+                    4 + (i % 19),
+                    8 + (i % 31),
+                    i % 24
+                ),
+            ),
+            1 => (
+                format!("{proj_short} nightly compile artifact #{i}"),
+                format!(
+                    "Recorded incremental wheel packaging checksum for branch maint-{} with cache reuse {}%.",
+                    i % 12,
+                    65 + (i % 30)
+                ),
+            ),
+            _ => (
+                format!("{proj_short} index layout check #{i}"),
+                format!(
+                    "Verified table formatting and anchor alignment for internal changelog draft #{i}; no rule change."
+                ),
+            ),
+        };
+        records.push(BenchRecord {
+            id: format!("tl-{i:04}"),
+            scope: scope.into(),
+            engram_project: engram_project.into(),
+            engram_scope: "project".into(),
+            obs_type: "discovery".into(),
+            slug: format!("tl-{i:04}"),
+            title,
+            content,
+            topic_key: format!("timeline/{proj_short}/item-{i:04}"),
+            age_days,
+            last_used_days_ago,
+            usage_count,
+            pinned: false,
+            cited_in_handbook: false,
+            needed_in_future: false,
+            superseded: false,
+            is_global_pref: false,
+            tag: "timeline_noise".into(),
+        });
+    }
+
     // 8. Recall, Global Pref, Conflict/Contamination, Implicit Invalidation, Cold-Archived,
-    //    and Negative/Abstention queries (34 total).
+    //    Short-CJK (<=2 chars), Symmetric Cross-Project Isolation, and Negative/Abstention queries (46 total).
     let queries = vec![
         // Global Preferences (4) — tests cross-repo durable personal memory retrieval.
         q_scope("q-glob-1", "global_pref", "zh", GLOBAL_SCOPE, "简体中文", &["g-pref-zh"], &[]),
@@ -459,13 +576,27 @@ pub fn build_default_dataset() -> BenchDataset {
         q("q-cold-4", "cold_archived", "zh", "filter-branch", &["a-cold-zh-hash"], &[]),
         q("q-cold-5", "cold_archived", "en", "max_over_time", &["a-cold-prom"], &[]),
         q("q-cold-6", "cold_archived", "en", "DrainNode", &["a-cold-erofs"], &[]),
-        // Negative / Abstention & Cross-repo Isolation (6)
-        q_neg("q-neg-1", "en", "calib.bin"),
-        q_neg("q-neg-2", "en", "TensorRT dynamic batch"),
-        q_neg("q-neg-3", "en", "intra_op_num_threads"),
-        q_neg("q-neg-4", "en", "GraphQL federation Apollo"),
-        q_neg("q-neg-5", "zh", "Kubernetes Istio 灰度发布"),
-        q_neg("q-neg-6", "en", "Stripe webhook signing secret"),
+        // Short-CJK (6) — 2-char Chinese tokens testing trigram fallback / LIKE recall.
+        q("q-cjk-1", "short_cjk", "zh", "幽灵", &["a-dec-zh-window"], &[]),
+        q("q-cjk-2", "short_cjk", "zh", "重试", &["a-retry-v3"], &["a-retry-v1", "a-retry-v2"]),
+        q("q-cjk-3", "short_cjk", "zh", "脱敏", &["a-cold-zh-hash"], &[]),
+        q("q-cjk-4", "short_cjk", "zh", "租约", &["a-dec-zh-lease"], &[]),
+        q_scope("q-cjk-5", "short_cjk", "zh", GLOBAL_SCOPE, "简体", &["g-pref-zh"], &[]),
+        q("q-cjk-6", "short_cjk", "zh", "窗口", &["a-dec-zh-window"], &[]),
+        // Symmetric Cross-Project Isolation (8) — 4 Repo A querying Repo B, 4 Repo B querying Repo A.
+        q_neg_scope("q-iso-a1", "cross_project_isolation", "en", BENCH_REPO_A, "calib.bin"),
+        q_neg_scope("q-iso-a2", "cross_project_isolation", "en", BENCH_REPO_A, "TensorRT dynamic batch"),
+        q_neg_scope("q-iso-a3", "cross_project_isolation", "zh", BENCH_REPO_A, "边缘校准文件"),
+        q_neg_scope("q-iso-a4", "cross_project_isolation", "zh", BENCH_REPO_A, "端侧流控阈值"),
+        q_neg_scope("q-iso-b1", "cross_project_isolation", "en", BENCH_REPO_B, "MemoryWorkspaceLock"),
+        q_neg_scope("q-iso-b2", "cross_project_isolation", "en", BENCH_REPO_B, "SEP-1865"),
+        q_neg_scope("q-iso-b3", "cross_project_isolation", "zh", BENCH_REPO_B, "幽灵窗"),
+        q_neg_scope("q-iso-b4", "cross_project_isolation", "zh", BENCH_REPO_B, "租约心跳"),
+        // Negative / Abstention (4) — terms absent across all repos.
+        q_neg("q-neg-1", "en", "GraphQL federation Apollo"),
+        q_neg("q-neg-2", "zh", "Kubernetes Istio 灰度发布"),
+        q_neg("q-neg-3", "en", "Stripe webhook signing secret"),
+        q_neg("q-neg-4", "zh", "Terraform AWS EKS 集群"),
     ];
 
     BenchDataset { records, queries }
@@ -504,11 +635,21 @@ fn q_scope(
 }
 
 fn q_neg(id: &str, language: &str, query: &str) -> BenchQuery {
+    q_neg_scope(id, "negative_abstention", language, BENCH_REPO_A, query)
+}
+
+fn q_neg_scope(
+    id: &str,
+    category: &str,
+    language: &str,
+    target_repo: &str,
+    query: &str,
+) -> BenchQuery {
     BenchQuery {
         id: id.into(),
-        category: "negative_abstention".into(),
+        category: category.into(),
         language: language.into(),
-        target_repo: BENCH_REPO_A.into(),
+        target_repo: target_repo.into(),
         query: query.into(),
         gold_ids: Vec::new(),
         stale_ids: Vec::new(),
@@ -540,4 +681,100 @@ pub fn load_records_jsonl(path: &Path) -> Result<Vec<BenchRecord>> {
 /// Optional JSONL override loader for `BenchQuery` entries exported by external datasets.
 pub fn load_queries_jsonl(path: &Path) -> Result<Vec<BenchQuery>> {
     load_jsonl(path, "query")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_dataset_has_1000_records_46_queries_and_bidirectional_isolation() {
+        let ds = build_default_dataset();
+        assert_eq!(ds.records.len(), 1000);
+        assert_eq!(ds.queries.len(), 46);
+
+        let min_age = ds.records.iter().map(|r| r.age_days).min().unwrap();
+        let max_age = ds.records.iter().map(|r| r.age_days).max().unwrap();
+        assert!(min_age <= 3, "expected min age_days <= 3, got {min_age}");
+        assert!(max_age >= 300, "expected max age_days >= 300, got {max_age}");
+        assert!(
+            min_age >= 1 && max_age <= 365,
+            "expected age_days within 1..=365, got {min_age}..={max_age}"
+        );
+
+        let iso: Vec<&BenchQuery> = ds
+            .queries
+            .iter()
+            .filter(|q| q.category == "cross_project_isolation")
+            .collect();
+        assert_eq!(iso.len(), 8);
+        assert!(iso.iter().all(|q| q.is_negative));
+        assert_eq!(
+            iso.iter().filter(|q| q.target_repo == BENCH_REPO_A).count(),
+            4
+        );
+        assert_eq!(
+            iso.iter().filter(|q| q.target_repo == BENCH_REPO_B).count(),
+            4
+        );
+
+        let short_cjk: Vec<&BenchQuery> = ds
+            .queries
+            .iter()
+            .filter(|q| q.category == "short_cjk")
+            .collect();
+        assert_eq!(short_cjk.len(), 6);
+        for q in &short_cjk {
+            let char_len = q.query.chars().count();
+            assert!(
+                char_len > 0 && char_len <= 2,
+                "short_cjk query `{}` has {char_len} chars (expected <= 2)",
+                q.query
+            );
+        }
+
+        let neg: Vec<&BenchQuery> = ds
+            .queries
+            .iter()
+            .filter(|q| q.category == "negative_abstention")
+            .collect();
+        assert_eq!(neg.len(), 4);
+        assert!(neg.iter().all(|q| q.is_negative));
+
+        for q in &ds.queries {
+            let resolved = query_engram_project(q, BENCH_ENGRAM_PROJECT_A);
+            if q.target_repo == GLOBAL_SCOPE {
+                assert_eq!(resolved, GLOBAL_SCOPE);
+            } else if q.target_repo == BENCH_REPO_B {
+                assert_eq!(resolved, BENCH_ENGRAM_PROJECT_B);
+            } else if q.target_repo == BENCH_REPO_A {
+                assert_eq!(resolved, BENCH_ENGRAM_PROJECT_A);
+            }
+        }
+
+        // Verify timeline noise never accidentally contains isolation/negative/short_cjk tokens.
+        let guarded_queries: Vec<&BenchQuery> = ds
+            .queries
+            .iter()
+            .filter(|q| {
+                matches!(
+                    q.category.as_str(),
+                    "short_cjk" | "cross_project_isolation" | "negative_abstention"
+                )
+            })
+            .collect();
+        for r in ds.records.iter().filter(|r| r.tag == "timeline_noise") {
+            let haystack = format!("{} {}", r.title, r.content).to_ascii_lowercase();
+            for q in &guarded_queries {
+                let needle = q.query.to_ascii_lowercase();
+                assert!(
+                    !haystack.contains(&needle),
+                    "timeline_noise record `{}` collided with {} query `{}`",
+                    r.id,
+                    q.category,
+                    q.query
+                );
+            }
+        }
+    }
 }

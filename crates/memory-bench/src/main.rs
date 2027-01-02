@@ -164,8 +164,8 @@ mod tests {
     #[test]
     fn default_dataset_is_consistent_and_implicit_invalidation_uses_distinct_topics() {
         let ds = build_default_dataset();
-        assert!(ds.records.len() >= 120);
-        assert_eq!(ds.queries.len(), 34);
+        assert_eq!(ds.records.len(), 1000);
+        assert_eq!(ds.queries.len(), 46);
         let ids: HashSet<&str> = ds.records.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.len(), ds.records.len(), "duplicate record IDs");
         for q in &ds.queries {
@@ -235,6 +235,24 @@ mod tests {
         assert!(
             !ss.agy_injected_text.contains("\"injectSteps\""),
             "injected text must be unwrapped systemMessage, not raw JSON envelope"
+        );
+        assert!(
+            ss.agy_global_md.starts_with("v1\n"),
+            "global summary must start with v1 header"
+        );
+        assert!(
+            ss.agy_proj_md.starts_with("v1\n"),
+            "project summary must start with v1 header"
+        );
+        assert!(
+            ss.agy_global_md.len() < 10_000,
+            "global summary exceeded 10,000 UTF-8 bytes: {}",
+            ss.agy_global_md.len()
+        );
+        assert!(
+            ss.agy_proj_md.len() < 10_000,
+            "project summary exceeded 10,000 UTF-8 bytes: {}",
+            ss.agy_proj_md.len()
         );
     }
 

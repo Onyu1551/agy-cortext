@@ -117,6 +117,12 @@ pub struct RecallMetrics {
     pub contamination_at_5: Option<f64>,
     /// Fraction of negative/out-of-scope queries that correctly returned zero active hits (`None` if 0).
     pub abstention_acc: Option<f64>,
+    #[serde(default)]
+    pub cross_project_leakage: Option<f64>,
+    #[serde(default)]
+    pub short_cjk_hit_at_5: Option<f64>,
+    #[serde(default)]
+    pub cold_archived_hit_at_5: Option<f64>,
     pub reply_tokens_p50: f64,
     pub reply_tokens_p95: f64,
     pub latency: LatencySummary,
@@ -227,6 +233,21 @@ pub fn aggregate_recall(
     let st = summarize_slice(&refs);
     let tokens: Vec<f64> = evals.iter().map(|e| e.reply_tokens as f64).collect();
     let lats: Vec<f64> = evals.iter().map(|e| e.latency_ms).collect();
+    let by_category = group_breakdowns(evals, |e| e.category.as_str());
+    let by_language = group_breakdowns(evals, |e| e.language.as_str());
+    let cross_project_leakage = by_category
+        .iter()
+        .find(|c| c.category == "cross_project_isolation")
+        .and_then(|c| c.abstention_acc)
+        .map(|a| 1.0 - a);
+    let short_cjk_hit_at_5 = by_category
+        .iter()
+        .find(|c| c.category == "short_cjk" && c.queries_positive > 0)
+        .map(|c| c.hit_at_5);
+    let cold_archived_hit_at_5 = by_category
+        .iter()
+        .find(|c| c.category == "cold_archived" && c.queries_positive > 0)
+        .map(|c| c.hit_at_5);
 
     RecallMetrics {
         variant: variant.to_string(),
@@ -240,11 +261,14 @@ pub fn aggregate_recall(
         mrr: st.mrr,
         contamination_at_5: st.contamination_at_5,
         abstention_acc: st.abstention_acc,
+        cross_project_leakage,
+        short_cjk_hit_at_5,
+        cold_archived_hit_at_5,
         reply_tokens_p50: percentile(&tokens, 50.0),
         reply_tokens_p95: percentile(&tokens, 95.0),
         latency: LatencySummary::from_ms(&lats),
-        by_category: group_breakdowns(evals, |e| e.category.as_str()),
-        by_language: group_breakdowns(evals, |e| e.language.as_str()),
+        by_category,
+        by_language,
     }
 }
 
@@ -396,5 +420,76 @@ mod tests {
         assert_eq!(amortization_sessions(1200, 1000, 800, 900), Some(2.0));
         assert_eq!(amortization_sessions(900, 1000, 800, 900), None);
         assert_eq!(amortization_sessions(1200, 1000, 950, 900), None);
+    }
+
+    #[test]
+    fn aggregate_recall_computes_cross_project_leakage_short_cjk_and_cold_metrics() {
+        let evals = vec![
+            QueryEval {
+                category: "cross_project_isolation".into(),
+                language: "en".into(),
+                is_negative: true,
+                has_stale_candidates: false,
+                rank: None,
+                contaminated_top5: false,
+                returned_any: true,
+                reply_tokens: 50,
+                latency_ms: 1.0,
+            },
+            QueryEval {
+                category: "cross_project_isolation".into(),
+                language: "zh".into(),
+                is_negative: true,
+                has_stale_candidates: false,
+                rank: None,
+                contaminated_top5: false,
+                returned_any: false,
+                reply_tokens: 0,
+                latency_ms: 0.8,
+            },
+            QueryEval {
+                category: "short_cjk".into(),
+                language: "zh".into(),
+                is_negative: false,
+                has_stale_candidates: false,
+                rank: Some(1),
+                contaminated_top5: false,
+                returned_any: true,
+                reply_tokens: 40,
+                latency_ms: 1.2,
+            },
+            QueryEval {
+                category: "cold_archived".into(),
+                language: "en".into(),
+                is_negative: false,
+                has_stale_candidates: false,
+                rank: Some(2),
+                contaminated_top5: false,
+                returned_any: true,
+                reply_tokens: 60,
+                latency_ms: 1.1,
+            },
+        ];
+
+        let m = aggregate_recall("agy-cortext", "engram-fts5-direct", 1000, &evals);
+        assert_eq!(m.cross_project_leakage, Some(0.5));
+        assert_eq!(m.short_cjk_hit_at_5, Some(1.0));
+        assert_eq!(m.cold_archived_hit_at_5, Some(1.0));
+
+        let empty_evals = vec![QueryEval {
+            category: "decision".into(),
+            language: "en".into(),
+            is_negative: false,
+            has_stale_candidates: false,
+            rank: Some(1),
+            contaminated_top5: false,
+            returned_any: true,
+            reply_tokens: 30,
+            latency_ms: 0.5,
+        }];
+        let absent = aggregate_recall("agy-cortext", "engram-fts5-direct", 1000, &empty_evals);
+        assert_eq!(absent.cross_project_leakage, None);
+        assert_eq!(absent.short_cjk_hit_at_5, None);
+        assert_eq!(absent.cold_archived_hit_at_5, None);
     }
 }
