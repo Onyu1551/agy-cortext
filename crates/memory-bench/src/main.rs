@@ -4,6 +4,8 @@
 mod dataset;
 mod engram_harness;
 mod eviction;
+#[allow(dead_code)]
+mod hook_hotpath;
 mod metrics;
 mod recall;
 mod report;
@@ -141,6 +143,7 @@ fn main() -> Result<()> {
         recall,
         scale_latency,
         token_ledger,
+        hot_path: Vec::new(),
     };
 
     print!("{}", report::render_markdown(&report));

@@ -276,6 +276,16 @@ pub struct TokenLedger {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HotPathRow {
+    pub benchmark: String,
+    pub variant: String,
+    pub detail: String,
+    pub rows_scanned: usize,
+    pub latency: LatencySummary,
+    pub speedup_vs_baseline: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BenchmarkReport {
     pub benchmark_version: String,
     pub dataset_name: String,
@@ -288,6 +298,8 @@ pub struct BenchmarkReport {
     pub recall: Vec<RecallMetrics>,
     pub scale_latency: Vec<ScaleLatencyRow>,
     pub token_ledger: Vec<TokenLedger>,
+    #[serde(default)]
+    pub hot_path: Vec<HotPathRow>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

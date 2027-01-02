@@ -920,7 +920,7 @@ pub(super) fn escape_sql_like(s: &str) -> String {
     out
 }
 
-pub(super) fn read_file_head_utf8(path: &Path, max_bytes: usize) -> String {
+pub fn read_file_head_utf8(path: &Path, max_bytes: usize) -> String {
     use std::io::Read;
     let Ok(file) = fs::File::open(path) else {
         return String::new();

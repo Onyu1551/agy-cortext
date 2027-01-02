@@ -160,7 +160,7 @@ pub fn run_hook_on_input(kind: HookKind, raw: &str, ctx: &Ctx) -> String {
 
 /// Fast predicate matching payloads that `usage_events` could possibly track.
 /// Returning `false` lets `PostToolUse` short-circuit to `{}` before constructing `Ctx`.
-pub(crate) fn is_post_tool_use_candidate(input: &Value) -> bool {
+pub fn is_post_tool_use_candidate(input: &Value) -> bool {
     if is_subagent_session(input) {
         return false;
     }
@@ -202,7 +202,7 @@ pub(crate) fn is_post_tool_use_candidate(input: &Value) -> bool {
 }
 
 /// Run `PostToolUse` on raw stdin, lazily invoking `make_ctx` only for tracked candidate tools.
-pub(crate) fn run_post_tool_use_with_ctx<F>(raw: &str, make_ctx: F) -> String
+pub fn run_post_tool_use_with_ctx<F>(raw: &str, make_ctx: F) -> String
 where
     F: FnOnce() -> Ctx,
 {
