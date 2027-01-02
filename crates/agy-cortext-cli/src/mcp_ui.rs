@@ -531,7 +531,11 @@ fn app_only_tool_definitions() -> Vec<Value> {
                                     "max_hours": { "type": "integer", "minimum": 0 },
                                     "cooldown_minutes": { "type": "integer", "minimum": 1, "maximum": 10080 },
                                     "min_idle_minutes": { "type": "integer", "minimum": 0, "maximum": 10080 },
-                                    "max_fail_count": { "type": "integer", "minimum": 1, "maximum": 100 }
+                                    "max_fail_count": { "type": "integer", "minimum": 1, "maximum": 100 },
+                                    "periodic_interval_minutes": { "type": "integer", "minimum": 0, "maximum": 10080 },
+                                    "periodic_window_enabled": { "type": "boolean" },
+                                    "periodic_window_start": { "type": "string" },
+                                    "periodic_window_end": { "type": "string" }
                                 }
                             },
                             "manual_consolidate": {
@@ -1202,6 +1206,11 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
             let mut payload = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("runtime".to_string(), binary_runtime_status());
+                obj.insert(
+                    "periodic_sync".to_string(),
+                    serde_json::to_value(crate::periodic::periodic_sync_status(&live_ctx))
+                        .unwrap_or(Value::Null),
+                );
             }
             let text = format!(
                 "当前配置：auto={}, manual={}",
@@ -1221,6 +1230,11 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
                 Ok(mut structured) => {
                     if let Some(obj) = structured.as_object_mut() {
                         obj.insert("runtime".to_string(), binary_runtime_status());
+                        obj.insert(
+                            "periodic_sync".to_string(),
+                            serde_json::to_value(crate::periodic::periodic_sync_status(&live_ctx))
+                                .unwrap_or(Value::Null),
+                        );
                     }
                     Ok(tool_ok("配置已保存并立即生效。", structured))
                 }
@@ -1924,6 +1938,7 @@ fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
     output: W,
     allow_exec_restart: bool,
     enable_prewarm: bool,
+    periodic: Option<&crate::periodic::PeriodicSchedulerHandle>,
 ) -> Result<Option<Framing>> {
     let mut reader = BufReader::new(input);
     let writer = Arc::new(Mutex::new(output));
@@ -2010,6 +2025,16 @@ fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
         if let Some(resp) = resp {
             let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
             write_frame(&mut *out, framing, &resp)?;
+        }
+        if let Some(sched) = periodic
+            && parsed.get("method").and_then(Value::as_str) == Some("tools/call")
+            && parsed
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some("ui_save_config")
+        {
+            sched.notify_config_changed();
         }
         if enable_prewarm && is_init && !prewarmed.swap(true, Ordering::AcqRel) {
             let warm_ctx = ctx.clone();
@@ -2111,8 +2136,12 @@ pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
     }
 
     loop {
+        let scheduler = crate::periodic::PeriodicSchedulerHandle::start(ctx);
         let stdin = io::stdin();
-        match serve_io_concurrent(ctx, stdin.lock(), io::stdout(), true, true)? {
+        let restart_framing =
+            serve_io_concurrent(ctx, stdin.lock(), io::stdout(), true, true, Some(&scheduler))?;
+        scheduler.stop();
+        match restart_framing {
             Some(framing) => {
                 let err = exec_restart(framing);
                 eprintln!("agy-cortext mcp-ui: in-place exec restart failed: {err}");
@@ -2220,6 +2249,10 @@ mod tests {
         let auto_props = &save_cfg["inputSchema"]["properties"]["config"]["properties"]["auto_consolidate"]["properties"];
         assert_eq!(auto_props["min_idle_minutes"]["maximum"], 10080);
         assert_eq!(auto_props["max_fail_count"]["maximum"], 100);
+        assert_eq!(auto_props["periodic_interval_minutes"]["maximum"], 10080);
+        assert_eq!(auto_props["periodic_window_enabled"]["type"], "boolean");
+        assert_eq!(auto_props["periodic_window_start"]["type"], "string");
+        assert_eq!(auto_props["periodic_window_end"]["type"], "string");
         let p2_proto = save_cfg["inputSchema"]["properties"]["config"]["properties"]["phase2"]["properties"]["gateway_protocol"]["enum"]
             .as_array()
             .unwrap();
@@ -2503,6 +2536,7 @@ mod tests {
             SharedBuf(Arc::clone(&shared)),
             false,
             false,
+            None,
         )
         .unwrap();
         assert!(action.is_none());
@@ -2720,7 +2754,7 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"pin","ids":[1]}}}),
             );
             let shared = Arc::new(Mutex::new(Vec::new()));
-            serve_io_concurrent(&ctx, input.as_bytes(), SharedBuf(Arc::clone(&shared)), false, false)
+            serve_io_concurrent(&ctx, input.as_bytes(), SharedBuf(Arc::clone(&shared)), false, false, None)
                 .unwrap();
 
             let text = String::from_utf8(shared.lock().unwrap().clone()).unwrap();

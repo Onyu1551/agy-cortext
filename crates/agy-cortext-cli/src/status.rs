@@ -233,6 +233,10 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
             "cooldown_minutes": ctx.auto_consolidate.cooldown_minutes,
             "min_idle_minutes": ctx.auto_consolidate.min_idle_minutes,
             "max_fail_count": ctx.auto_consolidate.max_fail_count,
+            "periodic_interval_minutes": ctx.auto_consolidate.periodic_interval_minutes,
+            "periodic_window_enabled": ctx.auto_consolidate.periodic_window_enabled,
+            "periodic_window_start": ctx.auto_consolidate.periodic_window_start,
+            "periodic_window_end": ctx.auto_consolidate.periodic_window_end,
             "due": auto_eval.due,
             "reason": auto_eval.reason,
             "in_flight": auto_eval.in_flight,
@@ -361,6 +365,19 @@ pub fn render_human(v: &Value) -> String {
             "Auto-consolidate: not due (last auto-trigger: {last_trigger}, cooldown: {cooldown}m, in_flight: {in_flight}, in_cooldown: {in_cooldown})"
         ));
     }
+    let periodic_interval = v["auto_consolidate"]["periodic_interval_minutes"].as_u64().unwrap_or(0);
+    if periodic_interval > 0 {
+        let win = if v["auto_consolidate"]["periodic_window_enabled"].as_bool() == Some(true) {
+            format!(
+                "window {}-{}",
+                v["auto_consolidate"]["periodic_window_start"].as_str().unwrap_or("09:00"),
+                v["auto_consolidate"]["periodic_window_end"].as_str().unwrap_or("23:00"),
+            )
+        } else {
+            "24/7".to_string()
+        };
+        out.push(format!("Periodic sync: every {periodic_interval}m ({win})"));
+    }
     if !v["active_lease"].is_null() {
         out.push(format!(
             "Active lease: run {} (repo {}, expires {})",
@@ -424,6 +441,10 @@ mod tests {
         let mut ctx = Ctx::for_home(tmp.path());
         ctx.auto_consolidate.min_idle_minutes = 15;
         ctx.auto_consolidate.max_fail_count = 5;
+        ctx.auto_consolidate.periodic_interval_minutes = 45;
+        ctx.auto_consolidate.periodic_window_enabled = true;
+        ctx.auto_consolidate.periodic_window_start = "22:00".to_string();
+        ctx.auto_consolidate.periodic_window_end = "06:00".to_string();
 
         let work = tmp.path().join("repo");
         fs::create_dir_all(&work).unwrap();
@@ -444,6 +465,10 @@ mod tests {
         let st = status(&ctx, &work).unwrap();
         assert_eq!(st["auto_consolidate"]["min_idle_minutes"], json!(15));
         assert_eq!(st["auto_consolidate"]["max_fail_count"], json!(5));
+        assert_eq!(st["auto_consolidate"]["periodic_interval_minutes"], json!(45));
+        assert_eq!(st["auto_consolidate"]["periodic_window_enabled"], json!(true));
+        assert_eq!(st["auto_consolidate"]["periodic_window_start"], json!("22:00"));
+        assert_eq!(st["auto_consolidate"]["periodic_window_end"], json!("06:00"));
         assert_eq!(st["global"]["memory_summary"]["valid_v1"], json!(true));
         assert_eq!(st["global"]["memory_summary"]["over_budget"], json!(true));
         assert!(st["global"]["memory_summary"]["bytes"].as_u64().unwrap() >= CODEX_V2_SUMMARY_MAX_BYTES as u64);
@@ -452,5 +477,6 @@ mod tests {
         let human = render_human(&st);
         assert!(human.contains("OVER BUDGET"), "{human}");
         assert!(human.contains("INVALID_V1"), "{human}");
+        assert!(human.contains("Periodic sync: every 45m (window 22:00-06:00)"), "{human}");
     }
 }

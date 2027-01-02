@@ -66,8 +66,19 @@ curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/i
 | **HTTP LLM 网关模式** | 本机跑了 OpenAI / Anthropic 兼容代理（或自带外部 API）的用户 | 填写网关地址、协议、模型名（远程网关再填存放 Key 的**环境变量名**） | 后台完全静默自动整理，不占用对话子代理 |
 
 - 如果选 **原生模式**：无需修改任何设置，开箱即用。默认规则是**积压满 5 个会话或满 24 小时自动整理（冷却 60 分钟）**。
-- 如果选 **网关模式**：打开 **Cortext 记忆 → 设置** → 切换到「网关模式」→ 填好地址和环境变量名 → **先点「保存配置」** → 再点「测试连接 / 拉取模型」选择目标模型 → 再次保存。
+- 如果选 **网关模式**：打开 **Cortext 记忆 → 设置** → 切换到「连接外部/本地 API 网关」→ 填好地址和环境变量名 → 点「连接并获取模型」（远程地址会自动先保存再探测）选择目标模型 → 点击底部「保存配置」。
   > 为什么必须先保存再测试？这是内置的安全防护，防止未保存的地址或任意环境变量被意外探测。
+
+### 可选：开启「定时同步」与「限定运行时间段」
+
+在 **Cortext 记忆 → 设置 → 自动与定时同步** 中，可以开启 **定时把对话同步进 Cortext**（支持每 15 / 30 / 60 分钟 / 2 小时 / 4 小时或自定义分钟），无需等新开对话也会定期把已静默的对话及启用的外部会话（Claude Code / DSH / Codex）整理进手册：
+
+- **可选时间段限制**：打开「限定运行时间段」可设置 24 小时本机时间窗口，支持白天（如 `09:00`–`23:00`）或**跨午夜夜间时段**（如 `22:00`–`06:00`）。
+- **网关模式**：复用 Antigravity 运行期间常驻的 `agy-cortext mcp-ui` 内置轻量定时器（零额外后台服务、无新内容零消耗、多窗口自动防重入）。
+- **原生模式**：设置页会根据你选的间隔与时间段自动生成一段 Antigravity `/automation` 定时口令，一键复制发给 Antigravity 即可创建官方定时任务。
+- **进阶（仅网关模式，如需关掉 Antigravity 后夜间离线跑）**：直接用系统计划任务定时调用 `agy-cortext consolidate auto` 即可：
+  - Windows（PowerShell）：`schtasks /create /tn "AgyCortextSync" /sc hourly /tr "\"%LOCALAPPDATA%\agy-cortext\bin\agy-cortext.exe\" consolidate auto"`
+  - macOS / Linux（`crontab -e`）：`0 * * * * ~/.local/bin/agy-cortext consolidate auto >/dev/null 2>&1`
 
 ### 第二步：跑一次首次整理
 
@@ -87,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/i
 | **总览** | 搜索/筛选实时记忆、把关键经验**置顶（Pin）**防淘汰、删除或从回收站恢复误删条目、查看待整理积压数并一键触发整理 |
 | **双层手册** | 以只读方式查看「全局手册」和各「项目手册」全文、逐篇点开某次历史会话的详细摘要（`rollout_summaries/`）、添加或删除永久生效的**临时笔记（Ad-hoc Notes）** |
 | **会话导入** | 把本机以前用过的 **Claude Code**、**DSH**、**Codex** 历史对话导入到 `agy-cortext`（严格只读，绝不修改原软件目录；支持先零费用扫描、预览对话内容，再勾选导入） |
-| **设置** | 切换原生/网关模式、调节自动整理频率（会话数/间隔小时/冷却分钟）、配置外部会话自动追踪开关、检查并一键更新 `agy-cortext` 与 `engram` |
+| **设置** | 内置「30 秒看懂两步流程」通俗引导；切换原生/网关模式、开启**定时同步与可选运行时间段**（原生模式附带一键复制 `/automation` 口令）、调节触发门槛、配置外部工具自动同步开关，以及检查并一键更新 `agy-cortext` 与 `engram` |
 
 ---
 

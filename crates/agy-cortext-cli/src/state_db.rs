@@ -1462,12 +1462,14 @@ impl StateDb {
     pub fn clear_auto_trigger_meta(&self, scope: Option<&str>) -> Result<usize> {
         let target = scope.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
         let deleted = match target {
-            None => self
-                .conn
-                .execute("DELETE FROM meta WHERE key LIKE 'auto_trigger:%'", [])?,
-            Some("global") => self
-                .conn
-                .execute("DELETE FROM meta WHERE key = ?1", [Self::auto_trigger_meta_key(None)])?,
+            None => self.conn.execute(
+                "DELETE FROM meta WHERE key LIKE 'auto_trigger:%' OR key = ?1",
+                [Self::PERIODIC_TRIGGER_META_KEY],
+            )?,
+            Some("global") => self.conn.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2)",
+                params![Self::auto_trigger_meta_key(None), Self::PERIODIC_TRIGGER_META_KEY],
+            )?,
             Some(s) => self
                 .conn
                 .execute("DELETE FROM meta WHERE key = ?1", [Self::auto_trigger_meta_key(Some(s))])?,
@@ -1547,6 +1549,9 @@ impl StateDb {
 
     // -------------------------------------------------------------------- meta
 
+    /// Metadata key tracking the last periodic background sync trigger timestamp.
+    pub const PERIODIC_TRIGGER_META_KEY: &'static str = "periodic_trigger:global";
+
     /// Metadata key tracking the last auto-consolidation trigger timestamp for a repo.
     pub fn auto_trigger_meta_key(repo_id: Option<&str>) -> String {
         format!("auto_trigger:{}", repo_id.unwrap_or("global"))
@@ -1567,6 +1572,99 @@ impl StateDb {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Atomically claim the global periodic sync trigger slot inside a `BEGIN IMMEDIATE`
+    /// transaction so concurrent `mcp-ui` processes across multiple Antigravity windows
+    /// cannot race and spawn duplicate background consolidations.
+    ///
+    /// Returns `Ok(true)` if this caller won the slot (recording `now` on both
+    /// `periodic_trigger:global` and `auto_trigger:global`), or `Ok(false)` if an active
+    /// workspace lease exists or another trigger/run occurred within `min_interval`.
+    pub fn try_claim_periodic_trigger(
+        &self,
+        now: DateTime<Utc>,
+        min_interval: chrono::Duration,
+        lease_fallback_window: chrono::Duration,
+    ) -> Result<bool> {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        let active_status_filter = if cols.contains("status") {
+            "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
+        } else {
+            ""
+        };
+        let active_sql = format!(
+            "{} WHERE (finished_at IS NULL OR trim(finished_at) = '')
+               {active_status_filter}
+             ORDER BY started_at DESC, rowid DESC",
+            self.runs_select_with_cols(&cols)
+        );
+        let finished_status_filter = if cols.contains("status") {
+            "AND COALESCE(status, 'finished') != 'failed'"
+        } else {
+            ""
+        };
+        let finished_sql = format!(
+            "{} WHERE finished_at IS NOT NULL AND trim(finished_at) != ''
+               {finished_status_filter}
+             ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+            self.runs_select_with_cols(&cols)
+        );
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(&active_sql)?;
+            let rows = stmt.query_map([], run_from_row)?;
+            for row in rows {
+                if is_run_lease_active(&row?, now, lease_fallback_window) {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let global_auto_key = Self::auto_trigger_meta_key(None);
+        let periodic_ts: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [Self::PERIODIC_TRIGGER_META_KEY],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let auto_ts: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [&global_auto_key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let last_finished_ts: Option<String> = tx
+            .query_row(&finished_sql, [], run_from_row)
+            .optional()?
+            .and_then(|r| r.finished_at);
+
+        let most_recent = [periodic_ts, auto_ts, last_finished_ts]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| parse_utc_timestamp(&s))
+            .max();
+        if let Some(last) = most_recent
+            && now.signed_duration_since(last) < min_interval
+        {
+            return Ok(false);
+        }
+
+        let now_str = now_rfc3339(now);
+        for key in [Self::PERIODIC_TRIGGER_META_KEY, global_auto_key.as_str()] {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, now_str],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     // ---------------------------------------------------------- stage1_outputs
@@ -2962,5 +3060,47 @@ mod tests {
         let err = StateDb::inspect_readonly(&corrupt_path, now, fallback);
         assert!(err.is_err(), "corrupt state.db must return Err");
         assert!(corrupt_path.is_file(), "inspect_readonly must not rename or delete corrupt file");
+    }
+
+    #[test]
+    fn try_claim_periodic_trigger_serializes_claims_respects_leases_and_clears_on_reset() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+        let t0 = parse_utc_timestamp("2027-01-02T09:00:00Z").unwrap();
+        let interval = chrono::Duration::minutes(30);
+        let lease_win = chrono::Duration::minutes(30);
+
+        // First claim wins and records both global trigger timestamps.
+        assert!(db.try_claim_periodic_trigger(t0, interval, lease_win).unwrap());
+        assert_eq!(
+            db.get_meta(StateDb::PERIODIC_TRIGGER_META_KEY).unwrap().as_deref(),
+            Some("2027-01-02T09:00:00Z")
+        );
+        assert_eq!(
+            db.get_meta(&StateDb::auto_trigger_meta_key(None)).unwrap().as_deref(),
+            Some("2027-01-02T09:00:00Z")
+        );
+
+        // Competing claim within interval fails.
+        assert!(
+            !db.try_claim_periodic_trigger(t0 + chrono::Duration::minutes(29), interval, lease_win)
+                .unwrap()
+        );
+
+        // After interval elapses, an active lease still blocks claim.
+        let t1 = t0 + chrono::Duration::minutes(31);
+        let exp = now_rfc3339(t1 + chrono::Duration::minutes(15));
+        db.start_run_with_lease("r-1", "repo-a", Path::new("/tmp/s"), "tok", &exp, t1)
+            .unwrap();
+        assert!(!db.try_claim_periodic_trigger(t1, interval, lease_win).unwrap());
+
+        // Once finished and interval elapsed again, next claim wins.
+        db.finish_run("r-1", "repo-a", 1, 0, None, None, None, t1).unwrap();
+        let t2 = t1 + chrono::Duration::minutes(31);
+        assert!(db.try_claim_periodic_trigger(t2, interval, lease_win).unwrap());
+
+        // Global reset clears periodic_trigger:global as well.
+        db.clear_auto_trigger_meta(Some("global")).unwrap();
+        assert!(db.get_meta(StateDb::PERIODIC_TRIGGER_META_KEY).unwrap().is_none());
     }
 }

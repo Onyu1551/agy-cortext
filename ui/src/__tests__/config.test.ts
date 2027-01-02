@@ -177,3 +177,108 @@ describe('ConfigTabView Save-Before-Probe UX & validation', () => {
     }
   });
 });
+
+describe('ConfigTabView periodic sync, time window & human-friendly guide', () => {
+  it('renders plain-language guide and supports enabling periodic sync with overnight window', () => {
+    const container = document.createElement('div');
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const view = new ConfigTabView({
+      onSave,
+      onFetchGatewayModels: vi.fn().mockResolvedValue(undefined),
+      onCheckUpdate: vi.fn().mockResolvedValue(undefined),
+      onApplyUpdate: vi.fn().mockResolvedValue(undefined),
+      onRestartServer: vi.fn().mockResolvedValue(undefined),
+    });
+    const serverCfg = makeServerConfig({
+      backend: 'gateway',
+      gateway_url: 'http://127.0.0.1:8241',
+      gateway_model: 'demo-model',
+    });
+    view.mount(container, makeViewModel(serverCfg));
+
+    // Plain-language 2-step overview guide is visible.
+    expect(container.querySelector('.config-intro-card')?.textContent).toContain('粗提炼');
+    expect(container.querySelector('.config-intro-card')?.textContent).toContain('精汇总');
+
+    // Periodic interval & window inputs are hidden while disabled (default 0).
+    expect(container.querySelector('[data-cfg-periodic-interval]')).toBeNull();
+    expect(container.querySelector('[data-cfg-periodic-window-enabled]')).toBeNull();
+
+    // Turn on periodic sync -> defaults to 60 minutes, shows interval & window toggle.
+    const periodicToggle = container.querySelector<HTMLInputElement>('[data-cfg-periodic-enabled]')!;
+    periodicToggle.checked = true;
+    periodicToggle.dispatchEvent(new Event('change', { bubbles: true }));
+
+    expect(
+      container.querySelector<HTMLInputElement>('[data-cfg-periodic-interval]')?.value,
+    ).toBe('60');
+    expect(container.querySelector('[data-cfg-periodic-status-banner]')?.textContent).toContain(
+      '全天候',
+    );
+
+    // Click 30-minute preset chip.
+    container.querySelector<HTMLButtonElement>('[data-cfg-periodic-preset="30"]')!.click();
+    expect(
+      container.querySelector<HTMLInputElement>('[data-cfg-periodic-interval]')?.value,
+    ).toBe('30');
+
+    // Enable time window -> shows start/end inputs, then click overnight 22:00-06:00 preset.
+    const winToggle = container.querySelector<HTMLInputElement>('[data-cfg-periodic-window-enabled]')!;
+    winToggle.checked = true;
+    winToggle.dispatchEvent(new Event('change', { bubbles: true }));
+
+    container
+      .querySelector<HTMLButtonElement>('[data-cfg-window-preset-start="22:00"]')!
+      .click();
+    expect(
+      container.querySelector<HTMLInputElement>('[data-cfg-periodic-window-start]')?.value,
+    ).toBe('22:00');
+    expect(
+      container.querySelector<HTMLInputElement>('[data-cfg-periodic-window-end]')?.value,
+    ).toBe('06:00');
+
+    // Save payload includes all 4 periodic fields accurately.
+    container.querySelector<HTMLButtonElement>('[data-cfg-save]')!.click();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0][0] as ConfigData;
+    expect(saved.auto_consolidate.periodic_interval_minutes).toBe(30);
+    expect(saved.auto_consolidate.periodic_window_enabled).toBe(true);
+    expect(saved.auto_consolidate.periodic_window_start).toBe('22:00');
+    expect(saved.auto_consolidate.periodic_window_end).toBe('06:00');
+  });
+
+  it('rejects identical start and end time when periodic time window is enabled', () => {
+    const container = document.createElement('div');
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const view = new ConfigTabView({
+      onSave,
+      onFetchGatewayModels: vi.fn().mockResolvedValue(undefined),
+      onCheckUpdate: vi.fn().mockResolvedValue(undefined),
+      onApplyUpdate: vi.fn().mockResolvedValue(undefined),
+      onRestartServer: vi.fn().mockResolvedValue(undefined),
+    });
+    const serverCfg = makeServerConfig({
+      backend: 'native',
+    });
+    serverCfg.config.auto_consolidate.periodic_interval_minutes = 60;
+    serverCfg.config.auto_consolidate.periodic_window_enabled = true;
+    serverCfg.config.auto_consolidate.periodic_window_start = '10:00';
+    serverCfg.config.auto_consolidate.periodic_window_end = '10:00';
+    view.mount(container, makeViewModel(serverCfg));
+
+    // Native mode renders the /automation prompt helper instead of the gateway banner.
+    expect(container.querySelector('[data-cfg-native-automation-box]')).not.toBeNull();
+    expect(container.querySelector('[data-cfg-automation-prompt]')?.textContent).toContain(
+      '/automation',
+    );
+    expect(container.querySelector('[data-cfg-automation-prompt]')?.textContent).toContain(
+      '10:00–10:00',
+    );
+
+    container.querySelector<HTMLButtonElement>('[data-cfg-save]')!.click();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(container.querySelector('.banner-danger')?.textContent).toContain(
+      '开始时间与结束时间不能相同',
+    );
+  });
+});

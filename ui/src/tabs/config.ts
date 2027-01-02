@@ -45,6 +45,35 @@ export interface ConfigViewModel {
 
 const CUSTOM_SENTINEL = '__custom__';
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+const PERIODIC_INTERVAL_PRESETS = [15, 30, 60, 120, 240] as const;
+const PERIODIC_WINDOW_PRESETS: ReadonlyArray<{ label: string; start: string; end: string }> = [
+  { label: '白天 09:00–23:00', start: '09:00', end: '23:00' },
+  { label: '工作 09:00–18:00', start: '09:00', end: '18:00' },
+  { label: '夜间 22:00–06:00', start: '22:00', end: '06:00' },
+];
+
+function formatIntervalLabel(minutes: number): string {
+  if (minutes <= 0) return '已关闭';
+  if (minutes % 60 === 0 && minutes >= 60) {
+    return `${minutes / 60} 小时`;
+  }
+  return `${minutes} 分钟`;
+}
+
+function buildNativeAutomationPrompt(
+  intervalMinutes: number,
+  windowEnabled: boolean,
+  windowStart: string,
+  windowEnd: string,
+): string {
+  const cadence = formatIntervalLabel(intervalMinutes);
+  const windowClause = windowEnabled
+    ? `，仅在每天本机时间 ${windowStart}–${windowEnd} 之间运行`
+    : '（全天候）';
+  return `请使用 /automation 为我创建一个后台定时任务：每隔 ${cadence}${windowClause} 自动运行 /cortext-consolidate，把近期闲置的对话整理进 agy-cortext 双层手册；若没有新增未整理会话则直接结束。`;
+}
 
 function normalizeExternalSources(src?: ExternalSourcesConfigData): ExternalSourcesConfigData {
   return {
@@ -86,6 +115,23 @@ function cloneConfig(c: ConfigData): ConfigData {
         c.auto_consolidate.min_idle_minutes ?? DEFAULT_CONFIG.auto_consolidate.min_idle_minutes ?? 10,
       max_fail_count:
         c.auto_consolidate.max_fail_count ?? DEFAULT_CONFIG.auto_consolidate.max_fail_count ?? 3,
+      periodic_interval_minutes:
+        c.auto_consolidate.periodic_interval_minutes ??
+        DEFAULT_CONFIG.auto_consolidate.periodic_interval_minutes ??
+        0,
+      periodic_window_enabled: Boolean(
+        c.auto_consolidate.periodic_window_enabled ??
+          DEFAULT_CONFIG.auto_consolidate.periodic_window_enabled ??
+          false,
+      ),
+      periodic_window_start:
+        c.auto_consolidate.periodic_window_start ??
+        DEFAULT_CONFIG.auto_consolidate.periodic_window_start ??
+        '09:00',
+      periodic_window_end:
+        c.auto_consolidate.periodic_window_end ??
+        DEFAULT_CONFIG.auto_consolidate.periodic_window_end ??
+        '23:00',
     },
     manual_consolidate: { ...c.manual_consolidate },
     phase1: { ...DEFAULT_CONFIG.phase1, ...(c.phase1 ?? {}) },
@@ -118,6 +164,10 @@ function configsEqual(a: ConfigData, b: ConfigData): boolean {
     aa.cooldown_minutes === ba.cooldown_minutes &&
     (aa.min_idle_minutes ?? 10) === (ba.min_idle_minutes ?? 10) &&
     (aa.max_fail_count ?? 3) === (ba.max_fail_count ?? 3) &&
+    (aa.periodic_interval_minutes ?? 0) === (ba.periodic_interval_minutes ?? 0) &&
+    Boolean(aa.periodic_window_enabled ?? false) === Boolean(ba.periodic_window_enabled ?? false) &&
+    (aa.periodic_window_start ?? '09:00') === (ba.periodic_window_start ?? '09:00') &&
+    (aa.periodic_window_end ?? '23:00') === (ba.periodic_window_end ?? '23:00') &&
     a.manual_consolidate.model === b.manual_consolidate.model &&
     ap.backend === bp.backend &&
     ap.native_model === bp.native_model &&
@@ -180,6 +230,8 @@ export class ConfigTabView {
   private activeNavKey: 'p1' | 'auto' | 'p2' | 'external' | 'update' = 'p1';
   private lastVm: ConfigViewModel | null = null;
   private validationError: string | null = null;
+  private lastNonZeroPeriodicMinutes = 60;
+  private automationCopied = false;
 
   constructor(callbacks: ConfigTabCallbacks) {
     this.callbacks = callbacks;
@@ -194,6 +246,11 @@ export class ConfigTabView {
     this.draftGatewayModelCustom = false;
     this.draftPhase2GwModelCustom = false;
     this.phase2ProtoExplicit = Boolean((this.draft.phase2.gateway_protocol ?? '').trim());
+    const pMin = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+    if (pMin > 0) {
+      this.lastNonZeroPeriodicMinutes = pMin;
+    }
+    this.automationCopied = false;
     this.initializedFromServer = true;
     this.validationError = null;
   }
@@ -264,6 +321,26 @@ export class ConfigTabView {
       'auto_consolidate.max_fail_count',
       'AGY_CORTEXT_MAX_FAIL_COUNT',
     );
+    const ovPeriodicInterval = findOverride(
+      overrides,
+      'auto_consolidate.periodic_interval_minutes',
+      'AGY_CORTEXT_PERIODIC_INTERVAL_MINUTES',
+    );
+    const ovPeriodicWindowEnabled = findOverride(
+      overrides,
+      'auto_consolidate.periodic_window_enabled',
+      'AGY_CORTEXT_PERIODIC_WINDOW_ENABLED',
+    );
+    const ovPeriodicWindowStart = findOverride(
+      overrides,
+      'auto_consolidate.periodic_window_start',
+      'AGY_CORTEXT_PERIODIC_WINDOW_START',
+    );
+    const ovPeriodicWindowEnd = findOverride(
+      overrides,
+      'auto_consolidate.periodic_window_end',
+      'AGY_CORTEXT_PERIODIC_WINDOW_END',
+    );
     const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_CORTEXT_MANUAL_MODEL');
     const ovP2GwModel = findOverride(overrides, 'phase2.gateway_model', 'AGY_CORTEXT_PHASE2_GATEWAY_MODEL');
     const ovP2GwProto = findOverride(overrides, 'phase2.gateway_protocol', 'AGY_CORTEXT_PHASE2_GATEWAY_PROTOCOL');
@@ -313,6 +390,18 @@ export class ConfigTabView {
     const curP2GwProto = this.draft.phase2.gateway_protocol ?? '';
     const curP2GwInList = gwModels.some((m) => m.id === curP2GwModel);
     const effectiveP2GwModel = curP2GwModel.trim() || curGwModel.trim();
+    const periodicMinutes = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+    const periodicEnabled = periodicMinutes > 0;
+    const periodicWindowEnabled = Boolean(this.draft.auto_consolidate.periodic_window_enabled);
+    const periodicWindowStart = this.draft.auto_consolidate.periodic_window_start ?? '09:00';
+    const periodicWindowEnd = this.draft.auto_consolidate.periodic_window_end ?? '23:00';
+    const periodicStatus = data.periodic_sync ?? null;
+    const nativeAutomationPrompt = buildNativeAutomationPrompt(
+      periodicMinutes > 0 ? periodicMinutes : this.lastNonZeroPeriodicMinutes,
+      periodicWindowEnabled,
+      periodicWindowStart,
+      periodicWindowEnd,
+    );
 
     const buildPhase2GwModelOptions = () => {
       let html = `<option value="" ${!this.draftPhase2GwModelCustom && curP2GwModel === '' ? 'selected' : ''}>跟随 Phase 1 模型</option>`;
@@ -368,20 +457,24 @@ export class ConfigTabView {
         <aside class="config-nav" aria-label="设置目录">
           <nav class="config-nav-list">
             <button type="button" class="config-nav-btn ${this.activeNavKey === 'p1' ? 'active' : ''}" data-cfg-jump="p1">
-              <span>Phase 1 提取引擎</span>
+              <span>整理引擎（第一步）</span>
               <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '网关' : '原生'}</span>
             </button>
             <button type="button" class="config-nav-btn ${this.activeNavKey === 'auto' ? 'active' : ''}" data-cfg-jump="auto">
-              <span>后台自动整理</span>
+              <span>自动与定时同步</span>
               <span class="tag ${this.draft.auto_consolidate.enabled ? 'tag-jade' : 'tag-neutral'}">${
-                this.draft.auto_consolidate.enabled ? '开' : '停'
+                this.draft.auto_consolidate.enabled
+                  ? periodicEnabled
+                    ? `每${formatIntervalLabel(periodicMinutes)}`
+                    : '已开启'
+                  : '已暂停'
               }</span>
             </button>
             <button type="button" class="config-nav-btn ${this.activeNavKey === 'p2' ? 'active' : ''}" data-cfg-jump="p2">
-              <span>Phase 2 手册合并</span>
+              <span>手册合并（第二步）</span>
             </button>
             <button type="button" class="config-nav-btn ${this.activeNavKey === 'external' ? 'active' : ''}" data-cfg-jump="external">
-              <span>外部会话源</span>
+              <span>外部工具会话</span>
               <span class="tag ${extEnabledCount > 0 ? 'tag-jade' : 'tag-neutral'}">${extEnabledCount}/3</span>
             </button>
             <button type="button" class="config-nav-btn ${this.activeNavKey === 'update' ? 'active' : ''}" data-cfg-jump="update">
@@ -391,9 +484,9 @@ export class ConfigTabView {
           </nav>
 
           <div class="config-nav-meta">
-            <span>配置文件路径</span>
+            <span>配置文件位置</span>
             <span class="mono config-path-val">${escapeHtml(data.config_path)}</span>
-            <span>保存后在下一次 SessionStart 与 /cortext-consolidate 生效，无需重启 Antigravity。</span>
+            <span>保存后立即生效，无需重启 Antigravity。</span>
             ${
               overrideCount > 0
                 ? `<span class="text-brass">当前有 ${overrideCount} 项环境变量覆盖生效中</span>`
@@ -403,6 +496,15 @@ export class ConfigTabView {
         </aside>
 
         <div class="config-main">
+          <div class="config-intro-card">
+            <div class="config-intro-title">30 秒看懂记忆整理的两步流程</div>
+            <ul class="config-intro-list">
+              <li><strong>第一步 · 粗提炼（Phase 1）</strong>：把聊完的每条对话分别浓缩成小摘要，用速度快、省额度的模型即可。</li>
+              <li><strong>第二步 · 精汇总（Phase 2）</strong>：把所有小摘要和手动笔记去重合写成「全局手册」与「项目手册」，建议用更稳的模型。</li>
+              <li><strong>新手建议</strong>：保持默认「原生模式」即可零配置开箱即用；想在后台完全无感自动定时同步，请在第一步切换为「网关直连」。</li>
+            </ul>
+          </div>
+
           ${
             overrideCount > 0
               ? `<div class="banner banner-warning">
@@ -422,22 +524,22 @@ export class ConfigTabView {
 
           <section class="config-section" id="cfg-card-p1">
             <div class="config-section-head">
-              <h3 class="config-section-title">Phase 1 记忆提取引擎</h3>
-              <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '网关直连' : '原生剥离代理'}</span>
+              <h3 class="config-section-title">第一步 · 整理引擎与粗提炼（Phase 1）</h3>
+              <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '网关直连' : 'Antigravity 原生'}</span>
             </div>
 
             <div class="form-row">
               <label class="form-label" for="cfg-p1-backend">
-                <span>提取方式</span>
-                <span class="form-hint">选择 Antigravity 原生 Gemini 模型，或连接本地/外部网关直调 API</span>
+                <span>模型运行方式</span>
+                <span class="form-hint">原生模式：免配置，直接使用 Antigravity 内置模型；网关模式：直连本地/外部 API，支持后台全自动静默定时整理</span>
               </label>
               <div class="form-control">
                 <select id="cfg-p1-backend" class="select-input input-wide" data-cfg-p1-backend>
                   <option value="native" ${this.draft.phase1.backend === 'native' ? 'selected' : ''}>
-                    Gemini 原生模型（Antigravity 剥离代理）
+                    Antigravity 原生模型（零配置，推荐新手）
                   </option>
                   <option value="gateway" ${this.draft.phase1.backend === 'gateway' ? 'selected' : ''}>
-                    连接网关直调 API（Codex Phase 1 同构）
+                    连接外部/本地 API 网关（支持全自动后台定时同步）
                   </option>
                 </select>
                 ${renderOverrideBadge(ovP1Backend)}
@@ -449,8 +551,8 @@ export class ConfigTabView {
                 ? `
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-native-model">
-                      <span>Phase 1 原生模型</span>
-                      <span class="form-hint">通过插件剥离版 agy-cortext-phase1-extractor 提取（推荐 Low 档位）</span>
+                      <span>单条对话摘要模型</span>
+                      <span class="form-hint">负责逐条阅读历史对话并提炼小摘要，推荐轻量档位（Low）更快省额度</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -476,8 +578,8 @@ export class ConfigTabView {
                 : `
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-gw-url">
-                      <span>网关地址</span>
-                      <span class="form-hint">例如本地 codex-mixin 网关 http://127.0.0.1:8241（回环地址自动绕过代理）</span>
+                      <span>API 网关地址</span>
+                      <span class="form-hint">例如本机代理 http://127.0.0.1:8241 或任意兼容 OpenAI / Anthropic 的地址（本机地址自动绕过系统代理）</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -502,7 +604,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-gw-key-env">
                       <span>API Key 环境变量名（可选）</span>
-                      <span class="form-hint">仅填写环境变量名（如 DEEPSEEK_API_KEY），不存明文密钥；本地网关可留空</span>
+                      <span class="form-hint">为了安全不存明文密码：这里只填环境变量名（如 DEEPSEEK_API_KEY）；本机免鉴权网关留空即可</span>
                     </label>
                     <div class="form-control">
                       <input
@@ -511,7 +613,7 @@ export class ConfigTabView {
                         class="text-input mono input-med"
                         data-cfg-p1-gw-key-env
                         value="${escapeHtml(this.draft.phase1.gateway_api_key_env)}"
-                        placeholder="留空（本地网关免鉴权）"
+                        placeholder="留空（本机网关免鉴权）"
                       />
                       ${renderOverrideBadge(ovP1GwKeyEnv)}
                     </div>
@@ -521,19 +623,19 @@ export class ConfigTabView {
                     gwProbe
                       ? gwProbe.ok
                         ? `<div class="banner banner-info">
-                            <span>已连接 <span class="mono">${escapeHtml(gwProbe.endpoint)}</span>（${gwProbe.latency_ms}ms），从 <span class="mono">/v1/models</span> 拉取到 <strong>${gwModels.length}</strong> 个模型。选定后点击底部「保存配置」。</span>
+                            <span>已连接 <span class="mono">${escapeHtml(gwProbe.endpoint)}</span>（${gwProbe.latency_ms}ms），拉取到 <strong>${gwModels.length}</strong> 个可用模型。选好模型后记得点击底部「保存配置」。</span>
                           </div>`
                         : `<div class="banner banner-danger">
                             ${ICONS.warning}
                             <span>连接失败：${escapeHtml(gwProbe.error || '未知错误')}</span>
                           </div>`
-                      : `<div class="muted">点击上方「连接并获取模型」实时拉取可用模型列表，由你直接选定精确模型 ID。</div>`
+                      : `<div class="muted">先填好网关地址（远程地址会自动保存后再探测），再点「连接并获取模型」挑选要用的模型。</div>`
                   }
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-gw-model">
-                      <span>网关模型（精确 ID）</span>
-                      <span class="form-hint">直传所选精确 ID，不做前缀或别名映射</span>
+                      <span>粗提炼使用的网关模型</span>
+                      <span class="form-hint">原样透传所选精确模型 ID，不做额外别名转换</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -554,7 +656,7 @@ export class ConfigTabView {
                                 value="${escapeHtml(this.draft.phase1.gateway_model)}"
                                 placeholder="${
                                   gwModels.length === 0
-                                    ? '先点「连接并获取模型」获取并选择'
+                                    ? '先点「连接并获取模型」拉取列表'
                                     : '输入网关精确模型 ID'
                                 }"
                               />`
@@ -567,20 +669,20 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-gw-proto">
-                      <span>接口协议</span>
-                      <span class="form-hint">默认推荐 OpenAI Responses（原生 strict JSON Schema），可按需切换</span>
+                      <span>API 接口格式</span>
+                      <span class="form-hint">按网关支持的协议选择：大多数中转/Ollama 选 OpenAI Chat，支持 Responses 的选第一项</span>
                     </label>
                     <div class="form-control">
                       <select id="cfg-p1-gw-proto" class="select-input input-wide" data-cfg-p1-gw-proto>
                         <option value="openai_responses" ${
                           this.draft.phase1.gateway_protocol === 'openai_responses' ? 'selected' : ''
-                        }>OpenAI Responses (/v1/responses, SSE + strict schema)</option>
+                        }>OpenAI Responses (/v1/responses，严格 JSON Schema)</option>
                         <option value="anthropic_messages" ${
                           this.draft.phase1.gateway_protocol === 'anthropic_messages' ? 'selected' : ''
                         }>Anthropic Messages (/v1/messages)</option>
                         <option value="openai_chat" ${
                           this.draft.phase1.gateway_protocol === 'openai_chat' ? 'selected' : ''
-                        }>OpenAI Chat Completions (/v1/chat/completions)</option>
+                        }>OpenAI Chat Completions (/v1/chat/completions，最通用)</option>
                       </select>
                       ${renderOverrideBadge(ovP1GwProto)}
                     </div>
@@ -588,22 +690,22 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label">
-                      <span>关闭思考 / 低推理档位</span>
-                      <span class="form-hint">/v1/messages 传 thinking: disabled；/v1/responses 省略 reasoning 以提速省费</span>
+                      <span>粗提炼时关闭深度思考</span>
+                      <span class="form-hint">单条对话摘要不需要复杂推理，关闭思考可显著提速并降低开销</span>
                     </label>
                     <div class="form-control">
                       <label class="switch">
                         <input type="checkbox" data-cfg-p1-no-think ${this.draft.phase1.disable_thinking ? 'checked' : ''} />
                         <span class="switch-track"></span>
-                        <span>${this.draft.phase1.disable_thinking ? '已开启（推荐）' : '使用模型默认思考'}</span>
+                        <span>${this.draft.phase1.disable_thinking ? '已关闭思考（推荐）' : '使用模型默认思考'}</span>
                       </label>
                     </div>
                   </div>
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-p1-concurrency">
-                      <span>并发提取数</span>
-                      <span class="form-hint">Rust CLI 并行调用网关的最大并发数（1–8）</span>
+                      <span>同时处理的对话数（并发）</span>
+                      <span class="form-hint">一次并行摘要几条对话（1–8）；如果接口容易限流，调小到 2–3 即可</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -617,7 +719,7 @@ export class ConfigTabView {
                           data-cfg-p1-concurrency
                           value="${this.draft.phase1.concurrency}"
                         />
-                        <span class="muted">并发</span>
+                        <span class="muted">条并发</span>
                       </div>
                       ${renderOverrideBadge(ovP1Concurrency)}
                     </div>
@@ -625,8 +727,8 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label">
-                      <span>网关不可用时自动降级</span>
-                      <span class="form-hint">手动 /cortext-consolidate 时退回原生代理；后台无头任务不可用时静默跳过</span>
+                      <span>网关连不上时自动兜底</span>
+                      <span class="form-hint">手动跑 /cortext-consolidate 时自动改用原生模型；后台定时任务则静默跳过不打扰</span>
                     </label>
                     <div class="form-control">
                       <label class="switch">
@@ -644,8 +746,8 @@ export class ConfigTabView {
 
           <section class="config-section" id="cfg-card-auto">
             <div class="config-section-head">
-              <h3 class="config-section-title">后台自动整理触发 (SessionStart)</h3>
-              <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '无头网关直连' : '原生子 Agent'}</span>
+              <h3 class="config-section-title">自动整理与定时同步</h3>
+              <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '后台无头直连' : '原生子代理'}</span>
             </div>
 
             <div class="form-row">
@@ -653,18 +755,188 @@ export class ConfigTabView {
                 <span>自动整理总开关</span>
                 <span class="form-hint">${
                   isGateway
-                    ? '满足全局积压或时间阈值时，由 SessionStart 直接拉起无头 agy-cortext consolidate auto'
-                    : '当前仓库满足积压或时间阈值时，注入 &lt;auto-consolidate-due&gt; 触发后台子 Agent 整理'
+                    ? '开启后，满足下方定时同步或新对话门槛时，自动在后台把对话浓缩进手册'
+                    : '开启后，开新对话且达到门槛时自动派轻量后台代理整理；关闭后仅响应手动 /cortext-consolidate'
                 }</span>
               </label>
               <div class="form-control">
                 <label class="switch">
                   <input type="checkbox" data-cfg-enabled ${this.draft.auto_consolidate.enabled ? 'checked' : ''} />
                   <span class="switch-track"></span>
-                  <span>${this.draft.auto_consolidate.enabled ? '已开启' : '已暂停'}</span>
+                  <span>${this.draft.auto_consolidate.enabled ? '已开启' : '已暂停（仅手动整理）'}</span>
                 </label>
                 ${renderOverrideBadge(ovEnabled)}
               </div>
+            </div>
+
+            <div class="config-subblock" id="cfg-periodic-block">
+              <div class="config-subblock-head">
+                <span class="config-subblock-title">定时把对话同步进 Cortext（内置轻量定时器）</span>
+                <span class="tag ${
+                  this.draft.auto_consolidate.enabled && periodicEnabled ? 'tag-jade' : 'tag-neutral'
+                }">${
+                  !this.draft.auto_consolidate.enabled
+                    ? '总开关已暂停'
+                    : periodicEnabled
+                      ? `每 ${formatIntervalLabel(periodicMinutes)}${
+                          periodicWindowEnabled ? ` · ${periodicWindowStart}–${periodicWindowEnd}` : ' · 全天候'
+                        }`
+                      : '未开启'
+                }</span>
+              </div>
+
+              <div class="form-row">
+                <label class="form-label">
+                  <span>定时同步开关</span>
+                  <span class="form-hint">无需等待新开对话：Antigravity 运行期间按固定间隔检查已完成对话与外部会话，无新内容零消耗</span>
+                </label>
+                <div class="form-control">
+                  <label class="switch">
+                    <input type="checkbox" data-cfg-periodic-enabled ${periodicEnabled ? 'checked' : ''} />
+                    <span class="switch-track"></span>
+                    <span>${periodicEnabled ? '已开启定时同步' : '关闭（仅在开新对话时检查）'}</span>
+                  </label>
+                  ${renderOverrideBadge(ovPeriodicInterval)}
+                </div>
+              </div>
+
+              ${
+                periodicEnabled
+                  ? `
+                    <div class="form-row">
+                      <label class="form-label" for="cfg-periodic-interval">
+                        <span>同步检查间隔</span>
+                        <span class="form-hint">每隔多少分钟检查一次并同步闲置会话（1–10080 分钟，推荐 30 或 60 分钟）</span>
+                      </label>
+                      <div class="form-control">
+                        <div class="form-inline">
+                          <input
+                            id="cfg-periodic-interval"
+                            type="number"
+                            min="1"
+                            max="10080"
+                            step="1"
+                            class="text-input input-narrow"
+                            data-cfg-periodic-interval
+                            value="${periodicMinutes}"
+                          />
+                          <span class="muted">分钟</span>
+                        </div>
+                        <div class="preset-chips">
+                          ${PERIODIC_INTERVAL_PRESETS.map(
+                            (m) =>
+                              `<button type="button" class="preset-chip ${
+                                periodicMinutes === m ? 'is-active' : ''
+                              }" data-cfg-periodic-preset="${m}">每 ${escapeHtml(formatIntervalLabel(m))}</button>`,
+                          ).join('')}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="form-row">
+                      <label class="form-label">
+                        <span>限定运行时间段</span>
+                        <span class="form-hint">可选：只允许在每天指定本地时间段内自动定时同步，避免非工作时段或高负载时段打扰</span>
+                      </label>
+                      <div class="form-control">
+                        <label class="switch">
+                          <input type="checkbox" data-cfg-periodic-window-enabled ${
+                            periodicWindowEnabled ? 'checked' : ''
+                          } />
+                          <span class="switch-track"></span>
+                          <span>${periodicWindowEnabled ? '仅在指定时间段内同步' : '全天候运行（不限时段）'}</span>
+                        </label>
+                        ${renderOverrideBadge(ovPeriodicWindowEnabled)}
+                      </div>
+                    </div>
+
+                    ${
+                      periodicWindowEnabled
+                        ? `
+                          <div class="form-row">
+                            <label class="form-label" for="cfg-periodic-win-start">
+                              <span>允许同步的时间段</span>
+                              <span class="form-hint">按本机 24 小时当地时间判断；支持跨午夜（例如 22:00 至 06:00 仅在夜间同步）</span>
+                            </label>
+                            <div class="form-control">
+                              <div class="form-inline">
+                                <input
+                                  id="cfg-periodic-win-start"
+                                  type="time"
+                                  class="text-input time-input"
+                                  data-cfg-periodic-window-start
+                                  value="${escapeHtml(periodicWindowStart)}"
+                                />
+                                <span class="muted">至</span>
+                                <input
+                                  id="cfg-periodic-win-end"
+                                  type="time"
+                                  class="text-input time-input"
+                                  data-cfg-periodic-window-end
+                                  value="${escapeHtml(periodicWindowEnd)}"
+                                />
+                              </div>
+                              <div class="preset-chips">
+                                ${PERIODIC_WINDOW_PRESETS.map(
+                                  (p) =>
+                                    `<button type="button" class="preset-chip ${
+                                      periodicWindowStart === p.start && periodicWindowEnd === p.end
+                                        ? 'is-active'
+                                        : ''
+                                    }" data-cfg-window-preset-start="${p.start}" data-cfg-window-preset-end="${p.end}">${escapeHtml(
+                                      p.label,
+                                    )}</button>`,
+                                ).join('')}
+                              </div>
+                              ${renderOverrideBadge(ovPeriodicWindowStart)}
+                              ${renderOverrideBadge(ovPeriodicWindowEnd)}
+                            </div>
+                          </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      isGateway
+                        ? `<div class="banner banner-info" data-cfg-periodic-status-banner>
+                            <span>
+                              <strong>网关后台定时已就绪</strong>：每 ${escapeHtml(formatIntervalLabel(periodicMinutes))} 自动扫描闲置对话与外部会话${
+                                periodicWindowEnabled
+                                  ? `（仅在 ${escapeHtml(periodicWindowStart)}–${escapeHtml(periodicWindowEnd)} 运行${
+                                      periodicStatus && !dirty
+                                        ? periodicStatus.in_window_now
+                                          ? '，当前在时段内'
+                                          : '，当前不在时段内'
+                                        : ''
+                                    }）`
+                                  : '（全天候）'
+                              }。${
+                                periodicStatus?.last_periodic_trigger_at
+                                  ? ` 上次定时同步：${escapeHtml(
+                                      formatLocalTime(periodicStatus.last_periodic_trigger_at, true),
+                                    )}。`
+                                  : ''
+                              }
+                            </span>
+                          </div>`
+                        : `<div class="automation-helper" data-cfg-native-automation-box>
+                            <div class="form-hint">
+                              <strong>原生模式提示</strong>：原生模式不持有外部 API Key，后台插件无法独自调模型。推荐一键复制下方口令发给 Antigravity，用官方 <span class="mono">/automation</span> 建立定时整理；或在上方第一步切到「API 网关」实现插件内全自动静默同步。
+                            </div>
+                            <div class="automation-prompt-box" data-cfg-automation-prompt>${escapeHtml(
+                              nativeAutomationPrompt,
+                            )}</div>
+                            <div class="form-inline">
+                              <button type="button" class="btn btn-sm btn-primary" data-cfg-copy-automation>
+                                ${this.automationCopied ? '已复制口令！' : '复制 /automation 定时口令'}
+                              </button>
+                              <button type="button" class="btn btn-sm" data-cfg-jump="p1">切到网关模式</button>
+                            </div>
+                          </div>`
+                    }
+                  `
+                  : ''
+              }
             </div>
 
             ${
@@ -672,24 +944,24 @@ export class ConfigTabView {
                 ? `
                   <div class="form-row">
                     <label class="form-label">
-                      <span>执行模型（复用网关）</span>
-                      <span class="form-hint">网关模式下直接复用 Phase 1 与 Phase 2 网关模型，不启动子 Agent</span>
+                      <span>后台执行模型（复用网关）</span>
+                      <span class="form-hint">网关模式下直接使用第一步与第二步选定的网关模型，无需启动对话子代理</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
-                        <span class="tag tag-neutral">Phase 1</span>
+                        <span class="tag tag-neutral">第一步 · 粗提炼</span>
                         <span class="mono" data-cfg-auto-p1-model>${escapeHtml(curGwModel.trim() || '未选择')}</span>
                         <button type="button" class="btn btn-sm" data-cfg-jump="p1">调整</button>
                       </div>
                       <div class="form-inline">
-                        <span class="tag tag-neutral">Phase 2</span>
+                        <span class="tag tag-neutral">第二步 · 精汇总</span>
                         <span class="mono" data-cfg-auto-p2-model>${escapeHtml(effectiveP2GwModel || '未选择')}</span>
-                        <span class="muted" data-cfg-auto-p2-follow>${curP2GwModel.trim() ? '' : '（跟随 Phase 1）'}</span>
+                        <span class="muted" data-cfg-auto-p2-follow>${curP2GwModel.trim() ? '' : '（跟随第一步）'}</span>
                         <button type="button" class="btn btn-sm" data-cfg-jump="p2">调整</button>
                       </div>
                       ${
                         this.draft.phase1.fallback_to_native
-                          ? '<span class="form-hint">后台无头进程无法拉起子 Agent，网关不可用时本次触发将静默跳过。</span>'
+                          ? '<span class="form-hint">后台无头任务无法拉起子代理，网关不可用时本次定时/自动触发会静默跳过。</span>'
                           : ''
                       }
                     </div>
@@ -699,7 +971,7 @@ export class ConfigTabView {
                   <div class="form-row">
                     <label class="form-label" for="cfg-auto-model">
                       <span>后台自动整理模型</span>
-                      <span class="form-hint">供后台 Memory Consolidator 子 Agent 使用</span>
+                      <span class="form-hint">开新对话触发自动整理时，派出的后台轻量代理所用模型（默认 Low 档位）</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -726,11 +998,11 @@ export class ConfigTabView {
 
             <div class="form-row">
               <label class="form-label" for="cfg-min-sessions">
-                <span>触发积压会话条数</span>
+                <span>攒够多少条对话触发</span>
                 <span class="form-hint">${
                   isGateway
-                    ? '全部仓库未整理会话总数达到该数量时触发（&ge; 1）'
-                    : '当前仓库未整理会话达到该数量时触发（&ge; 1）'
+                    ? '开新对话检查时，全部仓库未整理对话累计达到此数量即自动整理（默认 5 条）'
+                    : '开新对话检查时，当前项目未整理对话累计达到此数量即自动整理（默认 5 条）'
                 }</span>
               </label>
               <div class="form-control">
@@ -744,7 +1016,7 @@ export class ConfigTabView {
                     data-cfg-min-sessions
                     value="${this.draft.auto_consolidate.min_sessions}"
                   />
-                  <span class="muted">条会话</span>
+                  <span class="muted">条对话</span>
                 </div>
                 ${renderOverrideBadge(ovMinSessions)}
               </div>
@@ -752,8 +1024,8 @@ export class ConfigTabView {
 
             <div class="form-row">
               <label class="form-label" for="cfg-max-hours">
-                <span>最大整理间隔</span>
-                <span class="form-hint">超过该时长且存在积压即触发；0 表示不按时间触发</span>
+                <span>最长隔多久触发一次</span>
+                <span class="form-hint">没攒够条数也没关系：只要有未整理对话且距上次整理超过此时长就会触发；填 0 表示关闭按时间触发</span>
               </label>
               <div class="form-control">
                 <div class="form-inline">
@@ -774,8 +1046,8 @@ export class ConfigTabView {
 
             <div class="form-row">
               <label class="form-label" for="cfg-cooldown">
-                <span>自动整理冷却时间</span>
-                <span class="form-hint">两次自动触发之间的最小间隔（1–10080 分钟）</span>
+                <span>防抖冷却期</span>
+                <span class="form-hint">两次自动整理之间的最短间隔（1–10080 分钟，默认 60 分钟），防止频繁重复触发</span>
               </label>
               <div class="form-control">
                 <div class="form-inline">
@@ -797,8 +1069,8 @@ export class ConfigTabView {
 
             <div class="form-row">
               <label class="form-label" for="cfg-min-idle">
-                <span>会话最小空闲时长</span>
-                <span class="form-hint">会话静默达到该时长后才允许提取（0–10080 分钟，0 表示不等待）</span>
+                <span>对话静默多久算“聊完了”</span>
+                <span class="form-hint">一段对话最后一次更新后安静超过该时长才会被整理，避免把正在进行的聊天截断（默认 10 分钟，0 = 立即）</span>
               </label>
               <div class="form-control">
                 <div class="form-inline">
@@ -820,8 +1092,8 @@ export class ConfigTabView {
 
             <div class="form-row">
               <label class="form-label" for="cfg-max-fail">
-                <span>单会话最大重试次数</span>
-                <span class="form-hint">Phase 1 连续失败达到此次数后停止自动重试（1–100 次）</span>
+                <span>异常对话最多重试几次</span>
+                <span class="form-hint">某条对话连续提炼失败达到此次数后自动跳过，不再死循环消耗额度（1–100 次，默认 3 次）</span>
               </label>
               <div class="form-control">
                 <div class="form-inline">
@@ -844,7 +1116,7 @@ export class ConfigTabView {
 
           <section class="config-section" id="cfg-card-p2">
             <div class="config-section-head">
-              <h3 class="config-section-title">Phase 2 手册合并</h3>
+              <h3 class="config-section-title">第二步 · 最终手册合并（Phase 2）</h3>
               <span class="tag ${isGateway ? 'tag-accent' : 'tag-neutral'}">${isGateway ? '网关直连（自动与手动）' : '原生模型'}</span>
             </div>
 
@@ -853,8 +1125,8 @@ export class ConfigTabView {
                 ? `
                   <div class="form-row">
                     <label class="form-label" for="cfg-p2-gw-model">
-                      <span>Phase 2 网关模型（可选）</span>
-                      <span class="form-hint">留空则跟随 Phase 1 网关模型（共享上方拉取的 /v1/models 列表）</span>
+                      <span>精汇总使用的网关模型（可选）</span>
+                      <span class="form-hint">留空则与第一步用同一个模型；也可单独选更强的模型专门写最终手册</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -868,7 +1140,7 @@ export class ConfigTabView {
                                 class="text-input mono input-med"
                                 data-cfg-p2-gw-model-input
                                 value="${escapeHtml(this.draft.phase2.gateway_model)}"
-                                placeholder="输入 Phase 2 精确模型 ID"
+                                placeholder="输入第二步精确模型 ID"
                               />`
                             : ''
                         }
@@ -879,12 +1151,12 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-p2-gw-proto">
-                      <span>Phase 2 接口协议</span>
-                      <span class="form-hint">留空则跟随 Phase 1 协议（当前：${escapeHtml(this.draft.phase1.gateway_protocol)}）</span>
+                      <span>第二步接口协议（可选）</span>
+                      <span class="form-hint">留空则沿用第一步协议（当前：${escapeHtml(this.draft.phase1.gateway_protocol)}）</span>
                     </label>
                     <div class="form-control">
                       <select id="cfg-p2-gw-proto" class="select-input input-wide" data-cfg-p2-gw-proto>
-                        <option value="" ${!curP2GwProto ? 'selected' : ''}>跟随 Phase 1 (${escapeHtml(this.draft.phase1.gateway_protocol)})</option>
+                        <option value="" ${!curP2GwProto ? 'selected' : ''}>跟随第一步 (${escapeHtml(this.draft.phase1.gateway_protocol)})</option>
                         <option value="openai_responses" ${curP2GwProto === 'openai_responses' ? 'selected' : ''}>OpenAI Responses (/v1/responses)</option>
                         <option value="anthropic_messages" ${curP2GwProto === 'anthropic_messages' ? 'selected' : ''}>Anthropic Messages (/v1/messages)</option>
                         <option value="openai_chat" ${curP2GwProto === 'openai_chat' ? 'selected' : ''}>OpenAI Chat Completions (/v1/chat/completions)</option>
@@ -895,14 +1167,14 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label">
-                      <span>Phase 2 关闭思考</span>
-                      <span class="form-hint">默认保持开启思考以保障手册归纳质量</span>
+                      <span>精汇总时关闭思考</span>
+                      <span class="form-hint">写最终双层手册需要去重和取舍，建议保持开启思考以保证手册质量</span>
                     </label>
                     <div class="form-control">
                       <label class="switch">
                         <input type="checkbox" data-cfg-p2-no-think ${this.draft.phase2.disable_thinking ? 'checked' : ''} />
                         <span class="switch-track"></span>
-                        <span>${this.draft.phase2.disable_thinking ? '已禁用思考' : '启用模型思考'}</span>
+                        <span>${this.draft.phase2.disable_thinking ? '已禁用思考' : '启用模型思考（推荐）'}</span>
                       </label>
                       ${renderOverrideBadge(ovP2NoThink)}
                     </div>
@@ -910,14 +1182,14 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-p2-effort">
-                      <span>Phase 2 推理强度</span>
-                      <span class="form-hint">传递给 /v1/responses 的 reasoning.effort 参数</span>
+                      <span>推理强度</span>
+                      <span class="form-hint">仅对 OpenAI Responses (/v1/responses) 协议生效，控制推理深度</span>
                     </label>
                     <div class="form-control">
                       <select id="cfg-p2-effort" class="select-input input-narrow" data-cfg-p2-effort>
-                        <option value="low" ${this.draft.phase2.reasoning_effort === 'low' ? 'selected' : ''}>low</option>
-                        <option value="medium" ${this.draft.phase2.reasoning_effort === 'medium' ? 'selected' : ''}>medium</option>
-                        <option value="high" ${this.draft.phase2.reasoning_effort === 'high' ? 'selected' : ''}>high</option>
+                        <option value="low" ${this.draft.phase2.reasoning_effort === 'low' ? 'selected' : ''}>low（快）</option>
+                        <option value="medium" ${this.draft.phase2.reasoning_effort === 'medium' ? 'selected' : ''}>medium（均衡）</option>
+                        <option value="high" ${this.draft.phase2.reasoning_effort === 'high' ? 'selected' : ''}>high（深入）</option>
                       </select>
                       ${renderOverrideBadge(ovP2Effort)}
                     </div>
@@ -925,8 +1197,8 @@ export class ConfigTabView {
 
                   <div class="form-row">
                     <label class="form-label" for="cfg-manual-model">
-                      <span>手动兜底原生模型</span>
-                      <span class="form-hint">仅在手动 /cortext-consolidate 且网关降级时生效</span>
+                      <span>网关异常时的兜底原生模型</span>
+                      <span class="form-hint">仅当你手动执行 /cortext-consolidate 且网关不可用时生效</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -952,8 +1224,8 @@ export class ConfigTabView {
                 : `
                   <div class="form-row">
                     <label class="form-label" for="cfg-manual-model">
-                      <span>手动整理 Phase 2 合并模型</span>
-                      <span class="form-hint">执行 /cortext-consolidate 的原生合并模型</span>
+                      <span>手动整理最终手册模型</span>
+                      <span class="form-hint">你在对话里输入 /cortext-consolidate 时，负责汇总改写「全局手册」和「项目手册」的模型（推荐 Medium 档位）</span>
                     </label>
                     <div class="form-control">
                       <div class="form-inline">
@@ -976,7 +1248,7 @@ export class ConfigTabView {
                     </div>
                   </div>
                   <div class="muted">
-                    在 Phase 1 中切换为「连接网关直调 API」后，可单独配置 Phase 2 网关模型、思考开关与推理强度。
+                    提示：如果在第一步切为「连接外部/本地 API 网关」，这里可单独为第二步指定更强的模型与推理强度。
                   </div>
                 `
             }
@@ -984,11 +1256,11 @@ export class ConfigTabView {
 
           <section class="config-section" id="cfg-card-external">
             <div class="config-section-head">
-              <h3 class="config-section-title">外部会话源（持续自动纳管）</h3>
+              <h3 class="config-section-title">外部工具会话（可选自动同步）</h3>
               <span class="tag ${extEnabledCount > 0 ? 'tag-jade' : 'tag-neutral'}">已启用 ${extEnabledCount} / 3</span>
             </div>
             <div class="muted" style="margin-bottom:10px;">
-              开启后，常规 <span class="mono">SessionStart</span> 积压统计与 <span class="mono">consolidate auto</span> 将自动增量纳管对应工具的新会话；即使保持关闭，仍可随时在「会话导入」页签或 <span class="mono">agy-cortext import</span> 手动按需导入。所有外部目录均为严格只读。
+              如果你平时还会用下面这些 AI 编程工具，打开对应开关后，它们的历史聊天也会一并自动同步进 Cortext（<strong>全程严格只读</strong>，绝不修改原软件目录）。关闭时依然可以随时去「会话导入」页手动挑选导入。
             </div>
 
             <div class="form-row">
@@ -1426,6 +1698,115 @@ export class ConfigTabView {
       this.render();
     });
 
+    this.container
+      .querySelector<HTMLInputElement>('[data-cfg-periodic-enabled]')
+      ?.addEventListener('change', (e) => {
+        const checked = (e.target as HTMLInputElement).checked;
+        if (checked) {
+          this.draft.auto_consolidate.periodic_interval_minutes =
+            this.lastNonZeroPeriodicMinutes > 0 ? this.lastNonZeroPeriodicMinutes : 60;
+        } else {
+          const cur = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+          if (cur > 0) this.lastNonZeroPeriodicMinutes = cur;
+          this.draft.auto_consolidate.periodic_interval_minutes = 0;
+        }
+        this.automationCopied = false;
+        this.validationError = null;
+        this.render();
+      });
+
+    this.container
+      .querySelector<HTMLInputElement>('[data-cfg-periodic-interval]')
+      ?.addEventListener('input', (e) => {
+        const raw = (e.target as HTMLInputElement).value;
+        const num = raw.trim() === '' ? -1 : Number(raw);
+        const val = Number.isFinite(num) ? Math.trunc(num) : -1;
+        this.draft.auto_consolidate.periodic_interval_minutes = val;
+        if (val > 0 && val <= 10080) {
+          this.lastNonZeroPeriodicMinutes = val;
+        }
+        this.automationCopied = false;
+        this.syncDirtyText();
+        this.syncPeriodicDerivedText();
+      });
+
+    this.container.querySelectorAll<HTMLButtonElement>('[data-cfg-periodic-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mins = Number(btn.dataset.cfgPeriodicPreset);
+        if (Number.isInteger(mins) && mins >= 1 && mins <= 10080) {
+          this.draft.auto_consolidate.periodic_interval_minutes = mins;
+          this.lastNonZeroPeriodicMinutes = mins;
+          this.automationCopied = false;
+          this.validationError = null;
+          this.render();
+        }
+      });
+    });
+
+    this.container
+      .querySelector<HTMLInputElement>('[data-cfg-periodic-window-enabled]')
+      ?.addEventListener('change', (e) => {
+        this.draft.auto_consolidate.periodic_window_enabled = (e.target as HTMLInputElement).checked;
+        this.automationCopied = false;
+        this.validationError = null;
+        this.render();
+      });
+
+    this.container
+      .querySelector<HTMLInputElement>('[data-cfg-periodic-window-start]')
+      ?.addEventListener('input', (e) => {
+        this.draft.auto_consolidate.periodic_window_start = (e.target as HTMLInputElement).value.trim();
+        this.automationCopied = false;
+        this.syncDirtyText();
+        this.syncPeriodicDerivedText();
+      });
+
+    this.container
+      .querySelector<HTMLInputElement>('[data-cfg-periodic-window-end]')
+      ?.addEventListener('input', (e) => {
+        this.draft.auto_consolidate.periodic_window_end = (e.target as HTMLInputElement).value.trim();
+        this.automationCopied = false;
+        this.syncDirtyText();
+        this.syncPeriodicDerivedText();
+      });
+
+    this.container
+      .querySelectorAll<HTMLButtonElement>('[data-cfg-window-preset-start]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const start = btn.dataset.cfgWindowPresetStart ?? '09:00';
+          const end = btn.dataset.cfgWindowPresetEnd ?? '23:00';
+          this.draft.auto_consolidate.periodic_window_enabled = true;
+          this.draft.auto_consolidate.periodic_window_start = start;
+          this.draft.auto_consolidate.periodic_window_end = end;
+          this.automationCopied = false;
+          this.validationError = null;
+          this.render();
+        });
+      });
+
+    this.container.querySelector('[data-cfg-copy-automation]')?.addEventListener('click', () => {
+      const prompt = buildNativeAutomationPrompt(
+        (this.draft.auto_consolidate.periodic_interval_minutes ?? 0) > 0
+          ? (this.draft.auto_consolidate.periodic_interval_minutes ?? 60)
+          : this.lastNonZeroPeriodicMinutes,
+        Boolean(this.draft.auto_consolidate.periodic_window_enabled),
+        this.draft.auto_consolidate.periodic_window_start ?? '09:00',
+        this.draft.auto_consolidate.periodic_window_end ?? '23:00',
+      );
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(prompt).then(
+          () => {
+            this.automationCopied = true;
+            this.render();
+          },
+          () => {
+            this.automationCopied = false;
+          },
+        );
+      }
+    });
+
     this.container.querySelector<HTMLSelectElement>('[data-cfg-auto-select]')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value;
       if (val === CUSTOM_SENTINEL) {
@@ -1704,7 +2085,27 @@ export class ConfigTabView {
       }
       const maxFailCount = this.draft.auto_consolidate.max_fail_count ?? 3;
       if (!Number.isInteger(maxFailCount) || maxFailCount < 1 || maxFailCount > 100) {
-        this.validationError = '单会话最大重试次数必须为 1 到 100 之间的整数。';
+        this.validationError = '异常对话最多重试次数必须为 1 到 100 之间的整数。';
+        this.render();
+        return;
+      }
+      const periodicMinutes = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+      if (!Number.isInteger(periodicMinutes) || periodicMinutes < 0 || periodicMinutes > 10080) {
+        this.validationError = '定时同步间隔必须为 0 到 10080 之间的整数（0 表示关闭）。';
+        this.render();
+        return;
+      }
+      const periodicWindowEnabled = Boolean(this.draft.auto_consolidate.periodic_window_enabled);
+      const periodicWindowStart = (this.draft.auto_consolidate.periodic_window_start ?? '09:00').trim();
+      const periodicWindowEnd = (this.draft.auto_consolidate.periodic_window_end ?? '23:00').trim();
+      if (!HHMM_RE.test(periodicWindowStart) || !HHMM_RE.test(periodicWindowEnd)) {
+        this.validationError = '定时同步时间段必须是有效的 24 小时格式（HH:MM，如 09:00 至 23:00）。';
+        this.render();
+        return;
+      }
+      if (periodicWindowEnabled && periodicWindowStart === periodicWindowEnd) {
+        this.validationError =
+          '定时同步的开始时间与结束时间不能相同；如需全天候同步请关闭「限定运行时间段」。';
         this.render();
         return;
       }
@@ -1723,6 +2124,10 @@ export class ConfigTabView {
           cooldown_minutes: this.draft.auto_consolidate.cooldown_minutes,
           min_idle_minutes: minIdleMinutes,
           max_fail_count: maxFailCount,
+          periodic_interval_minutes: periodicMinutes,
+          periodic_window_enabled: periodicWindowEnabled,
+          periodic_window_start: periodicWindowStart,
+          periodic_window_end: periodicWindowEnd,
         },
         manual_consolidate: {
           model: manualModel,
@@ -1770,6 +2175,19 @@ export class ConfigTabView {
     const p2Id = this.draft.phase2.gateway_model.trim();
     if (p1El) p1El.textContent = p1Id || '未选择';
     if (p2El) p2El.textContent = p2Id || p1Id || '未选择';
-    if (p2FollowEl) p2FollowEl.textContent = p2Id ? '' : '（跟随 Phase 1）';
+    if (p2FollowEl) p2FollowEl.textContent = p2Id ? '' : '（跟随第一步）';
+  }
+
+  private syncPeriodicDerivedText(): void {
+    const promptEl = this.container?.querySelector<HTMLElement>('[data-cfg-automation-prompt]');
+    if (promptEl) {
+      const mins = this.draft.auto_consolidate.periodic_interval_minutes ?? 0;
+      promptEl.textContent = buildNativeAutomationPrompt(
+        mins > 0 ? mins : this.lastNonZeroPeriodicMinutes,
+        Boolean(this.draft.auto_consolidate.periodic_window_enabled),
+        this.draft.auto_consolidate.periodic_window_start ?? '09:00',
+        this.draft.auto_consolidate.periodic_window_end ?? '23:00',
+      );
+    }
   }
 }

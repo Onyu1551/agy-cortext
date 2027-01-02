@@ -414,6 +414,21 @@ export interface AutoConsolidateConfig {
   cooldown_minutes: number;
   min_idle_minutes?: number;
   max_fail_count?: number;
+  periodic_interval_minutes?: number;
+  periodic_window_enabled?: boolean;
+  periodic_window_start?: string;
+  periodic_window_end?: string;
+}
+
+export interface PeriodicSyncStatus {
+  enabled: boolean;
+  interval_minutes: number;
+  window_enabled: boolean;
+  window_start: string;
+  window_end: string;
+  in_window_now: boolean;
+  mode: 'gateway_auto' | 'native_automation_hint' | 'disabled';
+  last_periodic_trigger_at: string | null;
 }
 
 export type ExternalSourceKind = 'claude_code' | 'dsh' | 'codex';
@@ -566,6 +581,7 @@ export interface ConfigResponse {
   config_path: string;
   model_presets: string[];
   runtime?: RuntimeStatus;
+  periodic_sync?: PeriodicSyncStatus | null;
   saved?: boolean;
 }
 
@@ -596,6 +612,10 @@ export const DEFAULT_CONFIG: ConfigData = {
     cooldown_minutes: 60,
     min_idle_minutes: 10,
     max_fail_count: 3,
+    periodic_interval_minutes: 0,
+    periodic_window_enabled: false,
+    periodic_window_start: '09:00',
+    periodic_window_end: '23:00',
   },
   manual_consolidate: {
     model: 'Gemini Helium (Medium)',

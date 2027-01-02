@@ -945,7 +945,7 @@ pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
     })
 }
 
-pub(super) fn resolve_trigger_cwd(ctx: &Ctx, requested_cwd: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_trigger_cwd(ctx: &Ctx, requested_cwd: Option<&Path>) -> PathBuf {
     if let Some(raw) = requested_cwd {
         let expanded = raw
             .to_str()

@@ -38,6 +38,14 @@ pub const ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: &str = "AGY_CORTEXT_AUTO_CONSOL
 pub const ENV_MIN_IDLE_MINUTES: &str = "AGY_CORTEXT_MIN_IDLE_MINUTES";
 /// Env var overriding the maximum Phase 1 failure retries before skipping a session (default `3`).
 pub const ENV_MAX_FAIL_COUNT: &str = "AGY_CORTEXT_MAX_FAIL_COUNT";
+/// Env var overriding periodic in-process sync interval in minutes (`0` disables; `1..=10080`).
+pub const ENV_PERIODIC_INTERVAL_MINUTES: &str = "AGY_CORTEXT_PERIODIC_INTERVAL_MINUTES";
+/// Env var enabling/disabling the local time window for periodic sync (`1`/`true`/`on` enables).
+pub const ENV_PERIODIC_WINDOW_ENABLED: &str = "AGY_CORTEXT_PERIODIC_WINDOW_ENABLED";
+/// Env var overriding the local start time (`HH:MM`, 24-hour) of the periodic sync window.
+pub const ENV_PERIODIC_WINDOW_START: &str = "AGY_CORTEXT_PERIODIC_WINDOW_START";
+/// Env var overriding the local end time (`HH:MM`, 24-hour) of the periodic sync window.
+pub const ENV_PERIODIC_WINDOW_END: &str = "AGY_CORTEXT_PERIODIC_WINDOW_END";
 /// Env var overriding the automatic background consolidation model name.
 pub const ENV_AUTO_MODEL: &str = "AGY_CORTEXT_AUTO_MODEL";
 /// Env var overriding the manual `/cortext-consolidate` Phase 2 model name.
@@ -115,6 +123,11 @@ pub const MAX_MIN_IDLE_MINUTES: u64 = 10_080;
 pub const DEFAULT_MAX_FAIL_COUNT: i64 = 3;
 pub const MIN_MAX_FAIL_COUNT: i64 = 1;
 pub const MAX_MAX_FAIL_COUNT: i64 = 100;
+pub const DEFAULT_PERIODIC_INTERVAL_MINUTES: u64 = 0;
+pub const MAX_PERIODIC_INTERVAL_MINUTES: u64 = 10_080;
+pub const DEFAULT_PERIODIC_WINDOW_ENABLED: bool = false;
+pub const DEFAULT_PERIODIC_WINDOW_START: &str = "09:00";
+pub const DEFAULT_PERIODIC_WINDOW_END: &str = "23:00";
 pub const DEFAULT_AUTO_UPDATE_ENABLED: bool = true;
 pub const DEFAULT_UPDATE_CHANNEL: &str = "stable";
 pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
@@ -176,6 +189,18 @@ fn default_min_idle_minutes() -> u64 {
 fn default_max_fail_count() -> i64 {
     DEFAULT_MAX_FAIL_COUNT
 }
+fn default_periodic_interval_minutes() -> u64 {
+    DEFAULT_PERIODIC_INTERVAL_MINUTES
+}
+fn default_periodic_window_enabled() -> bool {
+    DEFAULT_PERIODIC_WINDOW_ENABLED
+}
+fn default_periodic_window_start() -> String {
+    DEFAULT_PERIODIC_WINDOW_START.to_string()
+}
+fn default_periodic_window_end() -> String {
+    DEFAULT_PERIODIC_WINDOW_END.to_string()
+}
 fn default_update_enabled() -> bool {
     DEFAULT_AUTO_UPDATE_ENABLED
 }
@@ -227,6 +252,49 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// Parse a 24-hour local wall-clock time (`HH:MM` or `H:MM`, `00:00..=23:59`).
+pub fn parse_hhmm(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: u32 = h_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+/// Normalize a valid 24-hour time string into canonical zero-padded `HH:MM`.
+pub fn normalize_hhmm(raw: &str) -> Option<String> {
+    let (h, m) = parse_hhmm(raw)?;
+    Some(format!("{h:02}:{m:02}"))
+}
+
+/// Returns `true` when local wall-clock `(hour, minute)` falls inside `[start, end)`.
+/// Supports both same-day windows (`09:00`..`23:00`) and overnight wrap-around windows
+/// (`22:00`..`06:00`). Malformed or equal boundaries fail open (`true`).
+pub fn is_minute_in_time_window(hour: u32, minute: u32, start: &str, end: &str) -> bool {
+    let (Some((sh, sm)), Some((eh, em))) = (parse_hhmm(start), parse_hhmm(end)) else {
+        return true;
+    };
+    let start_min = sh * 60 + sm;
+    let end_min = eh * 60 + em;
+    if start_min == end_min {
+        return true;
+    }
+    let cur_min = hour * 60 + minute;
+    if start_min < end_min {
+        cur_min >= start_min && cur_min < end_min
+    } else {
+        cur_min >= start_min || cur_min < end_min
     }
 }
 
@@ -483,6 +551,14 @@ pub struct AutoConsolidateData {
     pub min_idle_minutes: u64,
     #[serde(default = "default_max_fail_count")]
     pub max_fail_count: i64,
+    #[serde(default = "default_periodic_interval_minutes")]
+    pub periodic_interval_minutes: u64,
+    #[serde(default = "default_periodic_window_enabled")]
+    pub periodic_window_enabled: bool,
+    #[serde(default = "default_periodic_window_start")]
+    pub periodic_window_start: String,
+    #[serde(default = "default_periodic_window_end")]
+    pub periodic_window_end: String,
 }
 
 impl Default for AutoConsolidateData {
@@ -495,6 +571,10 @@ impl Default for AutoConsolidateData {
             cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
             min_idle_minutes: DEFAULT_MIN_IDLE_MINUTES,
             max_fail_count: DEFAULT_MAX_FAIL_COUNT,
+            periodic_interval_minutes: DEFAULT_PERIODIC_INTERVAL_MINUTES,
+            periodic_window_enabled: DEFAULT_PERIODIC_WINDOW_ENABLED,
+            periodic_window_start: DEFAULT_PERIODIC_WINDOW_START.to_string(),
+            periodic_window_end: DEFAULT_PERIODIC_WINDOW_END.to_string(),
         }
     }
 }
@@ -663,6 +743,10 @@ pub struct AutoConsolidateConfig {
     pub cooldown_minutes: u64,
     pub min_idle_minutes: u64,
     pub max_fail_count: i64,
+    pub periodic_interval_minutes: u64,
+    pub periodic_window_enabled: bool,
+    pub periodic_window_start: String,
+    pub periodic_window_end: String,
 }
 
 impl Default for AutoConsolidateConfig {
@@ -675,6 +759,10 @@ impl Default for AutoConsolidateConfig {
             cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
             min_idle_minutes: DEFAULT_MIN_IDLE_MINUTES,
             max_fail_count: DEFAULT_MAX_FAIL_COUNT,
+            periodic_interval_minutes: DEFAULT_PERIODIC_INTERVAL_MINUTES,
+            periodic_window_enabled: DEFAULT_PERIODIC_WINDOW_ENABLED,
+            periodic_window_start: DEFAULT_PERIODIC_WINDOW_START.to_string(),
+            periodic_window_end: DEFAULT_PERIODIC_WINDOW_END.to_string(),
         }
     }
 }
@@ -717,6 +805,27 @@ impl AutoConsolidateConfig {
         {
             cfg.max_fail_count = val;
         }
+        if let Some(raw) = non_empty_env(ENV_PERIODIC_INTERVAL_MINUTES)
+            && let Ok(val) = raw.trim().parse::<u64>()
+            && val <= MAX_PERIODIC_INTERVAL_MINUTES
+        {
+            cfg.periodic_interval_minutes = val;
+        }
+        if let Some(raw) = non_empty_env(ENV_PERIODIC_WINDOW_ENABLED)
+            && let Some(val) = parse_bool_flag(&raw)
+        {
+            cfg.periodic_window_enabled = val;
+        }
+        if let Some(raw) = non_empty_env(ENV_PERIODIC_WINDOW_START)
+            && let Some(norm) = normalize_hhmm(&raw)
+        {
+            cfg.periodic_window_start = norm;
+        }
+        if let Some(raw) = non_empty_env(ENV_PERIODIC_WINDOW_END)
+            && let Some(norm) = normalize_hhmm(&raw)
+        {
+            cfg.periodic_window_end = norm;
+        }
         cfg
     }
 }
@@ -752,6 +861,16 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
         } else {
             data.auto_consolidate.max_fail_count.min(MAX_MAX_FAIL_COUNT)
         };
+    data.auto_consolidate.periodic_interval_minutes = data
+        .auto_consolidate
+        .periodic_interval_minutes
+        .min(MAX_PERIODIC_INTERVAL_MINUTES);
+    data.auto_consolidate.periodic_window_start =
+        normalize_hhmm(&data.auto_consolidate.periodic_window_start)
+            .unwrap_or_else(|| DEFAULT_PERIODIC_WINDOW_START.to_string());
+    data.auto_consolidate.periodic_window_end =
+        normalize_hhmm(&data.auto_consolidate.periodic_window_end)
+            .unwrap_or_else(|| DEFAULT_PERIODIC_WINDOW_END.to_string());
     let manual_model = data.manual_consolidate.model.trim().to_string();
     if manual_model.is_empty() || manual_model.chars().any(char::is_control) {
         data.manual_consolidate.model = DEFAULT_MANUAL_MODEL.to_string();
@@ -871,6 +990,26 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             "auto_consolidate.max_fail_count must be between {MIN_MAX_FAIL_COUNT} and {MAX_MAX_FAIL_COUNT}"
         );
     }
+    if data.auto_consolidate.periodic_interval_minutes > MAX_PERIODIC_INTERVAL_MINUTES {
+        bail!(
+            "auto_consolidate.periodic_interval_minutes must be <= {MAX_PERIODIC_INTERVAL_MINUTES}"
+        );
+    }
+    let Some(periodic_window_start) = normalize_hhmm(&data.auto_consolidate.periodic_window_start)
+    else {
+        bail!("auto_consolidate.periodic_window_start must be a valid 24-hour HH:MM time");
+    };
+    let Some(periodic_window_end) = normalize_hhmm(&data.auto_consolidate.periodic_window_end)
+    else {
+        bail!("auto_consolidate.periodic_window_end must be a valid 24-hour HH:MM time");
+    };
+    if data.auto_consolidate.periodic_window_enabled
+        && periodic_window_start == periodic_window_end
+    {
+        bail!(
+            "auto_consolidate.periodic_window_start and periodic_window_end must differ when periodic_window_enabled is true"
+        );
+    }
     let Some(backend) = normalize_phase1_backend(&data.phase1.backend) else {
         bail!("phase1.backend must be `native` or `gateway`");
     };
@@ -944,6 +1083,10 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             cooldown_minutes: data.auto_consolidate.cooldown_minutes,
             min_idle_minutes: data.auto_consolidate.min_idle_minutes,
             max_fail_count: data.auto_consolidate.max_fail_count,
+            periodic_interval_minutes: data.auto_consolidate.periodic_interval_minutes,
+            periodic_window_enabled: data.auto_consolidate.periodic_window_enabled,
+            periodic_window_start,
+            periodic_window_end,
         },
         manual_consolidate: ManualConsolidateData {
             model: manual_model.to_string(),
@@ -1096,6 +1239,55 @@ where
             EnvOverride {
                 env_var: ENV_MAX_FAIL_COUNT.to_string(),
                 value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PERIODIC_INTERVAL_MINUTES)
+        && let Ok(val) = raw.trim().parse::<u64>()
+        && val <= MAX_PERIODIC_INTERVAL_MINUTES
+    {
+        effective.auto_consolidate.periodic_interval_minutes = val;
+        env_overrides.insert(
+            "auto_consolidate.periodic_interval_minutes".to_string(),
+            EnvOverride {
+                env_var: ENV_PERIODIC_INTERVAL_MINUTES.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PERIODIC_WINDOW_ENABLED)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.auto_consolidate.periodic_window_enabled = val;
+        env_overrides.insert(
+            "auto_consolidate.periodic_window_enabled".to_string(),
+            EnvOverride {
+                env_var: ENV_PERIODIC_WINDOW_ENABLED.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PERIODIC_WINDOW_START)
+        && let Some(norm) = normalize_hhmm(&raw)
+    {
+        effective.auto_consolidate.periodic_window_start = norm.clone();
+        env_overrides.insert(
+            "auto_consolidate.periodic_window_start".to_string(),
+            EnvOverride {
+                env_var: ENV_PERIODIC_WINDOW_START.to_string(),
+                value: norm,
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PERIODIC_WINDOW_END)
+        && let Some(norm) = normalize_hhmm(&raw)
+    {
+        effective.auto_consolidate.periodic_window_end = norm.clone();
+        env_overrides.insert(
+            "auto_consolidate.periodic_window_end".to_string(),
+            EnvOverride {
+                env_var: ENV_PERIODIC_WINDOW_END.to_string(),
+                value: norm,
             },
         );
     }
@@ -1515,6 +1707,10 @@ impl Ctx {
             cooldown_minutes: state.cooldown_minutes,
             min_idle_minutes: state.effective.auto_consolidate.min_idle_minutes,
             max_fail_count: state.effective.auto_consolidate.max_fail_count,
+            periodic_interval_minutes: state.effective.auto_consolidate.periodic_interval_minutes,
+            periodic_window_enabled: state.effective.auto_consolidate.periodic_window_enabled,
+            periodic_window_start: state.effective.auto_consolidate.periodic_window_start.clone(),
+            periodic_window_end: state.effective.auto_consolidate.periodic_window_end.clone(),
         };
         self.manual_model = state.effective.manual_consolidate.model.clone();
         self.phase1 = state.effective.phase1.clone();
@@ -1790,6 +1986,7 @@ mod tests {
                 cooldown_minutes: 90,
                 min_idle_minutes: 15,
                 max_fail_count: 5,
+                ..AutoConsolidateData::default()
             },
             manual_consolidate: ManualConsolidateData {
                 model: "Gemini Neon (High)".into(),
@@ -2372,5 +2569,77 @@ mod tests {
         });
         assert_eq!(default_ctx.memory_root, home.join(".agy-cortext"));
         assert_eq!(default_ctx.engram_data_dir, home.join(".engram"));
+    }
+
+    #[test]
+    fn periodic_sync_time_window_validation_persistence_and_env_overrides() {
+        // 1) Time parsing & normalization.
+        assert_eq!(normalize_hhmm("9:05").as_deref(), Some("09:05"));
+        assert_eq!(normalize_hhmm("23:59").as_deref(), Some("23:59"));
+        assert_eq!(normalize_hhmm("00:00").as_deref(), Some("00:00"));
+        for bad in ["", "24:00", "25:10", "12:60", "12:5", "12:00:00", "-1:00", "ab:cd"] {
+            assert!(normalize_hhmm(bad).is_none(), "expected invalid HH:MM: {bad:?}");
+        }
+
+        // 2) Same-day window [09:00, 23:00).
+        assert!(!is_minute_in_time_window(8, 59, "09:00", "23:00"));
+        assert!(is_minute_in_time_window(9, 0, "09:00", "23:00"));
+        assert!(is_minute_in_time_window(22, 59, "09:00", "23:00"));
+        assert!(!is_minute_in_time_window(23, 0, "09:00", "23:00"));
+
+        // 3) Cross-midnight overnight window [22:00, 06:00).
+        assert!(!is_minute_in_time_window(21, 59, "22:00", "06:00"));
+        assert!(is_minute_in_time_window(22, 0, "22:00", "06:00"));
+        assert!(is_minute_in_time_window(0, 0, "22:00", "06:00"));
+        assert!(is_minute_in_time_window(5, 59, "22:00", "06:00"));
+        assert!(!is_minute_in_time_window(6, 0, "22:00", "06:00"));
+        assert!(!is_minute_in_time_window(14, 30, "22:00", "06:00"));
+
+        // 4) Validation rejects out-of-range interval, malformed HH:MM, and equal start==end when enabled.
+        let mut cfg = ConfigData::default();
+        cfg.auto_consolidate.periodic_interval_minutes = MAX_PERIODIC_INTERVAL_MINUTES + 1;
+        assert!(validate_config_data(&cfg).is_err());
+
+        cfg.auto_consolidate.periodic_interval_minutes = 45;
+        cfg.auto_consolidate.periodic_window_enabled = true;
+        cfg.auto_consolidate.periodic_window_start = "25:00".into();
+        assert!(validate_config_data(&cfg).is_err());
+
+        cfg.auto_consolidate.periodic_window_start = "09:00".into();
+        cfg.auto_consolidate.periodic_window_end = "09:00".into();
+        assert!(validate_config_data(&cfg).is_err());
+
+        // Overnight window is valid and normalizes single-digit hour.
+        cfg.auto_consolidate.periodic_window_start = "22:00".into();
+        cfg.auto_consolidate.periodic_window_end = "6:30".into();
+        let valid = validate_config_data(&cfg).unwrap();
+        assert_eq!(valid.auto_consolidate.periodic_window_end, "06:30");
+
+        // 5) Persistence round-trip & env overrides.
+        let tmp = TempDir::new().unwrap();
+        let mem_root = tmp.path().join(".agy-cortext");
+        let cfg_path = mem_root.join(CONFIG_FILENAME);
+        save_config_data(&mem_root, &valid).unwrap();
+        let loaded = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(loaded.config.auto_consolidate.periodic_interval_minutes, 45);
+        assert!(loaded.config.auto_consolidate.periodic_window_enabled);
+        assert_eq!(loaded.config.auto_consolidate.periodic_window_start, "22:00");
+        assert_eq!(loaded.config.auto_consolidate.periodic_window_end, "06:30");
+
+        let overridden = load_config_state_with_env(&cfg_path, |k| match k {
+            ENV_PERIODIC_INTERVAL_MINUTES => Some("120".into()),
+            ENV_PERIODIC_WINDOW_ENABLED => Some("false".into()),
+            ENV_PERIODIC_WINDOW_START => Some("8:15".into()),
+            ENV_PERIODIC_WINDOW_END => Some("20:45".into()),
+            _ => None,
+        });
+        assert_eq!(overridden.effective.auto_consolidate.periodic_interval_minutes, 120);
+        assert!(!overridden.effective.auto_consolidate.periodic_window_enabled);
+        assert_eq!(overridden.effective.auto_consolidate.periodic_window_start, "08:15");
+        assert_eq!(overridden.effective.auto_consolidate.periodic_window_end, "20:45");
+        assert!(overridden.env_overrides.contains_key("auto_consolidate.periodic_interval_minutes"));
+        assert!(overridden.env_overrides.contains_key("auto_consolidate.periodic_window_enabled"));
+        assert!(overridden.env_overrides.contains_key("auto_consolidate.periodic_window_start"));
+        assert!(overridden.env_overrides.contains_key("auto_consolidate.periodic_window_end"));
     }
 }

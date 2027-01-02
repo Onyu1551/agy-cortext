@@ -332,7 +332,7 @@ fn has_pending_extension_files(root: &Path) -> bool {
     false
 }
 
-fn check_workspace_dirty_or_orphan(
+pub(crate) fn check_workspace_dirty_or_orphan(
     ctx: &Ctx,
     eval_scope: Option<&str>,
     db: Option<&StateDb>,
@@ -415,7 +415,7 @@ fn derived_engram_aliases(repo_id: &str) -> Vec<String> {
     aliases
 }
 
-fn check_pending_engram(
+pub(crate) fn check_pending_engram(
     ctx: &Ctx,
     eval_scope: Option<&str>,
     current_repo: Option<(&str, &[String])>,
@@ -793,11 +793,9 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     Ok(json!({ "injectSteps": [ { "systemMessage": { "systemMessage": msg } } ] }))
 }
 
-#[cfg(not(test))]
 const AUTO_CONSOLIDATE_LOG_MAX_BYTES: u64 = 256 * 1024;
 
-#[cfg(not(test))]
-fn open_auto_consolidate_stderr(memory_root: &Path) -> std::process::Stdio {
+pub(crate) fn open_auto_consolidate_stderr(memory_root: &Path) -> std::process::Stdio {
     let log_path = memory_root.join("auto-consolidate.log");
     let _ = std::fs::create_dir_all(memory_root);
     let truncate = std::fs::metadata(&log_path)

@@ -46,6 +46,7 @@ pub use overview::{
     get_dashboard_init, get_memory_detail, get_ops_status, get_overview, list_memories,
     mutate_memory, release_lease, trigger_consolidate, trigger_consolidate_with_cwd,
 };
+pub(crate) use overview::resolve_trigger_cwd;
 pub use settings::{apply_update, check_update, fetch_gateway_models, get_config, save_config};
 
 const ENGRAM_READ_TIMEOUT_MS: u64 = 500;
@@ -1174,6 +1175,14 @@ pub(super) fn fresh_ctx_and_config(ctx: &Ctx) -> (Ctx, ConfigState) {
         let mut synthetic = cfg_state;
         synthetic.effective.auto_consolidate.enabled = ctx.auto_consolidate.enabled;
         synthetic.effective.auto_consolidate.model = ctx.auto_consolidate.model.clone();
+        synthetic.effective.auto_consolidate.periodic_interval_minutes =
+            ctx.auto_consolidate.periodic_interval_minutes;
+        synthetic.effective.auto_consolidate.periodic_window_enabled =
+            ctx.auto_consolidate.periodic_window_enabled;
+        synthetic.effective.auto_consolidate.periodic_window_start =
+            ctx.auto_consolidate.periodic_window_start.clone();
+        synthetic.effective.auto_consolidate.periodic_window_end =
+            ctx.auto_consolidate.periodic_window_end.clone();
         synthetic.effective.manual_consolidate.model = ctx.manual_model.clone();
         synthetic.effective.phase1 = ctx.phase1.clone();
         synthetic.effective.phase2 = ctx.phase2.clone();
@@ -1192,6 +1201,14 @@ pub(super) fn fresh_ctx_and_config(ctx: &Ctx) -> (Ctx, ConfigState) {
     fresh.auto_consolidate.cooldown_minutes = cfg_state.effective.auto_consolidate.cooldown_minutes;
     fresh.auto_consolidate.min_idle_minutes = cfg_state.effective.auto_consolidate.min_idle_minutes;
     fresh.auto_consolidate.max_fail_count = cfg_state.effective.auto_consolidate.max_fail_count;
+    fresh.auto_consolidate.periodic_interval_minutes =
+        cfg_state.effective.auto_consolidate.periodic_interval_minutes;
+    fresh.auto_consolidate.periodic_window_enabled =
+        cfg_state.effective.auto_consolidate.periodic_window_enabled;
+    fresh.auto_consolidate.periodic_window_start =
+        cfg_state.effective.auto_consolidate.periodic_window_start.clone();
+    fresh.auto_consolidate.periodic_window_end =
+        cfg_state.effective.auto_consolidate.periodic_window_end.clone();
     (fresh, cfg_state)
 }
 

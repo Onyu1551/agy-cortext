@@ -69,6 +69,17 @@ After restarting Antigravity, open **Cortext 记忆** from the left sidebar (or 
 - **Gateway mode**: Open **Cortext 记忆 → 设置 (Settings)** → switch to Gateway mode → enter URL & optional API key env var name → **Save Config first** → click Probe / Fetch Models to pick an exact model ID → Save again.
   > Saving before probing is an intentional SSRF protection so unsaved endpoints or arbitrary environment variables are never probed.
 
+### Optional: Periodic Sync & Allowed Time Window
+
+In **Cortext 记忆 → Settings → Auto & Periodic Sync**, you can enable **Periodic Sync** (e.g., every 15 / 30 / 60 minutes, or a custom interval) so finished conversations and enabled external sessions (Claude Code / DSH / Codex) are swept into Cortext automatically without waiting for a new chat:
+
+- **Optional time window**: Toggle **Restrict to time window** to limit periodic sync to a local 24-hour window — both daytime (e.g. `09:00`–`23:00`) and overnight wrap-around windows (e.g. `22:00`–`06:00`) are supported.
+- **Gateway mode**: Runs silently inside the existing `agy-cortext mcp-ui` server while Antigravity is open (zero extra daemon, zero LLM calls when nothing is pending, multi-window deduplicated via SQLite).
+- **Native mode**: Displays a ready-to-copy Antigravity `/automation` prompt tailored to your chosen interval and window so native users can also schedule unattended runs.
+- **Need offline overnight runs (Gateway mode only, when Antigravity is closed)?** Register a standard OS task calling `agy-cortext consolidate auto`:
+  - Windows (PowerShell): `schtasks /create /tn "AgyCortextSync" /sc hourly /tr "\"%LOCALAPPDATA%\agy-cortext\bin\agy-cortext.exe\" consolidate auto"`
+  - macOS / Linux (`crontab -e`): `0 * * * * ~/.local/bin/agy-cortext consolidate auto >/dev/null 2>&1`
+
 ### Step 2: Run Your First Consolidation
 
 If you already have recent Antigravity conversations from the past 7 days, run an initial consolidation right away:
@@ -87,7 +98,7 @@ From the very next new chat onward, your Global and Project handbooks will be in
 | **Overview (总览)** | Search/filter real-time Engram memories, **Pin** critical items so they never expire, delete or restore from trash, check backlog count, and trigger consolidation |
 | **Handbooks (双层手册)** | Read-only viewer for Global & Project `memory_summary.md`, expandable per-session `rollout_summaries/`, Git baseline status, and permanent **Ad-hoc Notes** |
 | **External Import (会话导入)** | Strictly read-only importer for existing **Claude Code**, **DSH**, and **Codex** sessions — zero-cost scan, conversation preview, and selective import |
-| **Settings (设置)** | Switch Native vs Gateway mode, tune auto-consolidation thresholds, enable/disable ongoing external source tracking, and check/apply updates for `agy-cortext` & `engram` |
+| **Settings (设置)** | Plain-language two-step guide, switch Native vs Gateway mode, configure Periodic Sync interval & local time window (with one-click `/automation` prompt for Native mode), tune thresholds, enable/disable ongoing external sources, and check/apply updates |
 
 ---
 
