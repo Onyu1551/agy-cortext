@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 524" width="920" height="524" role="img" aria-labelledby="ri-title ri-desc">
+  <title id="ri-title">1,000-Record Multi-Project Recall, Isolation &amp; Hot-Path Speed</title>
+  <desc id="ri-desc">Recall, isolation, and hot-path latency benchmark comparison.</desc>
+  <defs>
+    <linearGradient id="ri-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#131C31"/>
+    </linearGradient>
+    <linearGradient id="ri-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="ri-cortext" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+    <linearGradient id="ri-cortext-h" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="ri-glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.09"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="ri-clip">
+      <rect x="0" y="0" width="920" height="524" rx="16"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#ri-clip)" font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, &apos;PingFang SC&apos;, &apos;Microsoft YaHei&apos;, sans-serif">
+    <rect x="0" y="0" width="920" height="524" fill="url(#ri-bg)"/>
+    <rect x="0" y="0" width="920" height="524" fill="url(#ri-glow)"/>
+    <rect x="0" y="0" width="920" height="4" fill="url(#ri-accent)"/>
+    <text x="32" y="27" font-size="10" font-weight="700" letter-spacing="1.2" fill="#38BDF8">AGY-CORTEXT BENCHMARK · RECALL &amp; ISOLATION</text>
+    <text x="32" y="50" font-size="17" font-weight="700" fill="#F8FAFC">1,000-Record Multi-Project Recall, Isolation &amp; Hot-Path Speed</text>
+    <text x="32" y="69" font-size="11" fill="#94A3B8">Deterministic bilingual timeline (46 queries) · agy-cortext vs Codex v2, Raw Trigram &amp; agy-memory v0.2.0</text>
+    <rect x="734" y="23" width="154" height="30" rx="15" fill="#052E16" stroke="#22C55E" stroke-width="1"/>
+    <text x="811" y="42" text-anchor="middle" font-size="11.5" font-weight="700" fill="#4ADE80">0.0% Leakage</text>
+    <rect x="32" y="84" width="10" height="10" rx="2.5" fill="#64748B"/>
+    <text x="48" y="93" font-size="10.5" fill="#E2E8F0">No Memory</text>
+    <rect x="125" y="84" width="10" height="10" rx="2.5" fill="#F59E0B"/>
+    <text x="141" y="93" font-size="10.5" fill="#E2E8F0">Codex v2 (flat 30d/64)</text>
+    <rect x="298" y="84" width="10" height="10" rx="2.5" fill="#A78BFA"/>
+    <text x="314" y="93" font-size="10.5" fill="#E2E8F0">Engram Raw Trigram (no LIKE)</text>
+    <rect x="507" y="84" width="10" height="10" rx="2.5" fill="#22C55E"/>
+    <text x="523" y="93" font-size="10.5" fill="#E2E8F0">agy-cortext (v0.3.0)</text>
+    <rect x="667" y="84" width="10" height="10" rx="2.5" fill="#EF4444"/>
+    <text x="683" y="93" font-size="10.5" fill="#E2E8F0">Leakage Alert</text>
+    <rect x="32" y="108" width="856" height="268" rx="12" fill="#1E293B" fill-opacity="0.72" stroke="#334155" stroke-width="1"/>
+    <line x1="80" y1="326.0" x2="864" y2="326.0" stroke="#334155" stroke-opacity="0.85" stroke-width="1"/>
+    <text x="70" y="329.5" text-anchor="end" font-size="10" fill="#94A3B8">0%</text>
+    <line x1="80" y1="281.5" x2="864" y2="281.5" stroke="#334155" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="4,4"/>
+    <text x="70" y="285.0" text-anchor="end" font-size="10" fill="#94A3B8">25%</text>
+    <line x1="80" y1="237.0" x2="864" y2="237.0" stroke="#334155" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="4,4"/>
+    <text x="70" y="240.5" text-anchor="end" font-size="10" fill="#94A3B8">50%</text>
+    <line x1="80" y1="192.5" x2="864" y2="192.5" stroke="#334155" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="4,4"/>
+    <text x="70" y="196.0" text-anchor="end" font-size="10" fill="#94A3B8">75%</text>
+    <line x1="80" y1="148.0" x2="864" y2="148.0" stroke="#334155" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="4,4"/>
+    <text x="70" y="151.5" text-anchor="end" font-size="10" fill="#94A3B8">100%</text>
+    <text x="374.0" y="125" text-anchor="middle" font-size="9" font-weight="700" letter-spacing="0.9" fill="#4ADE80">HIGHER IS BETTER ↑</text>
+    <text x="766.0" y="125" text-anchor="middle" font-size="9" font-weight="700" letter-spacing="0.9" fill="#FCA5A5">LOWER IS BETTER ↓</text>
+    <line x1="668.0" y1="120" x2="668.0" y2="364" stroke="#475569" stroke-width="1" stroke-dasharray="4,4"/>
+    <rect class="bench-bar" x="106.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#64748B" fill-opacity="0.45"/>
+    <text x="121.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#E2E8F0">0.0%</text>
+    <rect class="bench-bar" x="144.0" y="195.1" width="30.0" height="130.9" rx="3" fill="#F59E0B"/>
+    <text x="159.0" y="189.1" text-anchor="middle" font-size="9" font-weight="600" fill="#FCD34D">73.5%</text>
+    <rect class="bench-bar" x="182.0" y="179.4" width="30.0" height="146.6" rx="3" fill="#A78BFA"/>
+    <text x="197.0" y="173.4" text-anchor="middle" font-size="9" font-weight="600" fill="#C4B5FD">82.4%</text>
+    <rect class="bench-bar" x="220.0" y="148.0" width="30.0" height="178.0" rx="3" fill="url(#ri-cortext)"/>
+    <text x="235.0" y="142.0" text-anchor="middle" font-size="9" font-weight="600" fill="#4ADE80">100.0%</text>
+    <text x="178.0" y="345" text-anchor="middle" font-size="11" font-weight="600" fill="#E2E8F0">Overall Hit@5</text>
+    <text x="178.0" y="360" text-anchor="middle" font-size="9.5" fill="#64748B">46-query suite</text>
+    <rect class="bench-bar" x="302.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#64748B" fill-opacity="0.45"/>
+    <text x="317.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#E2E8F0">0.0%</text>
+    <rect class="bench-bar" x="340.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#F59E0B" fill-opacity="0.45"/>
+    <text x="355.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#FCD34D">0.0%</text>
+    <rect class="bench-bar" x="378.0" y="148.0" width="30.0" height="178.0" rx="3" fill="#A78BFA"/>
+    <text x="393.0" y="142.0" text-anchor="middle" font-size="9" font-weight="600" fill="#C4B5FD">100.0%</text>
+    <rect class="bench-bar" x="416.0" y="148.0" width="30.0" height="178.0" rx="3" fill="url(#ri-cortext)"/>
+    <text x="431.0" y="142.0" text-anchor="middle" font-size="9" font-weight="600" fill="#4ADE80">100.0%</text>
+    <text x="374.0" y="345" text-anchor="middle" font-size="11" font-weight="600" fill="#E2E8F0">Cold Memory (&gt;30d)</text>
+    <text x="374.0" y="360" text-anchor="middle" font-size="9.5" fill="#64748B">&gt;30d archived records</text>
+    <rect class="bench-bar" x="498.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#64748B" fill-opacity="0.45"/>
+    <text x="513.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#E2E8F0">0.0%</text>
+    <rect class="bench-bar" x="536.0" y="177.7" width="30.0" height="148.3" rx="3" fill="#F59E0B"/>
+    <text x="551.0" y="171.7" text-anchor="middle" font-size="9" font-weight="600" fill="#FCD34D">83.3%</text>
+    <rect class="bench-bar" x="574.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#A78BFA" fill-opacity="0.45"/>
+    <text x="589.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#C4B5FD">0.0%</text>
+    <rect class="bench-bar" x="612.0" y="148.0" width="30.0" height="178.0" rx="3" fill="url(#ri-cortext)"/>
+    <text x="627.0" y="142.0" text-anchor="middle" font-size="9" font-weight="600" fill="#4ADE80">100.0%</text>
+    <text x="570.0" y="345" text-anchor="middle" font-size="11" font-weight="600" fill="#E2E8F0">Short CJK (1–2 Chars)</text>
+    <text x="570.0" y="360" text-anchor="middle" font-size="9.5" fill="#64748B">LIKE fallback vs trigram</text>
+    <rect class="bench-bar" x="694.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#64748B" fill-opacity="0.45"/>
+    <text x="709.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#E2E8F0">0.0%</text>
+    <rect class="bench-bar" x="732.0" y="148.0" width="30.0" height="178.0" rx="3" fill="#EF4444"/>
+    <text x="747.0" y="142.0" text-anchor="middle" font-size="9" font-weight="600" fill="#FCA5A5">100.0%</text>
+    <rect class="bench-bar" x="770.0" y="323.0" width="30.0" height="3.0" rx="3" fill="#A78BFA" fill-opacity="0.45"/>
+    <text x="785.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#C4B5FD">0.0%</text>
+    <rect class="bench-bar" x="808.0" y="323.0" width="30.0" height="3.0" rx="3" fill="url(#ri-cortext)" fill-opacity="0.45"/>
+    <text x="823.0" y="317.0" text-anchor="middle" font-size="9" font-weight="600" fill="#4ADE80">0.0%</text>
+    <text x="766.0" y="345" text-anchor="middle" font-size="11" font-weight="600" fill="#E2E8F0">Cross-Project Leakage</text>
+    <text x="766.0" y="360" text-anchor="middle" font-size="9.5" fill="#64748B">Foreign-project exposure</text>
+    <text x="32" y="399" font-size="10" font-weight="700" letter-spacing="0.9" fill="#94A3B8">HOT-PATH SPEEDUPS VS AGY-MEMORY v0.2.0 &amp; 10K ENGRAM SCALE</text>
+    <rect x="32" y="408" width="205" height="82" rx="10" fill="#1E293B" fill-opacity="0.82" stroke="#334155" stroke-width="1"/>
+    <rect x="44" y="408" width="181" height="2.5" rx="1.25" fill="#38BDF8"/>
+    <text x="46" y="428" font-size="10" font-weight="600" fill="#94A3B8">PostToolUse Hook</text>
+    <text x="46" y="454" font-size="20" font-weight="700" fill="#38BDF8">2.31× faster</text>
+    <text x="46" y="470" font-size="9.5" fill="#E2E8F0">0.021 vs 0.048 ms p50</text>
+    <text x="46" y="483" font-size="9" fill="#64748B">LeanHookPayload · 0 config I/O</text>
+    <rect x="249" y="408" width="205" height="82" rx="10" fill="#1E293B" fill-opacity="0.82" stroke="#334155" stroke-width="1"/>
+    <rect x="261" y="408" width="181" height="2.5" rx="1.25" fill="#38BDF8"/>
+    <text x="263" y="428" font-size="10" font-weight="600" fill="#94A3B8">Rollout 1 KiB Head-Scan</text>
+    <text x="263" y="454" font-size="20" font-weight="700" fill="#38BDF8">2.83× faster</text>
+    <text x="263" y="470" font-size="9.5" fill="#E2E8F0">1.03 vs 2.92 ms p50</text>
+    <text x="263" y="483" font-size="9" fill="#64748B">64 files · 64 vs 364 KiB</text>
+    <rect x="466" y="408" width="205" height="82" rx="10" fill="#1E293B" fill-opacity="0.82" stroke="#334155" stroke-width="1"/>
+    <rect x="478" y="408" width="181" height="2.5" rx="1.25" fill="#22C55E"/>
+    <text x="480" y="428" font-size="10" font-weight="600" fill="#94A3B8">Short-CJK UI Search (10k)</text>
+    <text x="480" y="454" font-size="20" font-weight="700" fill="#22C55E">1.25× faster</text>
+    <text x="480" y="470" font-size="9.5" fill="#E2E8F0">10.32 vs 12.89 ms p50</text>
+    <text x="480" y="483" font-size="9" fill="#64748B">3 vs 10,000 rows scanned</text>
+    <rect x="683" y="408" width="205" height="82" rx="10" fill="#1E293B" fill-opacity="0.82" stroke="#334155" stroke-width="1"/>
+    <rect x="695" y="408" width="181" height="2.5" rx="1.25" fill="#A78BFA"/>
+    <text x="697" y="428" font-size="10" font-weight="600" fill="#94A3B8">Engram FTS5 (10k Rows)</text>
+    <text x="697" y="454" font-size="20" font-weight="700" fill="#A78BFA">0.184 ms</text>
+    <text x="697" y="470" font-size="9.5" fill="#E2E8F0">p50 · p95 1.90 ms</text>
+    <text x="697" y="483" font-size="9" fill="#64748B">Hit@5 100.0% · 120 queries</text>
+    <text x="32" y="509" font-size="9.5" fill="#64748B">Source: benchmarks/results/builtin.json (v3) · Recall tied w/ agy-memory v0.2.0 (engram-ui-full-scan); engram-trigram-raw isolates FTS5 without LIKE fallback.</text>
+  </g>
+  <rect x="0.5" y="0.5" width="919" height="523" rx="16" fill="none" stroke="#334155" stroke-width="1"/>
+</svg>

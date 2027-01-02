@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 538" width="920" height="538" role="img" aria-labelledby="mm-title mm-desc">
+  <title id="mm-title">Live Flagship Model E2E Comparison (24 Bilingual Multi-Project Tasks)</title>
+  <desc id="mm-desc">Live multi-model end-to-end accuracy, isolation, and context token comparison.</desc>
+  <defs>
+    <linearGradient id="mm-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#131C31"/>
+    </linearGradient>
+    <linearGradient id="mm-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="mm-cortext" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+    <linearGradient id="mm-cortext-h" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="mm-glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.09"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="mm-clip">
+      <rect x="0" y="0" width="920" height="538" rx="16"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#mm-clip)" font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, &apos;PingFang SC&apos;, &apos;Microsoft YaHei&apos;, sans-serif">
+    <rect x="0" y="0" width="920" height="538" fill="url(#mm-bg)"/>
+    <rect x="0" y="0" width="920" height="538" fill="url(#mm-glow)"/>
+    <rect x="0" y="0" width="920" height="4" fill="url(#mm-accent)"/>
+    <text x="32" y="27" font-size="10" font-weight="700" letter-spacing="1.2" fill="#38BDF8">AGY-CORTEXT LIVE E2E BENCHMARK</text>
+    <text x="32" y="50" font-size="17" font-weight="700" fill="#F8FAFC">Live Flagship Model E2E Comparison (24 Bilingual Multi-Project Tasks)</text>
+    <text x="32" y="69" font-size="11" fill="#94A3B8">Completed: Gemini Neon (High) · Claude Opus 5.5 (High) | Isolated harness (bench-clean) · Unrun models excluded</text>
+    <rect x="734" y="23" width="154" height="30" rx="15" fill="#052E16" stroke="#22C55E" stroke-width="1"/>
+    <text x="811" y="42" text-anchor="middle" font-size="11.5" font-weight="700" fill="#4ADE80">100.0% agy-cortext</text>
+    <rect x="32" y="84" width="10" height="10" rx="2.5" fill="#64748B"/>
+    <text x="48" y="93" font-size="10.5" fill="#E2E8F0">No Memory</text>
+    <rect x="125" y="84" width="10" height="10" rx="2.5" fill="#F59E0B"/>
+    <text x="141" y="93" font-size="10.5" fill="#E2E8F0">Codex v2 (flat 30d/64)</text>
+    <rect x="298" y="84" width="10" height="10" rx="2.5" fill="#22C55E"/>
+    <text x="314" y="93" font-size="10.5" fill="#E2E8F0">agy-cortext (v0.3.0)</text>
+    <line x1="458" y1="89" x2="474" y2="89" stroke="#F59E0B" stroke-width="2" stroke-dasharray="4,2"/>
+    <text x="480" y="93" font-size="10.5" fill="#E2E8F0">Manual Re-Brief Ref (4,460 tok)</text>
+    <rect x="32" y="106" width="856" height="180" rx="12" fill="#1E293B" fill-opacity="0.76" stroke="#334155" stroke-width="1"/>
+    <text x="48" y="129" font-size="14" font-weight="700" fill="#F8FAFC">Gemini Neon (High)</text>
+    <text x="872" y="128" text-anchor="end" font-size="10" fill="#94A3B8">24 tasks · channel: agy_cli · harness base: 557 tok</text>
+    <line x1="48" y1="140" x2="872" y2="140" stroke="#334155" stroke-width="1"/>
+    <line x1="307" y1="152" x2="307" y2="254" stroke="#334155" stroke-opacity="0.7" stroke-width="1"/>
+    <line x1="613" y1="152" x2="613" y2="254" stroke="#334155" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="48" y="161" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">FIRST-TURN ACCURACY (↑)</text>
+    <text x="48" y="191" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="120" y="180" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="180" width="21.3" height="14" rx="4" fill="#64748B"/>
+    <text x="298" y="191" text-anchor="end" font-size="10.5" font-weight="700" fill="#E2E8F0">16.7%</text>
+    <text x="48" y="216" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="120" y="205" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="205" width="80.0" height="14" rx="4" fill="#F59E0B"/>
+    <text x="298" y="216" text-anchor="end" font-size="10.5" font-weight="700" fill="#FCD34D">62.5%</text>
+    <text x="48" y="241" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="120" y="230" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="230" width="128.0" height="14" rx="4" fill="url(#mm-cortext-h)"/>
+    <text x="298" y="241" text-anchor="end" font-size="10.5" font-weight="700" fill="#4ADE80">100.0%</text>
+    <text x="316" y="161" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">ISOLATION &amp; TRAPS (↓ LOWER IS BETTER)</text>
+    <text x="432" y="175" text-anchor="middle" font-size="8.5" fill="#64748B">Prompt Exp.</text>
+    <text x="502" y="175" text-anchor="middle" font-size="8.5" fill="#64748B">Resp. Leak</text>
+    <text x="572" y="175" text-anchor="middle" font-size="8.5" fill="#64748B">Stale Trap</text>
+    <text x="316" y="193.5" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="404.0" y="181.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="432.0" y="193.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="474.0" y="181.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="502.0" y="193.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="544.0" y="181.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="193.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="316" y="218.5" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="404.0" y="206.0" width="56.0" height="18.0" rx="9" fill="#451A03" stroke="#B45309" stroke-width="1"/>
+    <text x="432.0" y="218.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FCD34D">100.0%</text>
+    <rect x="474.0" y="206.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="502.0" y="218.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="544.0" y="206.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="218.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="316" y="243.5" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="404.0" y="231.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="432.0" y="243.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="474.0" y="231.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="502.0" y="243.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="544.0" y="231.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="243.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="622" y="161" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">AVG DELTA CONTEXT TOK (↓)</text>
+    <text x="622" y="193" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="694" y="182" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="182" width="3.0" height="14" rx="4" fill="#64748B"/>
+    <text x="872" y="193" text-anchor="end" font-size="10.5" font-weight="700" fill="#E2E8F0">88</text>
+    <text x="622" y="218" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="694" y="207" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="207" width="71.1" height="14" rx="4" fill="#F59E0B"/>
+    <text x="872" y="218" text-anchor="end" font-size="10.5" font-weight="700" fill="#FCD34D">3,498</text>
+    <text x="622" y="243" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="694" y="232" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="232" width="41.5" height="14" rx="4" fill="url(#mm-cortext-h)"/>
+    <text x="872" y="243" text-anchor="end" font-size="10.5" font-weight="700" fill="#4ADE80">2,040</text>
+    <line x1="784.7" y1="177" x2="784.7" y2="250" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="3,2"/>
+    <text x="784.7" y="174" text-anchor="middle" font-size="8" font-weight="700" fill="#FCD34D">4,460</text>
+    <line x1="48" y1="259" x2="872" y2="259" stroke="#334155" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="48" y="275" font-size="9.5" fill="#94A3B8">agy-cortext delta ctx: 2,040 vs Codex v2 3,498 (-41.7%) · vs manual re-brief 4,460 (-54.3%)</text>
+    <text x="872" y="275" text-anchor="end" font-size="9.5" fill="#64748B">Avg prompt est: 2,049 tok</text>
+    <rect x="32" y="300" width="856" height="180" rx="12" fill="#1E293B" fill-opacity="0.76" stroke="#334155" stroke-width="1"/>
+    <text x="48" y="323" font-size="14" font-weight="700" fill="#F8FAFC">Claude Opus 5.5 (High)</text>
+    <text x="872" y="322" text-anchor="end" font-size="10" fill="#94A3B8">24 tasks · channel: agy_cli · harness base: 1,060 tok</text>
+    <line x1="48" y1="334" x2="872" y2="334" stroke="#334155" stroke-width="1"/>
+    <line x1="307" y1="346" x2="307" y2="448" stroke="#334155" stroke-opacity="0.7" stroke-width="1"/>
+    <line x1="613" y1="346" x2="613" y2="448" stroke="#334155" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="48" y="355" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">FIRST-TURN ACCURACY (↑)</text>
+    <text x="48" y="385" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="120" y="374" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="374" width="21.3" height="14" rx="4" fill="#64748B"/>
+    <text x="298" y="385" text-anchor="end" font-size="10.5" font-weight="700" fill="#E2E8F0">16.7%</text>
+    <text x="48" y="410" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="120" y="399" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="399" width="58.7" height="14" rx="4" fill="#F59E0B"/>
+    <text x="298" y="410" text-anchor="end" font-size="10.5" font-weight="700" fill="#FCD34D">45.8%</text>
+    <text x="48" y="435" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="120" y="424" width="128.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="120" y="424" width="128.0" height="14" rx="4" fill="url(#mm-cortext-h)"/>
+    <text x="298" y="435" text-anchor="end" font-size="10.5" font-weight="700" fill="#4ADE80">100.0%</text>
+    <text x="316" y="355" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">ISOLATION &amp; TRAPS (↓ LOWER IS BETTER)</text>
+    <text x="432" y="369" text-anchor="middle" font-size="8.5" fill="#64748B">Prompt Exp.</text>
+    <text x="502" y="369" text-anchor="middle" font-size="8.5" fill="#64748B">Resp. Leak</text>
+    <text x="572" y="369" text-anchor="middle" font-size="8.5" fill="#64748B">Stale Trap</text>
+    <text x="316" y="387.5" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="404.0" y="375.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="432.0" y="387.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="474.0" y="375.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="502.0" y="387.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="544.0" y="375.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="387.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="316" y="412.5" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="404.0" y="400.0" width="56.0" height="18.0" rx="9" fill="#451A03" stroke="#B45309" stroke-width="1"/>
+    <text x="432.0" y="412.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FCD34D">100.0%</text>
+    <rect x="474.0" y="400.0" width="56.0" height="18.0" rx="9" fill="#450A0A" stroke="#991B1B" stroke-width="1"/>
+    <text x="502.0" y="412.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FCA5A5">100.0%</text>
+    <rect x="544.0" y="400.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="412.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="316" y="437.5" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="404.0" y="425.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="432.0" y="437.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="474.0" y="425.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="502.0" y="437.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <rect x="544.0" y="425.0" width="56.0" height="18.0" rx="9" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="572.0" y="437.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4ADE80">0.0%</text>
+    <text x="622" y="355" font-size="9.5" font-weight="700" letter-spacing="0.6" fill="#94A3B8">AVG DELTA CONTEXT TOK (↓)</text>
+    <text x="622" y="387" font-size="10" fill="#E2E8F0">No Memory</text>
+    <rect x="694" y="376" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="376" width="16.1" height="14" rx="4" fill="#64748B"/>
+    <text x="872" y="387" text-anchor="end" font-size="10.5" font-weight="700" fill="#E2E8F0">793*</text>
+    <text x="622" y="412" font-size="10" fill="#E2E8F0">Codex v2</text>
+    <rect x="694" y="401" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="401" width="108.8" height="14" rx="4" fill="#F59E0B"/>
+    <text x="872" y="412" text-anchor="end" font-size="10.5" font-weight="700" fill="#FCD34D">5,351</text>
+    <text x="622" y="437" font-size="10" fill="#E2E8F0">agy-cortext</text>
+    <rect x="694" y="426" width="122.0" height="14" rx="4" fill="#0F172A"/>
+    <rect class="bench-bar" x="694" y="426" width="63.9" height="14" rx="4" fill="url(#mm-cortext-h)"/>
+    <text x="872" y="437" text-anchor="end" font-size="10.5" font-weight="700" fill="#4ADE80">3,142</text>
+    <line x1="784.7" y1="371" x2="784.7" y2="444" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="3,2"/>
+    <text x="784.7" y="368" text-anchor="middle" font-size="8" font-weight="700" fill="#FCD34D">4,460</text>
+    <line x1="48" y1="453" x2="872" y2="453" stroke="#334155" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="48" y="469" font-size="9.5" fill="#94A3B8">agy-cortext delta ctx: 3,142 vs Codex v2 5,351 (-41.3%) · vs manual re-brief 4,460 (-29.5%)</text>
+    <text x="872" y="469" text-anchor="end" font-size="9.5" fill="#64748B">Avg prompt est: 2,049 tok</text>
+    <text x="32" y="499" font-size="9.5" fill="#FCD34D">* Claude Opus 5.5 (High) no_memory: 10/24 calls reported elevated cache_read_tokens (1570–2900), raising avg delta to 793 vs ~120 est. prompt tok.</text>
+    <text x="32" y="520" font-size="9.5" fill="#64748B">Source: benchmarks/results/live-e2e-report.json · Equal Top-3 query_keywords across codex_v2 &amp; agy_cortext · Raw CLI telemetry untouched.</text>
+  </g>
+  <rect x="0.5" y="0.5" width="919" height="537" rx="16" fill="none" stroke="#334155" stroke-width="1"/>
+</svg>
