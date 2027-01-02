@@ -29,7 +29,7 @@
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.2.1`）：
+或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.3.0`）：
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.2.1`、`--bin-dir ~/.local/bin`）：
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.3.0`、`--bin-dir ~/.local/bin`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.1
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.0
 ```
 
 或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
@@ -76,6 +76,11 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 安装完成后，`agy plugin list` 中 `agy-cortext` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+
+## `v0.3.0` 核心改进
+
+- **内置轻量定时同步与可选运行时间段**：复用 `agy-cortext mcp-ui` 进程内轻量定时器（零额外系统服务），支持按自定义间隔（1–10080 分钟）自动扫描闲置对话与外部会话，并可选择限定 24 小时本机运行时间段（支持白天如 `09:00–23:00` 及跨午夜夜间时段如 `22:00–06:00`）；无新内容时严格只读零消耗，多窗口经 SQLite `BEGIN IMMEDIATE` 原子防重入；原生模式自动生成一键可复制的 Antigravity `/automation` 定时口令。
+- **「设置」页通俗化重构**：新增「30 秒看懂记忆整理两步流程」引导卡片，将全页技术术语改写为直白中文说明，并提供定时同步间隔与时段快捷预设按钮及 24 小时时间选择器（前端 Vitest 单测扩充至 24 项，0 漏洞）。
 
 ## `v0.2.1` 核心改进
 

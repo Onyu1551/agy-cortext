@@ -5,6 +5,19 @@ All notable changes to `agy-cortext` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **In-process periodic sync with optional local time window** (`crates/agy-cortext-cli/src/periodic.rs`, `config.rs`, `state_db.rs`, `mcp_ui.rs`):
+  - Added 4 backwards-compatible `auto_consolidate` settings (`periodic_interval_minutes` default `0` / `1–10080`, `periodic_window_enabled`, `periodic_window_start`, `periodic_window_end` supporting both same-day and overnight cross-midnight windows like `22:00`–`06:00`) plus corresponding `AGY_CORTEXT_PERIODIC_*` environment overrides tracked by `doctor` and `status`.
+  - Runs as a lightweight zero-daemon `Condvar` background thread inside `agy-cortext mcp-ui` (wakes immediately on `ui_save_config`, shuts down cleanly on exit or exec restart), short-circuits strictly read-only when disabled, outside the time window, in native mode, in-flight, or when no pending work exists, and deduplicates across multiple Antigravity windows via atomic SQLite `BEGIN IMMEDIATE` `StateDb::try_claim_periodic_trigger`.
+  - Exposes live read-only `periodic_sync` status in `ui_get_config` / `ui_save_config` and renders a dynamic one-click copyable Antigravity `/automation` scheduling prompt for Native mode users.
+- Added Rust unit tests for HH:MM time-window parsing/wrap-around, config validation/env overrides, `try_claim_periodic_trigger` serialization/reset cleanup, `periodic` scheduler outcomes & lifecycle, and `status` reporting, plus 2 new Vitest UI suites (24 UI tests total).
+
+### Changed
+- **Human-friendly Settings UI overhaul** (`ui/src/tabs/config.ts`, `ui/src/styles.css`): added a 30-second plain-language two-step workflow guide card ("粗提炼 Phase 1" vs "精汇总 Phase 2"), rewrote section titles, field labels, and helper hints across all 5 Settings sections to be clear and jargon-free, and added preset chips and 24-hour time pickers for periodic sync intervals and allowed time windows.
+- Updated bilingual user guides (`docs/USER_GUIDE.md`, `docs/USER_GUIDE.zh-CN.md`) with Periodic Sync / Time Window instructions and optional offline OS task examples for Gateway mode.
+
 ## [0.2.1] - 2027-01-02
 
 ### Security

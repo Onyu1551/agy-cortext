@@ -29,7 +29,7 @@ Automatically detects `x86_64` (`AMD64`) or `arm64` (`ARM64`), downloads the mat
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.2.1`):
+Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.3.0`):
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -47,10 +47,10 @@ Downloads the latest `agy-cortext` (`linux-x86_64`, `linux-arm64`, `darwin-arm64
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-Pass installer flags (such as `--skip-engram`, `--version v0.2.1`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
+Pass installer flags (such as `--skip-engram`, `--version v0.3.0`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.2.1
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.0
 ```
 
 Or run the local script from a cloned checkout (supports `--from-source`, `--skip-engram`, `--version`, `--bin-dir`):
@@ -76,6 +76,11 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 After installation, `agy plugin list` should show `agy-cortext` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+## What's New in `v0.3.0`
+
+- **In-process Periodic Sync & Optional Local Time Window**: New lightweight background scheduler inside `agy-cortext mcp-ui` (zero extra OS daemon) that periodically sweeps idle Antigravity and external sessions on a configurable interval (`1–10080` min) with an optional 24-hour local time window (supporting both daytime e.g. `09:00–23:00` and overnight wrap-around e.g. `22:00–06:00`), strict read-only no-work short-circuiting, atomic SQLite multi-window deduplication (`try_claim_periodic_trigger`), and a one-click copyable Antigravity `/automation` scheduling prompt for Native mode.
+- **Human-Friendly Settings Dashboard Overhaul**: Added a 30-second plain-language two-step guide ("Phase 1 extraction" vs "Phase 2 handbook consolidation"), rewrote Settings labels and hints for everyday clarity, and added interval/window preset chips and 24-hour time pickers (24 Vitest UI tests, 0 npm vulnerabilities).
 
 ## What's New in `v0.2.1`
 
