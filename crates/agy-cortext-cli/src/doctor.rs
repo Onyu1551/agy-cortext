@@ -73,6 +73,91 @@ const CONFIG_STATE_ENV_VARS: &[&str] = &[
     ENV_EXTERNAL_CODEX_INCLUDE_ARCHIVED,
 ];
 
+const REDACTED_ENV_VALUE: &str = "[REDACTED]";
+
+const SENSITIVE_ENV_NAME_MARKERS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "AUTH",
+    "CREDENTIAL",
+];
+
+fn normalize_env_key_for_case(key: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_string()
+    }
+}
+
+fn build_env_map(
+    vars: impl IntoIterator<Item = (String, String)>,
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| (normalize_env_key_for_case(&k, case_insensitive), v))
+        .collect()
+}
+
+fn lookup_env<'a>(
+    env_map: &'a BTreeMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a String> {
+    if case_insensitive {
+        env_map.get(&key.to_ascii_uppercase())
+    } else {
+        env_map.get(key)
+    }
+}
+
+fn is_sensitive_env_var_name(
+    name: &str,
+    configured_gateway_api_key_envs: &[&str],
+    case_insensitive: bool,
+) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    // Explicitly exempt the meta-setting that holds an env var *name*, not a secret value.
+    let is_gateway_key_env_meta = if case_insensitive {
+        upper == ENV_PHASE1_GATEWAY_API_KEY_ENV
+    } else {
+        trimmed == ENV_PHASE1_GATEWAY_API_KEY_ENV
+    };
+    if is_gateway_key_env_meta {
+        return false;
+    }
+    if configured_gateway_api_key_envs.iter().any(|&configured| {
+        let configured = configured.trim();
+        !configured.is_empty() && upper == configured.to_ascii_uppercase()
+    }) {
+        return true;
+    }
+    SENSITIVE_ENV_NAME_MARKERS
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+fn format_doctor_env_value(
+    name: &str,
+    raw: &str,
+    configured_gateway_api_key_envs: &[&str],
+    case_insensitive: bool,
+) -> String {
+    if is_sensitive_env_var_name(name, configured_gateway_api_key_envs, case_insensitive) {
+        REDACTED_ENV_VALUE.to_string()
+    } else {
+        redact_text(raw)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DoctorOpts {
     pub probe_gateway: bool,
@@ -140,10 +225,7 @@ where
     F: Fn() -> Vec<(String, String)>,
 {
     let repo = resolve_repo(cwd);
-    let env_map: BTreeMap<String, String> = env_vars()
-        .into_iter()
-        .filter(|(_, v)| !v.trim().is_empty())
-        .collect();
+    let env_map = build_env_map(env_vars(), cfg!(windows));
 
     let mut checks = Vec::with_capacity(if opts.probe_gateway { 7 } else { 6 });
     checks.push(check_engram(ctx, &repo));
@@ -647,6 +729,14 @@ fn check_config(
     ctx: &Ctx,
     env_map: &BTreeMap<String, String>,
 ) -> (DoctorCheck, Option<ConfigData>) {
+    check_config_with_case(ctx, env_map, cfg!(windows))
+}
+
+fn check_config_with_case(
+    ctx: &Ctx,
+    env_map: &BTreeMap<String, String>,
+    case_insensitive_env: bool,
+) -> (DoctorCheck, Option<ConfigData>) {
     let config_path = ctx.config_path();
     let mut file_exists = false;
     let mut file_version: Option<u32> = None;
@@ -696,47 +786,84 @@ fn check_config(
     } else {
         Path::new("")
     };
-    let cfg_state = load_config_state_with_env(state_probe_path, |k| env_map.get(k).cloned());
+    let cfg_state = load_config_state_with_env(state_probe_path, |k| {
+        lookup_env(env_map, k, case_insensitive_env).cloned()
+    });
     let accepted_env_vars: HashSet<&str> = cfg_state
         .env_overrides
         .values()
         .map(|o| o.env_var.as_str())
         .collect();
 
+    let mut sensitive_key_envs: Vec<&str> = Vec::new();
+    for candidate in [
+        Some(ctx.phase1.gateway_api_key_env.as_str()),
+        Some(cfg_state.effective.phase1.gateway_api_key_env.as_str()),
+        persisted_config
+            .as_ref()
+            .map(|c| c.phase1.gateway_api_key_env.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !sensitive_key_envs.contains(&trimmed) {
+            sensitive_key_envs.push(trimmed);
+        }
+    }
+
     let mut active_env_overrides: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in env_map {
         if k.starts_with("AGY_CORTEXT_") || k == ENV_ENGRAM_BIN_FALLBACK || k == ENV_ENGRAM_DATA_DIR {
-            active_env_overrides.insert(k.clone(), redact_text(v));
+            active_env_overrides.insert(
+                k.clone(),
+                format_doctor_env_value(k, v, &sensitive_key_envs, case_insensitive_env),
+            );
         }
     }
 
     let mut invalid_env_overrides: Vec<Value> = Vec::new();
     for &var in CONFIG_STATE_ENV_VARS {
-        if let Some(raw) = env_map.get(var)
+        if let Some(raw) = lookup_env(env_map, var, case_insensitive_env)
             && !accepted_env_vars.contains(var)
         {
             invalid_env_overrides.push(json!({
                 "env_var": var,
-                "value": redact_text(raw),
+                "value": format_doctor_env_value(
+                    var,
+                    raw,
+                    &sensitive_key_envs,
+                    case_insensitive_env,
+                ),
                 "reason": "value ignored (failed validation or out of range)",
             }));
         }
     }
-    if let Some(raw) = env_map.get(ENV_UPDATE_REPO)
+    if let Some(raw) = lookup_env(env_map, ENV_UPDATE_REPO, case_insensitive_env)
         && !is_valid_update_repo_slug(raw)
     {
         invalid_env_overrides.push(json!({
             "env_var": ENV_UPDATE_REPO,
-            "value": redact_text(raw),
+            "value": format_doctor_env_value(
+                ENV_UPDATE_REPO,
+                raw,
+                &sensitive_key_envs,
+                case_insensitive_env,
+            ),
             "reason": "must be a valid GitHub `owner/repo` slug",
         }));
     }
-    if let Some(raw) = env_map.get(ENV_PHASE1_MAX_CHARS) {
+    if let Some(raw) = lookup_env(env_map, ENV_PHASE1_MAX_CHARS, case_insensitive_env) {
         let valid = raw.trim().parse::<usize>().is_ok_and(|v| v >= 2_000);
         if !valid {
             invalid_env_overrides.push(json!({
                 "env_var": ENV_PHASE1_MAX_CHARS,
-                "value": redact_text(raw),
+                "value": format_doctor_env_value(
+                    ENV_PHASE1_MAX_CHARS,
+                    raw,
+                    &sensitive_key_envs,
+                    case_insensitive_env,
+                ),
                 "reason": "must be an integer >= 2000",
             }));
         }
@@ -745,7 +872,7 @@ fn check_config(
     let version_mismatch = file_version.is_some_and(|v| v != CONFIG_VERSION);
     let key_env_name = ctx.phase1.gateway_api_key_env.trim();
     let gateway_api_key_env_present = if ctx.phase1.backend == BACKEND_GATEWAY && !key_env_name.is_empty() {
-        Some(env_map.contains_key(key_env_name))
+        Some(lookup_env(env_map, key_env_name, case_insensitive_env).is_some())
     } else {
         None
     };
@@ -1425,6 +1552,229 @@ mod tests {
                 .any(|v| v["env_var"] == json!("AGY_CORTEXT_PHASE1_BACKEND"))
         );
         assert_eq!(cfg_check.details["gateway_api_key_env_present"], json!(false));
+    }
+
+    #[test]
+    fn doctor_redacts_sensitive_env_names_in_overrides_and_exempts_gateway_key_env_meta() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("repo");
+        fs::create_dir_all(&work).unwrap();
+        let mock_engram = write_mock_engram_version_bin(tmp.path());
+
+        // 1) All sensitive markers (KEY/TOKEN/SECRET/PASSWORD/PASSWD/AUTH/CREDENTIAL) plus
+        //    an opaque env var matching configured `gateway_api_key_env` are forced to `[REDACTED]`,
+        //    while `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV` remains visible when holding a var name.
+        let mut ctx = Ctx::for_home(&tmp.path().join("h-redact"));
+        ctx.engram_bin_override = Some(mock_engram.clone());
+        let mut cfg = ConfigData::default();
+        cfg.phase1.backend = BACKEND_GATEWAY.to_string();
+        cfg.phase1.gateway_url = "https://api.example.com".to_string();
+        cfg.phase1.gateway_api_key_env = "AGY_CORTEXT_CUSTOM_GW_HEADER".to_string();
+        save_config_data(&ctx.memory_root, &cfg).unwrap();
+        ctx.phase1 = cfg.phase1.clone();
+
+        let opaque_secrets = [
+            ("AGY_CORTEXT_CUSTOM_API_KEY", "opaque-key-value-101"),
+            ("AGY_CORTEXT_GATEWAY_TOKEN", "opaque-token-value-102"),
+            ("AGY_CORTEXT_CLIENT_SECRET", "opaque-secret-value-103"),
+            ("AGY_CORTEXT_PROXY_PASSWORD", "opaque-password-value-104"),
+            ("AGY_CORTEXT_DB_PASSWD", "opaque-passwd-value-105"),
+            ("AGY_CORTEXT_CUSTOM_AUTH", "opaque-auth-value-106"),
+            ("AGY_CORTEXT_CLOUD_CREDENTIAL", "opaque-credential-value-107"),
+            ("AGY_CORTEXT_CUSTOM_GW_HEADER", "opaque-custom-gw-value-108"),
+        ];
+
+        let report = run_doctor_with_env(&ctx, &work, DoctorOpts::default(), || {
+            let mut vars: Vec<(String, String)> = opaque_secrets
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            vars.push((
+                ENV_PHASE1_GATEWAY_API_KEY_ENV.to_string(),
+                "AGY_CORTEXT_CUSTOM_GW_HEADER".to_string(),
+            ));
+            vars
+        });
+        let cfg_check = check_by_id(&report, "config");
+        assert_eq!(cfg_check.status, CheckStatus::Ok, "{cfg_check:?}");
+        let env_overrides = cfg_check.details["env_overrides"].as_object().unwrap();
+        let serialized = serde_json::to_string(&cfg_check).unwrap();
+
+        for (k, v) in opaque_secrets {
+            assert_eq!(
+                env_overrides.get(k).and_then(Value::as_str),
+                Some(REDACTED_ENV_VALUE),
+                "expected {k} to be forced to {REDACTED_ENV_VALUE}"
+            );
+            assert!(
+                !serialized.contains(v),
+                "opaque secret for {k} leaked into doctor report: {serialized}"
+            );
+        }
+        assert_eq!(
+            env_overrides
+                .get(ENV_PHASE1_GATEWAY_API_KEY_ENV)
+                .and_then(Value::as_str),
+            Some("AGY_CORTEXT_CUSTOM_GW_HEADER"),
+            "meta env var holding var name must be exempted from forced [REDACTED]"
+        );
+        assert_eq!(cfg_check.details["gateway_api_key_env_present"], json!(true));
+
+        // 2) `invalid_env_overrides` also masks sensitive names (e.g., when a checked var matches
+        //    configured `gateway_api_key_env`), and still applies `redact_text` if a raw secret is
+        //    mistakenly placed into the exempted `AGY_CORTEXT_PHASE1_GATEWAY_API_KEY_ENV`.
+        let mut ctx2 = Ctx::for_home(&tmp.path().join("h-invalid-redact"));
+        ctx2.engram_bin_override = Some(mock_engram);
+        let mut cfg2 = ConfigData::default();
+        cfg2.phase1.backend = BACKEND_GATEWAY.to_string();
+        cfg2.phase1.gateway_url = "https://api.example.com".to_string();
+        cfg2.phase1.gateway_api_key_env = ENV_UPDATE_REPO.to_string();
+        save_config_data(&ctx2.memory_root, &cfg2).unwrap();
+        ctx2.phase1 = cfg2.phase1.clone();
+
+        let opaque_invalid = "opaque-secret-not-a-repo-slug";
+        let synthetic_sk_key = concat!("sk-proj-", "DoctorTestInvalidKeyEnv0123456789abcd");
+        let report2 = run_doctor_with_env(&ctx2, &work, DoctorOpts::default(), || {
+            vec![
+                (ENV_UPDATE_REPO.to_string(), opaque_invalid.to_string()),
+                (
+                    ENV_PHASE1_GATEWAY_API_KEY_ENV.to_string(),
+                    synthetic_sk_key.to_string(),
+                ),
+            ]
+        });
+        let cfg_check2 = check_by_id(&report2, "config");
+        assert_eq!(cfg_check2.status, CheckStatus::Warn, "{cfg_check2:?}");
+        let serialized2 = serde_json::to_string(&cfg_check2).unwrap();
+        assert!(
+            !serialized2.contains(opaque_invalid),
+            "sensitive invalid_env_overrides value leaked: {serialized2}"
+        );
+        assert!(
+            !serialized2.contains(synthetic_sk_key),
+            "secret-shaped value in exempted meta var leaked: {serialized2}"
+        );
+        let invalids = cfg_check2.details["invalid_env_overrides"].as_array().unwrap();
+        let repo_invalid = invalids
+            .iter()
+            .find(|v| v["env_var"] == json!(ENV_UPDATE_REPO))
+            .expect("expected ENV_UPDATE_REPO in invalid_env_overrides");
+        assert_eq!(repo_invalid["value"], json!(REDACTED_ENV_VALUE));
+        assert_eq!(
+            cfg_check2.details["env_overrides"][ENV_UPDATE_REPO],
+            json!(REDACTED_ENV_VALUE)
+        );
+        let meta_invalid = invalids
+            .iter()
+            .find(|v| v["env_var"] == json!(ENV_PHASE1_GATEWAY_API_KEY_ENV))
+            .expect("expected ENV_PHASE1_GATEWAY_API_KEY_ENV in invalid_env_overrides");
+        assert_ne!(
+            meta_invalid["value"],
+            json!(synthetic_sk_key),
+            "redact_text must still mask raw secret inside exempted meta var"
+        );
+    }
+
+    #[test]
+    fn doctor_handles_case_insensitive_windows_env_vars_and_case_sensitive_unix() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("repo");
+        fs::create_dir_all(&work).unwrap();
+
+        let mut ctx = Ctx::for_home(&tmp.path().join("h-win-case"));
+        let mut cfg = ConfigData::default();
+        cfg.phase1.backend = BACKEND_GATEWAY.to_string();
+        cfg.phase1.gateway_url = "https://api.example.com".to_string();
+        cfg.phase1.gateway_api_key_env = "MY_GATEWAY_KEY".to_string();
+        save_config_data(&ctx.memory_root, &cfg).unwrap();
+        ctx.phase1 = cfg.phase1.clone();
+
+        let mixed_case_vars = vec![
+            ("agy_cortext_auto_consolidate".to_string(), "0".to_string()),
+            ("Agy_Cortext_Phase1_Backend".to_string(), "bogus_backend".to_string()),
+            ("agy_cortext_gateway_token".to_string(), "opaque-win-token-999".to_string()),
+            ("agy_cortext_phase1_gateway_api_key_env".to_string(), "MY_GATEWAY_KEY".to_string()),
+            ("my_gateway_key".to_string(), "opaque-real-key".to_string()),
+            ("engram_bin".to_string(), "C:\\tools\\engram.exe".to_string()),
+        ];
+
+        // Case-insensitive (Windows semantics): all lowercase/mixed-case keys are detected,
+        // sensitive ones redacted, meta key-env exempted, and key presence resolved.
+        let win_env_map = build_env_map(mixed_case_vars.clone(), true);
+        let (win_check, _) = check_config_with_case(&ctx, &win_env_map, true);
+        assert_eq!(win_check.status, CheckStatus::Warn, "{win_check:?}");
+        let win_overrides = win_check.details["env_overrides"].as_object().unwrap();
+        assert_eq!(
+            win_overrides.get("AGY_CORTEXT_AUTO_CONSOLIDATE").and_then(Value::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            win_overrides.get("AGY_CORTEXT_GATEWAY_TOKEN").and_then(Value::as_str),
+            Some(REDACTED_ENV_VALUE)
+        );
+        assert_eq!(
+            win_overrides
+                .get(ENV_PHASE1_GATEWAY_API_KEY_ENV)
+                .and_then(Value::as_str),
+            Some("MY_GATEWAY_KEY")
+        );
+        assert_eq!(
+            win_overrides.get(ENV_ENGRAM_BIN_FALLBACK).and_then(Value::as_str),
+            Some("C:\\tools\\engram.exe")
+        );
+        assert!(
+            win_check.details["invalid_env_overrides"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["env_var"] == json!(ENV_PHASE1_BACKEND)),
+            "expected mixed-case invalid backend override to be detected on Windows"
+        );
+        assert_eq!(win_check.details["gateway_api_key_env_present"], json!(true));
+        assert!(!serde_json::to_string(&win_check).unwrap().contains("opaque-win-token-999"));
+
+        // Case-sensitive (Unix semantics): lowercase keys do not match uppercase AGY_CORTEXT_*.
+        let unix_env_map = build_env_map(mixed_case_vars.clone(), false);
+        let (unix_check, _) = check_config_with_case(&ctx, &unix_env_map, false);
+        assert!(
+            unix_check.details["env_overrides"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "lowercase vars must not match on case-sensitive Unix"
+        );
+        assert_eq!(unix_check.details["gateway_api_key_env_present"], json!(false));
+
+        // End-to-end check through `run_doctor_with_env` verifying active OS behavior.
+        let mock_engram = write_mock_engram_version_bin(tmp.path());
+        ctx.engram_bin_override = Some(mock_engram);
+        let report = run_doctor_with_env(&ctx, &work, DoctorOpts::default(), || {
+            mixed_case_vars.clone()
+        });
+        let cfg_check = check_by_id(&report, "config");
+        assert_eq!(cfg_check.status, CheckStatus::Warn, "{cfg_check:?}");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                cfg_check.details["env_overrides"]["AGY_CORTEXT_AUTO_CONSOLIDATE"],
+                json!("0")
+            );
+            assert_eq!(
+                cfg_check.details["env_overrides"]["AGY_CORTEXT_GATEWAY_TOKEN"],
+                json!(REDACTED_ENV_VALUE)
+            );
+            assert_eq!(cfg_check.details["gateway_api_key_env_present"], json!(true));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                cfg_check.details["env_overrides"]
+                    .as_object()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(cfg_check.details["gateway_api_key_env_present"], json!(false));
+        }
     }
 
     #[test]

@@ -177,7 +177,7 @@ fn is_private_or_cgnat_v4(v4: Ipv4Addr) -> bool {
         || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 shared/CGNAT
 }
 
-fn is_always_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_always_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_always_blocked_v4(v4),
         IpAddr::V6(v6) => {
@@ -189,6 +189,16 @@ fn is_always_blocked_ip(ip: IpAddr) -> bool {
                 || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
                 || embedded_ipv4(v6).is_some_and(is_always_blocked_v4)
         }
+    }
+}
+
+/// Direct local loopback check (`127.0.0.0/8`, `::1`, and IPv4-mapped `::ffff:127.0.0.0/8`),
+/// intentionally excluding NAT64 / IPv4-compatible forms so network-routed prefixes cannot
+/// bypass proxy or S1 save-before-probe checks.
+fn is_direct_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
 }
 
@@ -228,7 +238,7 @@ pub fn validate_ip_for_policy(ip: IpAddr, policy: IpPolicy) -> std::result::Resu
             Ok(())
         }
         IpPolicy::GatewayLoopback => {
-            if loopback {
+            if is_direct_loopback_ip(ip) {
                 Ok(())
             } else {
                 Err(format!(
@@ -314,7 +324,7 @@ pub(crate) fn parse_inet_aton_ipv4(host: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(addr))
 }
 
-fn is_blocked_metadata_hostname(host_lower: &str) -> bool {
+pub(crate) fn is_blocked_metadata_hostname(host_lower: &str) -> bool {
     matches!(
         host_lower,
         "metadata.google.internal"
@@ -325,7 +335,7 @@ fn is_blocked_metadata_hostname(host_lower: &str) -> bool {
     ) || host_lower.ends_with(".metadata.google.internal")
 }
 
-fn extract_host_clean(url: &str) -> Option<String> {
+pub(crate) fn extract_host_clean(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("http://")
@@ -341,7 +351,7 @@ fn extract_host_clean(url: &str) -> Option<String> {
     Some(authority.split(':').next().unwrap_or(authority).to_string())
 }
 
-fn parse_host_ip_literal(host_lower: &str) -> Option<IpAddr> {
+pub(crate) fn parse_host_ip_literal(host_lower: &str) -> Option<IpAddr> {
     let candidate = host_lower.split('%').next().unwrap_or(host_lower);
     if let Ok(ip) = candidate.parse::<IpAddr>() {
         return Some(ip);
@@ -350,7 +360,7 @@ fn parse_host_ip_literal(host_lower: &str) -> Option<IpAddr> {
 }
 
 /// Choose the initial-hop IP policy for a user-configured gateway URL:
-/// - `localhost` / `127.0.0.1` / `[::1]` -> `GatewayLoopback`
+/// - `localhost` / `127.0.0.0/8` / `[::1]` -> `GatewayLoopback`
 /// - Explicit RFC1918 / ULA / CGNAT LAN IP literal (e.g. `192.168.1.50`, `10.0.0.5`) -> `GatewaySavedPrivate`
 /// - Public hostname / IP -> `PublicOnly` (blocks DNS rebinding to loopback/private/metadata!)
 pub fn gateway_initial_ip_policy(url: &str) -> IpPolicy {
@@ -365,7 +375,7 @@ pub fn gateway_initial_ip_policy(url: &str) -> IpPolicy {
         if is_always_blocked_ip(ip) {
             return IpPolicy::PublicOnly;
         }
-        if is_loopback_ip(ip) {
+        if is_direct_loopback_ip(ip) {
             return IpPolicy::GatewayLoopback;
         }
         if is_private_or_cgnat_ip(ip) {
@@ -381,7 +391,7 @@ pub(crate) fn is_loopback_url_host(url: &str) -> bool {
     };
     let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
     host == "localhost"
-        || parse_host_ip_literal(&host).is_some_and(is_loopback_ip)
+        || parse_host_ip_literal(&host).is_some_and(is_direct_loopback_ip)
 }
 
 fn canonical_origin(uri: &Uri) -> Option<(String, String, u16)> {
@@ -468,7 +478,9 @@ pub fn resolve_redirect_target(
 
     let resolved_url = if loc.starts_with("//") {
         format!("{cur_scheme}:{loc}")
-    } else if loc.contains("://") {
+    } else if let Some(scheme_end) = loc.find("://")
+        && !loc[..scheme_end].contains(['/', '?', '#'])
+    {
         loc.to_string()
     } else if let Some(colon_pos) = loc.find(':')
         && !loc[..colon_pos].contains(['/', '?', '#'])
@@ -486,6 +498,12 @@ pub fn resolve_redirect_target(
         } else if loc.starts_with('?') {
             let cur_path = cur_uri.path();
             format!("{cur_scheme}://{authority}{cur_path}{loc}")
+        } else if loc.starts_with('#') {
+            let cur_path_and_query = cur_uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/");
+            format!("{cur_scheme}://{authority}{cur_path_and_query}{loc}")
         } else {
             let cur_path = cur_uri.path();
             let dir = match cur_path.rfind('/') {
@@ -1276,6 +1294,161 @@ mod tests {
             ("Accept".into(), "application/json".into()),
         ]);
         assert_eq!(stripped, vec![("Accept".to_string(), "application/json".to_string())]);
+    }
+
+    #[test]
+    fn resolve_redirect_target_preserves_relative_locations_containing_scheme_in_query_or_path() {
+        // Root-relative redirect whose query string contains `://` must stay relative & same-origin.
+        let auth_redir = resolve_redirect_target(
+            "https://api.example.com/v1/models",
+            "/auth?next=https://example.com/cb",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            auth_redir.target_url,
+            "https://api.example.com/auth?next=https://example.com/cb"
+        );
+        assert!(!auth_redir.cross_origin);
+
+        // Even an `http://` query param inside a relative redirect must NOT trigger HTTPS->HTTP downgrade.
+        let auth_http_next = resolve_redirect_target(
+            "https://api.example.com/v1/models",
+            "/auth?next=http://example.com/cb",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            auth_http_next.target_url,
+            "https://api.example.com/auth?next=http://example.com/cb"
+        );
+        assert!(!auth_http_next.cross_origin);
+
+        // Query-only, relative-segment, and slash-prefixed paths with `://` stay relative.
+        let query_only = resolve_redirect_target(
+            "https://api.example.com/v1/login",
+            "?next=https://example.com",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            query_only.target_url,
+            "https://api.example.com/v1/login?next=https://example.com"
+        );
+        assert!(!query_only.cross_origin);
+
+        let rel_segment = resolve_redirect_target(
+            "https://api.example.com/v1/login",
+            "callback?next=https://example.com",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rel_segment.target_url,
+            "https://api.example.com/v1/callback?next=https://example.com"
+        );
+        assert!(!rel_segment.cross_origin);
+
+        let path_with_scheme = resolve_redirect_target(
+            "https://api.example.com/v1/login",
+            "/proxy/https://example.com/item",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            path_with_scheme.target_url,
+            "https://api.example.com/proxy/https://example.com/item"
+        );
+        assert!(!path_with_scheme.cross_origin);
+
+        // Fragment-prefixed Location containing `://` stays relative to current origin (never an absolute redirect).
+        let fragment_with_scheme = resolve_redirect_target(
+            "https://api.example.com/v1/login",
+            "#https://evil.example.com",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            fragment_with_scheme.target_url,
+            "https://api.example.com/v1/login#https://evil.example.com"
+        );
+        assert!(!fragment_with_scheme.cross_origin);
+
+        // Genuine absolute redirects containing another `://` in query still work & detect cross-origin/downgrade.
+        let abs_cross = resolve_redirect_target(
+            "https://api.example.com/v1/login",
+            "https://sso.example.com/auth?next=https://api.example.com/v1/login",
+            302,
+            "GET",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            abs_cross.target_url,
+            "https://sso.example.com/auth?next=https://api.example.com/v1/login"
+        );
+        assert!(abs_cross.cross_origin);
+
+        assert!(
+            resolve_redirect_target(
+                "https://api.example.com/v1/login",
+                "http://api.example.com/auth?next=https://api.example.com/v1/login",
+                302,
+                "GET",
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn loopback_host_and_gateway_policy_handle_trailing_dot_127_subnet_and_reject_nat64_loopback() {
+        for url in [
+            "http://127.0.0.1:8241",
+            "http://127.0.0.2:8241",
+            "http://127.255.255.254:8241",
+            "http://localhost:11434",
+            "http://localhost.:11434",
+            "http://LOCALHOST.:8241",
+            "http://[::1]:8241",
+            "http://[::ffff:127.0.0.1]:8241",
+            "http://0177.0.0.1:8241",
+        ] {
+            assert!(is_loopback_url_host(url), "expected loopback host: {url}");
+            assert_eq!(
+                gateway_initial_ip_policy(url),
+                IpPolicy::GatewayLoopback,
+                "expected GatewayLoopback policy for {url}"
+            );
+        }
+
+        // NAT64-wrapped loopback must NOT be treated as local loopback or allowed under any policy.
+        let nat64_loopback_url = "http://[64:ff9b::127.0.0.1]:8241";
+        assert!(!is_loopback_url_host(nat64_loopback_url));
+        assert_eq!(gateway_initial_ip_policy(nat64_loopback_url), IpPolicy::PublicOnly);
+        let nat64_loopback_ip: IpAddr = "64:ff9b::127.0.0.1".parse().unwrap();
+        for policy in [
+            IpPolicy::PublicOnly,
+            IpPolicy::GatewayLoopback,
+            IpPolicy::GatewaySavedPrivate,
+        ] {
+            assert!(
+                validate_ip_for_policy(nat64_loopback_ip, policy).is_err(),
+                "expected NAT64 loopback to be blocked under {policy:?}"
+            );
+        }
     }
 
     #[test]

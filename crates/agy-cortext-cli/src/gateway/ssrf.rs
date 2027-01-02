@@ -1,13 +1,15 @@
 //! Gateway URL normalization, SSRF/metadata guards, credential resolution, and probing.
 
-use std::net::IpAddr;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use codex_memory_core::redact::{REDACTED_SECRET, redact_text};
 
 use crate::config::is_valid_env_var_name;
-use crate::http_client::parse_inet_aton_ipv4;
+use crate::http_client::{
+    extract_host_clean, is_always_blocked_ip, is_blocked_metadata_hostname, is_loopback_url_host,
+    parse_host_ip_literal,
+};
 
 use super::transport::gateway_http;
 use super::{GatewayProbeResult, cache_key, insert_model_catalog_cache, parse_models_catalog};
@@ -15,62 +17,20 @@ use super::{GatewayProbeResult, cache_key, insert_model_catalog_cache, parse_mod
 const HEALTH_TIMEOUT_SECS: u64 = 3;
 const MODELS_TIMEOUT_SECS: u64 = 10;
 
-fn extract_url_host(url: &str) -> Option<String> {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        let end = after_bracket.find(']')?;
-        return Some(after_bracket[..end].to_string());
-    }
-    Some(authority.split(':').next().unwrap_or(authority).to_string())
-}
-
-/// Returns `true` if `url` targets cloud metadata endpoints or link-local ranges
-/// (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`, etc.) while allowing
-/// loopback (`127.0.0.1`, `localhost`, `[::1]`) and user-configured RFC1918 LAN gateways.
+/// Returns `true` if `url` targets cloud metadata endpoints, link-local, or other
+/// always-blocked SSRF ranges (`169.254.0.0/16`, `100.100.100.200`, `0.0.0.0/8`,
+/// `fe80::/10`, NAT64/IPv4-compatible/IPv4-mapped blocked IPs, `metadata.google.internal`,
+/// etc.) while allowing loopback (`127.0.0.0/8`, `localhost`, `[::1]`) and user-configured
+/// RFC1918/ULA LAN gateways.
 pub fn is_blocked_metadata_or_link_local(url: &str) -> bool {
-    let Some(raw_host) = extract_url_host(url) else {
+    let Some(raw_host) = extract_host_clean(url) else {
         return true;
     };
     let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
+    if host.is_empty() || is_blocked_metadata_hostname(&host) {
         return true;
     }
-    if matches!(
-        host.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "instance-data"
-            | "metadata.azure.internal"
-    ) || host.ends_with(".metadata.google.internal")
-    {
-        return true;
-    }
-    let ip_candidate = host.split('%').next().unwrap_or(&host);
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-            IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                let mapped_blocked = v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified());
-                is_link_local || mapped_blocked || v6.is_unspecified()
-            }
-        };
-    }
-    if let Some(v4) = parse_inet_aton_ipv4(ip_candidate) {
-        return v4.is_link_local() || v4.is_unspecified();
-    }
-    false
+    parse_host_ip_literal(&host).is_some_and(is_always_blocked_ip)
 }
 
 /// Normalize gateway base URL by trimming whitespace and stripping trailing `/` or `/v1`.
@@ -105,12 +65,10 @@ pub fn normalize_gateway_base(raw: &str) -> Result<String> {
     Ok(stripped.to_string())
 }
 
-/// Returns `true` when `url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`).
+/// Returns `true` when `url` targets a loopback address (`localhost`, `localhost.`,
+/// `127.0.0.0/8`, `[::1]`, or IPv4-mapped loopback literals).
 pub fn is_loopback_url(url: &str) -> bool {
-    let Some(host) = extract_url_host(url) else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    is_loopback_url_host(url)
 }
 
 /// Resolve API key value from an optional environment variable name.

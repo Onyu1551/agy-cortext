@@ -603,7 +603,8 @@ pub fn evaluate_auto_consolidate_for_repo(
         .is_some_and(|ts| now.signed_duration_since(ts) < cooldown);
 
     let min_sessions = cfg.min_sessions.max(1);
-    let max_age = chrono::Duration::hours(cfg.max_hours.min(MAX_HOURS_CAP) as i64);
+    let max_age = (cfg.max_hours > 0)
+        .then(|| chrono::Duration::hours(cfg.max_hours.min(MAX_HOURS_CAP) as i64));
 
     // Short-circuit immediately when disabled, in-flight, or in cooldown to avoid git/FS/Engram
     // probing while a consolidation run is actively holding the workspace.
@@ -621,7 +622,9 @@ pub fn evaluate_auto_consolidate_for_repo(
 
     let threshold_reason = if unconsolidated_count >= min_sessions {
         Some(format!("backlog >= {min_sessions}"))
-    } else if unconsolidated_count > 0 {
+    } else if unconsolidated_count > 0
+        && let Some(max_age) = max_age
+    {
         match last_consolidated_at.as_deref().and_then(parse_utc_timestamp) {
             None => Some(format!(">{}h since last run (never consolidated)", cfg.max_hours)),
             Some(last) if now.signed_duration_since(last) >= max_age => {
@@ -2188,6 +2191,41 @@ mod tests {
             Some("# Active Phase 2 Diff\nimportant content\n"),
             "idle read-only auto-consolidate check must NEVER delete phase2_workspace_diff.md"
         );
+    }
+
+    #[test]
+    fn evaluate_auto_consolidate_treats_max_hours_zero_as_disabling_time_trigger() {
+        let tmp = TempDir::new().unwrap();
+        let mut c = ctx(&tmp);
+        c.auto_consolidate.min_sessions = 5;
+        c.auto_consolidate.max_hours = 0;
+
+        // 1) Never consolidated + backlog below min_sessions -> must NOT trigger on time when max_hours == 0.
+        let eval_never = evaluate_auto_consolidate(&c, Some("repo-a"), 2, false);
+        assert!(!eval_never.due, "max_hours=0 must disable never-consolidated time trigger: {eval_never:?}");
+
+        // 2) Consolidated 48h ago + backlog below min_sessions -> still must NOT trigger on time when max_hours == 0.
+        let db = StateDb::open(&c.state_db_path()).unwrap();
+        let old_time = c.now - chrono::Duration::hours(48);
+        let exp = now_rfc3339(old_time + chrono::Duration::minutes(20));
+        db.start_run_with_lease("r-old", "repo-a", Path::new("/tmp/s"), "tok", &exp, old_time)
+            .unwrap();
+        db.finish_run("r-old", "repo-a", 1, 0, None, None, None, old_time)
+            .unwrap();
+        drop(db);
+        let eval_old = evaluate_auto_consolidate(&c, Some("repo-a"), 2, false);
+        assert!(!eval_old.due, "max_hours=0 must disable elapsed-time trigger: {eval_old:?}");
+
+        // 3) Reaching min_sessions still triggers normally even when max_hours == 0.
+        let eval_count = evaluate_auto_consolidate(&c, Some("repo-a"), 5, false);
+        assert!(eval_count.due, "min_sessions trigger must still fire when max_hours=0: {eval_count:?}");
+        assert_eq!(eval_count.reason.as_deref(), Some("backlog >= 5"));
+
+        // 4) Non-zero max_hours (24h) still triggers after 48h elapsed.
+        c.auto_consolidate.max_hours = 24;
+        let eval_elapsed = evaluate_auto_consolidate(&c, Some("repo-a"), 2, false);
+        assert!(eval_elapsed.due, "max_hours=24 must trigger after 48h elapsed: {eval_elapsed:?}");
+        assert_eq!(eval_elapsed.reason.as_deref(), Some(">24h since last run"));
     }
 
     #[test]

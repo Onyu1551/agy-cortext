@@ -20,8 +20,16 @@ fn normalizes_gateway_base_and_detects_loopback() {
     assert!(normalize_gateway_base("http://127.0.0.1:8241 bad").is_err());
 
     assert!(is_loopback_url("http://127.0.0.1:8241"));
+    assert!(is_loopback_url("http://127.0.0.2:8241"));
+    assert!(is_loopback_url("http://127.255.255.254:8241"));
     assert!(is_loopback_url("http://localhost:11434"));
+    assert!(is_loopback_url("http://localhost.:11434"));
+    assert!(is_loopback_url("http://LOCALHOST.:8241"));
     assert!(is_loopback_url("http://[::1]:8241"));
+    assert!(is_loopback_url("http://[::ffff:127.0.0.1]:8241"));
+    assert!(is_loopback_url("http://0177.0.0.1:8241"));
+    assert!(!is_loopback_url("http://192.168.1.50:8241"));
+    assert!(!is_loopback_url("http://[64:ff9b::127.0.0.1]:8241"));
     assert!(!is_loopback_url("https://api.openai.com"));
 }
 
@@ -985,6 +993,27 @@ fn is_blocked_metadata_or_link_local_blocks_octal_hex_and_shorthand_ipv4() {
         "http://0x0/latest",
         "http://0.0/latest",
         "http://00/latest",
+        "http://0.0.0.0:8080",
+        "http://0.1.2.3:8080",
+        "http://0.255.255.254:8080",
+        "http://100.100.100.200/latest/meta-data",
+        "http://0x646464c8/latest",
+        "http://[::ffff:100.100.100.200]/latest",
+        "http://[::ffff:0.1.2.3]:8080",
+        "http://[::169.254.169.254]/latest",
+        "http://[::100.100.100.200]/latest",
+        "http://[::0.1.2.3]:8080",
+        "http://[64:ff9b::169.254.169.254]/latest",
+        "http://[64:ff9b:1::169.254.169.254]/latest",
+        "http://[64:ff9b::100.100.100.200]/latest",
+        "http://[64:ff9b::0.1.2.3]:8080",
+        "http://[::]:8080",
+        "http://[ff02::1]/",
+        "http://[fec0::1]/",
+        "http://[2001:db8::1]/",
+        "http://224.0.0.1/",
+        "http://240.0.0.1/",
+        "http://255.255.255.255/",
         "http://169.254.43518/latest",
         "http://169.16689662/latest",
         "http://0251.0376.43518/latest",
@@ -1002,15 +1031,26 @@ fn is_blocked_metadata_or_link_local_blocks_octal_hex_and_shorthand_ipv4() {
 
     for allowed in [
         "http://127.0.0.1:8241",
+        "http://127.0.0.2:8241",
         "http://localhost:8241",
+        "http://localhost.:8241",
         "http://[::1]:8241",
         "http://192.168.1.50:8241",
         "http://10.0.0.5:8241",
+        "http://172.16.0.10:8241",
+        "http://172.31.255.1:8241",
+        "http://100.64.0.1:8241",
+        "http://[fc00::1]:8241",
+        "http://[fd12:3456::1]:8241",
         "https://gateway.example.com/v1",
     ] {
         assert!(
             !is_blocked_metadata_or_link_local(allowed),
             "expected legitimate gateway URL to be allowed: {allowed}"
+        );
+        assert!(
+            normalize_gateway_base(allowed).is_ok(),
+            "normalize_gateway_base must allow legitimate gateway URL: {allowed}"
         );
     }
 }
