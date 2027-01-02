@@ -5,6 +5,29 @@ All notable changes to `agy-cortext` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-02
+
+### Added
+- **Reproducible Milestone 1 benchmarks, isolated multi-model live E2E & SVG charts** (`crates/memory-bench/`, `benchmarks/live-e2e/`, `scripts/render_bench_charts.py`, `assets/benchmarks/*.svg`, `docs/BENCHMARKS.md`, `docs/BENCHMARKS.zh-CN.md`):
+  - Upgraded `memory-bench` to a 1,000-record multi-project timeline corpus with 4-way comparison (`no-memory`, `codex-v2`, `agy-memory-v0.2`, `agy-cortext` plus `engram-trigram-raw` ablation), Layer 6 in-process hot-path benchmarks (`PostToolUse`, rollout head-scan, short-CJK UI search), dual-line main-chat vs all-in token ledger, and automatic inline SQLite FTS5 schema bootstrap for `--skip-mcp` and unit tests.
+  - Added an isolated zero-plugin multi-model live E2E harness (`benchmarks/live-e2e/run_e2e_bench.py`) with recorded bilingual results on `Gemini Neon (High)` and `Claude Opus 5.5 (High)`, pluggable HTTP model templates, and a pure-stdlib SVG chart renderer (`scripts/render_bench_charts.py`).
+- Added cross-platform Python unit test suites (`benchmarks/live-e2e/test_e2e_bench.py`, `scripts/test_render_bench_charts.py`), SVG chart consistency verification (`git diff --exit-code assets/benchmarks/`), Windows installer helper assertions, and `memory-bench` release build gates to `.github/workflows/ci.yml`.
+
+### Changed
+- Overhauled `README.md` and `README.zh-CN.md` with reproducible benchmark summaries, embedded SVG charts, `agy-dart` / `agy-memory` compatibility FAQ, and multi-milestone roadmap.
+
+### Fixed
+- **Windows installer hardening** (`scripts/install.ps1`): fixed single-entry User `PATH` corruption via `Merge-PathEntries`, enforced strict `-Repo`/`-Version` path-traversal rejection and HTTPS-only downloads, and added PowerShell helper assertions in CI.
+- **Core Engram, handbook, importer & UI reliability**:
+  - Fixed FTS5 `global` scope filtering and empty `updated_at` ranking parity (`crates/agy-cortext-cli/src/engram.rs`), and clamped oversized `offset` values in overview queries (`ui_backend/overview.rs`).
+  - Hardened handbook management (`ui_backend/handbooks.rs`) with isolated `git` environment variables, Windows `CREATE_NO_WINDOW`, command timeouts, and Engram-first deletion ordering; prevented non-shell external tool outputs from overwriting `git_branch`.
+  - Fixed Settings periodic-sync hidden-field save deadlock and added clipboard copy fallback in `ui/src/tabs/config.ts` (25 Vitest UI tests, 0 npm vulnerabilities).
+  - Fixed `.github/workflows/release.yml` step ordering and sanitized local paths in `docs/USER_GUIDE.md` and `docs/superpowers/`.
+- **Benchmark, live-E2E & chart renderer hardening**:
+  - `crates/memory-bench`: fixed multi-project `scope -> engram_project` mapping, empty `topic_key` preservation, same-day upsert last-write-wins, LIKE fallback parity (`topic_key`/`type` & case handling), Windows `CREATE_NO_WINDOW`, `WarmEngramMcp` JSON-RPC `id`/`error`/`isError` validation, decoupled `--skip-hot-path`/`--skip-eviction`, and `session_start_iters > 0` validation.
+  - `benchmarks/live-e2e/run_e2e_bench.py`: enforced `"enabled": false`, SQLite `<3.45` compatibility, clause-scoped negation and numeric boundary checks, `_parse_json_after_preamble` hardening, truncated-stdout temp-session cleanup, non-blocking cleanup lock, safe atomic cache keys (`prompt_sha256` + `--no-cache`), and HTTP SSRF/redirect/retry/`content: null`/secret-redaction/per-model fault tolerance.
+  - `scripts/render_bench_charts.py`: stripped XML 1.0 illegal control characters in `esc()`, handled `null`/`NaN`/`Inf` safely without fabricating `100%`, aligned `_detect_cache_anomaly` to the `2.5×` threshold, added dynamic bar widths and capsule y-clamping, and supported missing/partial benchmark sections gracefully.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added

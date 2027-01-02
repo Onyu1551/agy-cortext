@@ -82,7 +82,7 @@ cargo run --release -p memory-bench -- --scales 1000,10000 --queries-per-scale 1
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.3.0`）：
+或从本地源码仓库安装（支持 `-FromSource`、`-SkipEngram`、`-Version v0.3.1`）：
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -96,10 +96,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.3.0`、`--bin-dir ~/.local/bin`）：
+可通过 `bash -s --` 传递参数（如 `--skip-engram`、`--version v0.3.1`、`--bin-dir ~/.local/bin`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.1
 ```
 
 或从本地源码仓库运行（支持 `--from-source`、`--skip-engram`、`--version`、`--bin-dir`）：
@@ -167,6 +167,15 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ## 版本更新亮点
 
 <details open>
+<summary><strong>v0.3.1</strong> — 可复现基准评测、Windows 安装脚本与核心/UI/评测全面加固</summary>
+
+- **Milestone 1 可复现基准评测与新版 README**：1,000 条 4 路确定性基准套件（`memory-bench`，含 Layer 6 热路径与无外部 `engram` 自动内联 SQLite FTS5 回退）、零插件多模型端到端评测（`Gemini Neon (High)` & `Claude Opus 5.5 (High)`）、纯标准库 SVG 图表、中英双语 `docs/BENCHMARKS*.md` 与新版 README。
+- **安装脚本、核心与 UI 稳定性加固**：修复 Windows `scripts/install.ps1` 单条目用户 `PATH` 崩毁并补齐参数/HTTPS 校验；修复 FTS5 `global` 过滤与空 `updated_at` 排序、`overview.rs` 超大偏移钳制、手册 `git` 环境隔离/超时及 Engram 优先删除、外部导入 `git_branch` 防误覆盖，以及设置页定时同步隐藏字段保存死锁与剪贴板回退（25 项 Vitest 单测，0 漏洞）。
+- **评测套件与三端 CI 加固**：全面加固 `memory-bench`、`benchmarks/live-e2e` 与 `scripts/render_bench_charts.py`，并在三端 CI 新增 Python 单测、SVG 图表一致性与 `memory-bench` release 构建门禁。
+
+</details>
+
+<details>
 <summary><strong>v0.3.0</strong> — 内置轻量定时同步、运行时间段与通俗化设置页</summary>
 
 - **内置轻量定时同步与可选运行时间段**：复用 `agy-cortext mcp-ui` 进程内轻量定时器（零额外系统服务），支持按自定义间隔（1–10080 分钟）自动扫描闲置对话与外部会话，支持白天（如 `09:00–23:00`）或跨午夜（如 `22:00–06:00`）24 小时本机时间段，无新内容严格只读零消耗，多窗口 SQLite 原子防重入（`try_claim_periodic_trigger`），原生模式自动生成一键复制的 `/automation` 定时口令。

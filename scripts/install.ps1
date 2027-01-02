@@ -17,7 +17,7 @@
   Skip downloading/installing engram.exe.
 
 .PARAMETER Version
-  Release tag to install (e.g. "v0.3.0") or "latest" (default).
+  Release tag to install (e.g. "v0.3.1") or "latest" (default).
 
 .PARAMETER Repo
   GitHub repository slug (default: "Onyu1551/agy-cortext").
@@ -40,7 +40,7 @@ $ErrorActionPreference = "Stop"
 # Enforce TLS 1.2+ on Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$UserAgent = "agy-cortext-installer/0.3.0"
+$UserAgent = "agy-cortext-installer/0.3.1"
 
 function Write-Info([string]$Message) {
     Write-Host "[agy-cortext] $Message" -ForegroundColor Cyan

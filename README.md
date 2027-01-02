@@ -82,7 +82,7 @@ Prebuilt GitHub Releases support 6 platforms — **Windows (`x86_64`, `arm64`)**
 irm https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.ps1 | iex
 ```
 
-Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.3.0`):
+Or run the local script from a cloned checkout (supports `-FromSource`, `-SkipEngram`, `-Version v0.3.1`):
 
 ```powershell
 git clone https://github.com/Onyu1551/agy-cortext.git
@@ -96,10 +96,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource
 curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash
 ```
 
-Pass installer flags (such as `--skip-engram`, `--version v0.3.0`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
+Pass installer flags (such as `--skip-engram`, `--version v0.3.1`, or `--bin-dir ~/.local/bin`) with `bash -s --`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/Onyu1551/agy-cortext/main/scripts/install.sh | bash -s -- --version v0.3.1
 ```
 
 Or run from a local checkout (supports `--from-source`, `--skip-engram`, `--version`, `--bin-dir`):
@@ -167,6 +167,15 @@ After installation, **restart Antigravity once**. `agy plugin list` should show 
 ## Release Highlights
 
 <details open>
+<summary><strong>v0.3.1</strong> — Reproducible benchmarks, Windows installer & core/UI/harness hardening</summary>
+
+- **Milestone 1 Reproducible Benchmarks & README Overhaul**: 1,000-record 4-way deterministic suite (`memory-bench`) with Layer 6 hot-path benchmarks and automatic inline SQLite FTS5 fallback, isolated multi-model live E2E harness (`Gemini Neon (High)` & `Claude Opus 5.5 (High)`), pure-stdlib SVG charts, bilingual `docs/BENCHMARKS*.md`, and redesigned READMEs.
+- **Installer, Core & UI Hardening**: Fixed single-entry Windows User `PATH` corruption in `scripts/install.ps1` + strict slug/tag/HTTPS checks; hardened Engram FTS5 `global` filtering and `updated_at` ranking, `overview.rs` offset clamping, handbook `git` isolation/timeouts and Engram-first deletion, external importer `git_branch` preservation, and Settings periodic-sync hidden-field save deadlock + clipboard fallback (25 Vitest UI tests, 0 vulnerabilities).
+- **CI & Benchmark Reliability**: Hardened `memory-bench`, `benchmarks/live-e2e`, and `scripts/render_bench_charts.py`, and added cross-platform Python unit tests, SVG drift checks, and `memory-bench` release builds to CI.
+
+</details>
+
+<details>
 <summary><strong>v0.3.0</strong> — In-process periodic sync, time windows & human-friendly Settings</summary>
 
 - **In-process Periodic Sync & Optional Local Time Window**: Lightweight background scheduler inside `agy-cortext mcp-ui` (zero extra OS daemon) sweeps idle Antigravity and external sessions on a configurable interval (`1–10080` min) with an optional 24-hour local time window (daytime e.g. `09:00–23:00` or overnight e.g. `22:00–06:00`), strict read-only no-work short-circuiting, atomic SQLite multi-window deduplication (`try_claim_periodic_trigger`), and a one-click copyable Antigravity `/automation` prompt for Native mode.
